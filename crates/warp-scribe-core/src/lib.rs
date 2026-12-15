@@ -10,6 +10,7 @@ pub mod audio;
 pub mod fcitx;
 pub mod history;
 pub mod import;
+pub mod inject;
 pub mod key;
 pub mod paste_fallback;
 pub mod paths;

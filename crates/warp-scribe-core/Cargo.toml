@@ -2,7 +2,7 @@
 
 [package]
 name = "warp-scribe-core"
-version = "0.1.13"
+version = "0.1.14"
 edition = "2024"
 description = "Headless dictation core for Warp Scribe — settings, capture, provider and input routing"
 license = "MIT"
