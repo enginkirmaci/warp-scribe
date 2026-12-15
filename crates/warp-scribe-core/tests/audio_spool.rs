@@ -100,15 +100,14 @@ async fn a_fake_pw_record_executable_receives_the_command_and_audio_flows() {
     let data_path = dir.path().join("raw");
     fs::write(&data_path, raw(&vec![9i16; CHUNK_SAMPLES])).unwrap();
     let args_log = dir.path().join("args.log");
-    let executable = dir.path().join("pw-record");
-    fs::write(
-        &executable,
-        "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$SCRIBE_ARGS_LOG\"\ncat \"$SCRIBE_TEST_DATA\"\n",
-    )
-    .unwrap();
-    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
-
-    let mut command = tokio::process::Command::new(&executable);
+    // Use an already-installed interpreter with the script as `-c` rather than
+    // executing a file this process just wrote. Forking other test commands
+    // while a write fd to that file is briefly open can make exec return
+    // ETXTBSY ("Text file busy") on a busy CI runner.
+    let mut command = script(
+        "printf '%s\\n' \"$@\" > \"$SCRIBE_ARGS_LOG\"\ncat \"$SCRIBE_TEST_DATA\"\n",
+    );
+    command.arg("pw-record");
     command.args(PW_RECORD_ARGS);
     command.env("SCRIBE_ARGS_LOG", &args_log);
     command.env("SCRIBE_TEST_DATA", &data_path);
