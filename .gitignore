@@ -3,3 +3,4 @@
 /dist
 /.build
 /.cargo/config.toml
+__pycache__/

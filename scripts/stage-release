@@ -1,0 +1,186 @@
+#!/usr/bin/env bash
+# Build and stage the Warp Scribe Linux release.
+#
+# Usage: scripts/stage-release [--out DIR]
+#
+# Builds both binaries with `cargo build --release --locked --bins`, stages the
+# suite-compatible bundle layout (bin/, applications/, icons/hicolor/, share/,
+# LICENSE, NOTICE), calls the app's `scripts/build-addon` hook for the fcitx5
+# payload, and writes the tarball plus SHA256SUMS. No root step and no system
+# install; output defaults to dist/.
+set -euo pipefail
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+app_dir="$(cd "$here/.." && pwd)"
+out="$app_dir/dist"
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --out) out="${2:?--out needs a value}"; shift 2 ;;
+        -h|--help) sed -n '2,11p' "$0"; exit 0 ;;
+        *) echo "stage-release: unknown argument: $1" >&2; exit 2 ;;
+    esac
+done
+
+command -v python3 >/dev/null || { echo "stage-release: python3 is required" >&2; exit 1; }
+command -v cargo >/dev/null || { echo "stage-release: cargo is required" >&2; exit 1; }
+command -v sha256sum >/dev/null || { echo "stage-release: sha256sum is required" >&2; exit 1; }
+command -v tar >/dev/null || { echo "stage-release: tar is required" >&2; exit 1; }
+
+json_value() {
+    printf '%s' "$1" | python3 -c 'import json,sys; print(json.load(sys.stdin)[sys.argv[1]])' "$2"
+}
+
+app_field() {
+    python3 - "$app_dir/app.toml" "$1" <<'PY'
+import sys
+import tomllib
+
+with open(sys.argv[1], "rb") as handle:
+    app = tomllib.load(handle).get("app", {})
+value = app.get(sys.argv[2], "")
+if isinstance(value, bool):
+    value = "true" if value else "false"
+print(value)
+PY
+}
+
+version="$(json_value "$(python3 "$here/version.py" show --json)" version)"
+package="$(app_field package)"
+gui_bin="$(app_field gui_bin)"
+icon_prefix="$(app_field icon_prefix)"
+scalable_svg="$(app_field scalable_svg)"
+hook_rel="$(app_field linux_extra_build)"
+package="${package:-warp-scribe}"
+gui_bin="${gui_bin:-$package}"
+icon_prefix="${icon_prefix:-warpscribe}"
+scalable_svg="${scalable_svg:-packaging/linux/icons/$icon_prefix.svg}"
+
+if [ -z "$hook_rel" ]; then
+    echo "stage-release: app.toml has no linux_extra_build hook; the fcitx5 payload cannot be staged" >&2
+    exit 1
+fi
+
+cd "$app_dir"
+cargo build --release --locked --bins
+
+meta="$(cargo metadata --no-deps --format-version 1)"
+meta_info="$(python3 -c '
+import json
+import sys
+
+meta = json.load(sys.stdin)
+package = sys.argv[1]
+match = next((p for p in meta.get("packages", []) if p.get("name") == package), None)
+if match is None:
+    sys.exit(f"stage-release: cargo metadata has no package {package}")
+print(meta["target_directory"])
+for target in match.get("targets", []):
+    if "bin" in target.get("kind", []):
+        print(target["name"])
+' "$package" <<<"$meta")"
+mapfile -t meta_lines <<<"$meta_info"
+
+target_dir="${meta_lines[0]}"
+bins=("${meta_lines[@]:1}")
+if [ "${#bins[@]}" -eq 0 ]; then
+    echo "stage-release: package $package has no bin targets" >&2
+    exit 1
+fi
+if ! printf '%s\n' "${bins[@]}" | grep -qx "$gui_bin"; then
+    echo "stage-release: gui_bin '$gui_bin' is not a bin target of $package (${bins[*]})" >&2
+    exit 1
+fi
+
+bundle_name="warp-scribe-$version-linux"
+bundle="$out/$bundle_name"
+rm -rf "$bundle"
+mkdir -p "$bundle/bin" "$bundle/applications" "$bundle/icons/hicolor"
+
+for bin in "${bins[@]}"; do
+    exe="$target_dir/release/$bin"
+    if [ ! -f "$exe" ]; then
+        echo "stage-release: missing release binary $exe" >&2
+        exit 1
+    fi
+    install -m 0755 "$exe" "$bundle/bin/$bin"
+done
+
+desktop_src="$app_dir/packaging/linux/warp-scribe.desktop"
+if [ ! -f "$desktop_src" ]; then
+    echo "stage-release: missing desktop entry $desktop_src" >&2
+    exit 1
+fi
+if ! grep -q "^Exec=__WARP_SUITE_BIN__/$gui_bin\$" "$desktop_src"; then
+    echo "stage-release: $desktop_src must keep Exec=__WARP_SUITE_BIN__/$gui_bin" >&2
+    exit 1
+fi
+if ! grep -q "^Icon=$icon_prefix\$" "$desktop_src"; then
+    echo "stage-release: $desktop_src must keep Icon=$icon_prefix" >&2
+    exit 1
+fi
+install -m 0644 "$desktop_src" "$bundle/applications/warp-scribe.desktop"
+
+icon_glob=("$app_dir"/packaging/linux/icons/"$icon_prefix"-*.png)
+if [ ! -e "${icon_glob[0]}" ]; then
+    echo "stage-release: no icons match packaging/linux/icons/$icon_prefix-*.png" >&2
+    exit 1
+fi
+for icon in "${icon_glob[@]}"; do
+    stem="$(basename "$icon" .png)"
+    size="${stem#"$icon_prefix"-}"
+    case "$size" in
+        ''|*[!0-9]*)
+            echo "stage-release: unexpected icon file name $icon" >&2
+            exit 1
+            ;;
+    esac
+    mkdir -p "$bundle/icons/hicolor/${size}x${size}/apps"
+    install -m 0644 "$icon" "$bundle/icons/hicolor/${size}x${size}/apps/$icon_prefix.png"
+done
+svg_path="$app_dir/$scalable_svg"
+if [ ! -f "$svg_path" ]; then
+    echo "stage-release: missing scalable icon $svg_path" >&2
+    exit 1
+fi
+install -Dm644 "$svg_path" "$bundle/icons/hicolor/scalable/apps/$icon_prefix.svg"
+
+for notice in LICENSE NOTICE; do
+    if [ ! -f "$app_dir/$notice" ]; then
+        echo "stage-release: missing $app_dir/$notice" >&2
+        exit 1
+    fi
+    install -m 0644 "$app_dir/$notice" "$bundle/$notice"
+done
+
+case "$hook_rel" in
+    /*) hook_path="$hook_rel" ;;
+    *) hook_path="$app_dir/$hook_rel" ;;
+esac
+if [ ! -f "$hook_path" ] || [ ! -x "$hook_path" ]; then
+    echo "stage-release: linux_extra_build hook $hook_rel is missing or not executable" >&2
+    exit 1
+fi
+# Same invocation as the suite build: the app-owned hook receives the bundle
+# root and stages the addon payload under share/warp-scribe/fcitx5/.
+(cd "$app_dir" && "$hook_path" "$bundle")
+
+payload="$bundle/share/warp-scribe/fcitx5"
+for required in "$payload/libwarp_scribe_commit.so" "$payload/warp_scribe_commit.conf" \
+    "$bundle/share/warp-scribe/LICENSE" "$bundle/share/warp-scribe/NOTICE"; do
+    if [ ! -f "$required" ]; then
+        echo "stage-release: addon hook did not stage $required" >&2
+        exit 1
+    fi
+done
+
+mkdir -p "$out"
+tar -czf "$out/warp-scribe-$version-linux.tar.gz" -C "$out" "$bundle_name"
+(
+    cd "$out"
+    sha256sum "warp-scribe-$version-linux.tar.gz" > SHA256SUMS
+)
+
+echo "bundle: $bundle"
+echo "tarball: $out/warp-scribe-$version-linux.tar.gz"
+echo "checksums: $out/SHA256SUMS"

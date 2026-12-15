@@ -5,6 +5,7 @@ gui_bin = "warp-scribe"
 icon_prefix = "warpscribe"
 scalable_svg = "packaging/linux/icons/warpscribe.svg"
 linux_extra_build = "scripts/build-addon"
+windows_skip = true
 notes = """
 Tray-first dictation app for Linux with a headless core and a console client.
 It owns ~/.warp/scribe (settings, history, API key, spool, IPC endpoint) and

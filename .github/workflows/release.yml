@@ -1,0 +1,116 @@
+name: release
+
+# Push the app tag v<version> whose commit says the same version in version.toml.
+# The Linux job runs the same Rust gate as ci.yml, builds the addon through the
+# app's own hook and scripts/stage-release, verifies the bundle and publishes
+# the tarball plus SHA256SUMS. The first release has no Windows asset: the
+# Windows slice is a follow-on task (T41-T45).
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+
+jobs:
+  linux:
+    name: Linux release
+    # Pinned runner: Ubuntu 24.04 carries the documented fcitx5 5.1.x headers
+    # used by the addon job in ci.yml (5.1.7 on this runner, 5.1.24 locally).
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config jq \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev \
+            libvulkan-dev libfontconfig1-dev \
+            cmake g++ fcitx5 fcitx5-modules fcitx5-modules-dev \
+            libfcitx5core-dev libfcitx5utils-dev libfcitx5config-dev
+          fcitx5 --version
+
+      - name: Read the pinned channel from rust-toolchain.toml
+        id: toolchain
+        run: echo "channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check the tag against version.toml
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          actual=$(python3 scripts/version.py show --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])')
+          test "$tag" = "$actual" || {
+            echo "::error::version.toml says $actual, the tag says $tag"
+            exit 1
+          }
+          python3 scripts/version.py check
+
+      - name: Stamp the build facts
+        run: >
+          python3 scripts/version.py show --json
+          | python3 -c 'import json,sys; f=json.load(sys.stdin); [print(f"WARP_SUITE_{k.upper()}={f[k]}") for k in ("commit", "channel", "released")]'
+          >> "$GITHUB_ENV"
+
+      - name: Format check (app)
+        run: cargo fmt --all --check
+
+      - name: Format check (core)
+        run: cargo fmt --all --manifest-path crates/warp-scribe-core/Cargo.toml --check
+
+      - name: Clippy (app)
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Clippy (core)
+        run: cargo clippy --locked --all-targets -p warp-scribe-core -- -D warnings
+
+      - name: Tests (app)
+        run: cargo test --locked
+
+      - name: Tests (core)
+        run: cargo test --locked -p warp-scribe-core
+
+      - name: Locked build of both binaries
+        run: cargo build --locked --bins
+
+      - name: Build and stage the Linux release
+        run: scripts/stage-release
+
+      - name: Verify the tarball and checksums
+        run: |
+          cd dist
+          sha256sum -c SHA256SUMS
+          test -f warp-scribe-*-linux.tar.gz
+          tar -tzf warp-scribe-*-linux.tar.gz
+
+      - uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: warp-scribe ${{ github.ref_name }}
+          body: |
+            Linux release: both binaries (`warp-scribe` and
+            `warp-scribe-cli`), the desktop entry, hicolor icons, the fcitx5
+            addon payload under `share/warp-scribe/`, and the MIT `LICENSE` and
+            `NOTICE`. `SHA256SUMS` covers the tarball. There is no Windows asset
+            in this release.
+          files: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
