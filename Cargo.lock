@@ -7884,7 +7884,7 @@ dependencies = [
 
 [[package]]
 name = "warp-scribe"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "chrono",
@@ -7908,7 +7908,7 @@ dependencies = [
 
 [[package]]
 name = "warp-scribe-core"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -7920,6 +7920,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite",
