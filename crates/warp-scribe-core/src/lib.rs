@@ -7,10 +7,13 @@
 
 pub mod addon_install;
 pub mod audio;
+pub mod control;
+pub mod door;
 pub mod fcitx;
 pub mod history;
 pub mod import;
 pub mod inject;
+pub mod instance;
 pub mod key;
 pub mod paste_fallback;
 pub mod paths;
