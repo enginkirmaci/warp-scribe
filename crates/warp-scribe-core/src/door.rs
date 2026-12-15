@@ -50,6 +50,10 @@ pub const IO_TIMEOUT: Duration = Duration::from_secs(2);
 pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long the quit handler waits for the connection task to write its reply.
 pub const QUIT_REPLY_TIMEOUT: Duration = Duration::from_millis(500);
+/// A second launch / repeated background launch must fail fast when a stale
+/// endpoint names a non-speaking listener; the generic client default stays
+/// large enough for slow `start`/`quit` commands.
+pub const FORWARD_TIMEOUT: Duration = Duration::from_millis(750);
 /// Largest request line (bytes) the server will read before rejecting it.
 pub const MAX_REQUEST_LINE: usize = 64 * 1024;
 /// Largest response line (bytes) the client will read.
@@ -57,11 +61,21 @@ pub const MAX_RESPONSE_LINE: usize = 8 * 1024 * 1024;
 /// Concurrent connections; excess connections are closed immediately.
 pub const MAX_CONNECTIONS: usize = 32;
 
-/// The endpoint published by a live core.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The endpoint published by a live core. Its `Debug` redacts the token.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Endpoint {
     pub port: u16,
     pub token: String,
+}
+
+impl std::fmt::Debug for Endpoint {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Endpoint")
+            .field("port", &self.port)
+            .field("token", &"<redacted>")
+            .finish()
+    }
 }
 
 /// Read the complete endpoint from `dir`, or `None` if either file is missing,
@@ -211,8 +225,8 @@ impl std::fmt::Display for Command {
 
 /// The client request frame. The server parses explicit fields from JSON so it
 /// can name an unknown version/app/command without dropping the connection
-/// loop.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// loop. Its `Debug` redacts the token.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Request {
     pub version: u32,
     pub app: String,
@@ -220,6 +234,19 @@ pub struct Request {
     pub command: Command,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings: Option<BTreeMap<String, String>>,
+}
+
+impl std::fmt::Debug for Request {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Request")
+            .field("version", &self.version)
+            .field("app", &self.app)
+            .field("token", &"<redacted>")
+            .field("command", &self.command)
+            .field("settings", &self.settings)
+            .finish()
+    }
 }
 
 impl Request {
@@ -390,7 +417,9 @@ impl Response {
 /// The thread-safe status cache: the controller writes snapshots here and the
 /// door answers `status` (and the host's 40 ms pump reads `snapshot`) without
 /// waiting on the core loop. Elapsed time is extrapolated from the last update
-/// while a take is active.
+/// only while Connecting/Recording/Finalising; Idle/Error keep the captured
+/// values. The `live` addon state is injected by the host probe and is not
+/// refreshed by this cache itself.
 #[derive(Debug)]
 pub struct StatusCache {
     inner: Mutex<StatusCacheInner>,
@@ -469,11 +498,22 @@ pub enum DoorError {
 }
 
 /// A blocking client for the loopback door. It is plain std so the CLI and a
-/// second launch can use it without a runtime or GPUI.
-#[derive(Debug, Clone)]
+/// second launch can use it without a runtime or GPUI. Its `Debug` redacts the
+/// endpoint token.
+#[derive(Clone)]
 pub struct DoorClient {
     endpoint: Endpoint,
     timeout: Duration,
+}
+
+impl std::fmt::Debug for DoorClient {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DoorClient")
+            .field("endpoint", &self.endpoint)
+            .field("timeout", &self.timeout)
+            .finish()
+    }
 }
 
 impl DoorClient {
@@ -643,6 +683,7 @@ pub fn forward(dir: &Path, command: Command) -> bool {
         return false;
     };
     client
+        .with_timeout(FORWARD_TIMEOUT)
         .request(command, None)
         .is_ok_and(|response| response.ok)
 }
@@ -706,7 +747,14 @@ pub(crate) fn spawn_accept_loop(
                     });
                 }
                 Err(error) => {
-                    if error.kind() == io::ErrorKind::Interrupted {
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::Interrupted
+                            | io::ErrorKind::ConnectionAborted
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                    ) {
                         continue;
                     }
                     break;
@@ -992,6 +1040,25 @@ mod tests {
         assert!(!token_matches("aabbccd", token));
         assert!(!token_matches("", token));
         assert!(token_matches("", ""));
+    }
+
+    #[test]
+    fn token_carriers_redact_debug_output() {
+        let token = "super-secret-token";
+        let endpoint = Endpoint {
+            port: 1234,
+            token: token.to_string(),
+        };
+        let request = Request::new(token, Command::Status);
+        let client = DoorClient::new(endpoint.clone());
+        for debug in [
+            format!("{endpoint:?}"),
+            format!("{request:?}"),
+            format!("{client:?}"),
+        ] {
+            assert!(debug.contains("<redacted>"), "{debug}");
+            assert!(!debug.contains(token), "{debug}");
+        }
     }
 
     #[test]

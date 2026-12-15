@@ -460,3 +460,166 @@ fn explicit_quit_removes_overlay_and_main_before_exiting(cx: &mut TestAppContext
     assert!(main_window(&probe, cx).is_none());
     assert!(overlay_window(&probe, cx).is_none());
 }
+
+#[gpui_kit::gpui::test]
+fn deferred_main_open_is_discarded_when_quitting(cx: &mut TestAppContext) {
+    let probe = start_probe(
+        cx,
+        Launch { background: true },
+        OverlayPolicy::WaylandLayerShell,
+        FakeCore::new(),
+    );
+    assert!(main_window(&probe, cx).is_none());
+
+    // The open request is queued and the host quits before the deferred
+    // creation runs. The late callback must not reopen a window for a dead
+    // host.
+    probe.host.update(cx, |host, cx| {
+        host.open_or_raise_main(cx);
+        host.quit(cx);
+    });
+    cx.run_until_parked();
+
+    assert!(probe.host.read_with(cx, |host, _| host.is_quitting()));
+    assert!(
+        main_window(&probe, cx).is_none(),
+        "a deferred main-window open is discarded after quit"
+    );
+    assert_eq!(
+        cx.update(|cx| cx.windows().len()),
+        0,
+        "no window is left behind by the stale request"
+    );
+    assert_eq!(probe.core.shutdowns(), 1);
+}
+
+#[gpui_kit::gpui::test]
+fn deferred_overlay_open_is_discarded_when_the_phase_turns_idle(cx: &mut TestAppContext) {
+    let core = FakeCore::new();
+    core.set_phase(Phase::Recording);
+    let probe = start_probe(
+        cx,
+        Launch { background: true },
+        OverlayPolicy::WaylandLayerShell,
+        core,
+    );
+    assert!(overlay_window(&probe, cx).is_some());
+
+    // Remove the visible overlay without changing the active snapshot, queue a
+    // new overlay request, then let the next pump move the core to idle before
+    // the deferred creation runs.
+    probe.host.update(cx, |host, cx| host.hide_overlay(cx));
+    cx.run_until_parked();
+    assert!(overlay_window(&probe, cx).is_none());
+
+    probe.core.set_phase(Phase::Idle);
+    probe.host.update(cx, |host, cx| {
+        host.show_overlay(cx);
+        let _ = host.pump(cx);
+    });
+    cx.run_until_parked();
+
+    assert!(
+        overlay_window(&probe, cx).is_none(),
+        "a deferred overlay open is discarded once the core is no longer active"
+    );
+    assert_eq!(cx.update(|cx| cx.windows().len()), 0);
+    assert!(!probe.host.read_with(cx, |host, _| host.is_quitting()));
+
+    // The stale request cleared its scheduled flag: a later active phase can
+    // still open a fresh overlay.
+    probe.core.set_phase(Phase::Recording);
+    pump(cx);
+    assert!(
+        overlay_window(&probe, cx).is_some(),
+        "a later active take opens a fresh overlay"
+    );
+}
+
+#[gpui_kit::gpui::test]
+fn deferred_overlay_open_is_discarded_when_quitting(cx: &mut TestAppContext) {
+    let core = FakeCore::new();
+    core.set_phase(Phase::Recording);
+    let probe = start_probe(
+        cx,
+        Launch { background: true },
+        OverlayPolicy::WaylandLayerShell,
+        core,
+    );
+    assert!(overlay_window(&probe, cx).is_some());
+
+    probe.host.update(cx, |host, cx| host.hide_overlay(cx));
+    cx.run_until_parked();
+    assert!(overlay_window(&probe, cx).is_none());
+
+    probe.host.update(cx, |host, cx| {
+        host.show_overlay(cx);
+        host.quit(cx);
+    });
+    cx.run_until_parked();
+
+    assert!(probe.host.read_with(cx, |host, _| host.is_quitting()));
+    assert!(
+        overlay_window(&probe, cx).is_none(),
+        "a deferred overlay open is discarded after quit"
+    );
+    assert_eq!(cx.update(|cx| cx.windows().len()), 0);
+    assert_eq!(probe.core.shutdowns(), 1);
+}
+
+#[gpui_kit::gpui::test]
+fn overlay_input_region_failure_removes_the_mapped_layer_and_records_unavailable(
+    cx: &mut TestAppContext,
+) {
+    let core = FakeCore::new();
+    let probe = start_probe(
+        cx,
+        Launch { background: true },
+        OverlayPolicy::WaylandLayerShell,
+        core,
+    );
+    probe.host.update(cx, |host, _| {
+        host.simulate_overlay_input_region_failure(true)
+    });
+
+    probe.core.set_phase(Phase::Recording);
+    pump(cx);
+
+    assert!(
+        overlay_window(&probe, cx).is_none(),
+        "the overlay is not kept when its input region cannot be cleared"
+    );
+    assert_eq!(
+        cx.update(|cx| cx.windows().len()),
+        0,
+        "the newly created layer is removed instead of being left mapped"
+    );
+    let error = probe
+        .host
+        .read_with(cx, |host, _| host.overlay_error().map(str::to_string));
+    assert!(
+        error
+            .as_deref()
+            .is_some_and(|error| error.contains("input region")),
+        "the failure is recorded: {error:?}"
+    );
+    assert!(probe.host.read_with(cx, |host, _| {
+        host.overlay_status_label().contains("unavailable")
+    }));
+    assert!(!probe.host.read_with(cx, |host, _| host.is_quitting()));
+
+    // Once the failure is gone, a later active phase opens a fresh overlay.
+    probe.host.update(cx, |host, _| {
+        host.simulate_overlay_input_region_failure(false)
+    });
+    probe.core.set_phase(Phase::Idle);
+    pump(cx);
+    probe.core.set_phase(Phase::Recording);
+    pump(cx);
+    assert!(overlay_window(&probe, cx).is_some());
+    assert!(
+        probe
+            .host
+            .read_with(cx, |host, _| host.overlay_error().is_none())
+    );
+}

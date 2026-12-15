@@ -298,6 +298,59 @@ fn external_window() -> Arc<FakeWindow> {
 }
 
 #[tokio::test]
+async fn set_inject_settings_updates_the_next_take() {
+    let addon = FakeAddon::new(Some("t1"));
+    let paste = Arc::new(FakePaste::default());
+    let mut router = Router::new(
+        addon.clone(),
+        external_window(),
+        paste,
+        FakeNotify::default(),
+        settings(InjectMode::Auto),
+    );
+
+    router.set_inject_settings(InjectSettings {
+        mode: InjectMode::Deferred,
+        live_preedit: false,
+        hold_live: false,
+        clipboard: ClipboardMode::Restore,
+        paste_settle_ms: 12,
+    });
+    assert_eq!(router.settings().mode, InjectMode::Deferred);
+    assert!(!router.settings().live_preedit);
+    assert!(!router.settings().hold_live);
+    assert_eq!(router.settings().clipboard, ClipboardMode::Restore);
+    assert_eq!(router.settings().paste_settle_ms, 12);
+
+    // The next take follows the applied mode: Deferred commits the whole text
+    // once through the token at stop instead of live preedit/commits.
+    assert_eq!(
+        router.start(DictationVerb::Toggle).await.unwrap(),
+        StartOutcome::Deferred
+    );
+    router.commit("hello").await.unwrap();
+    assert_eq!(router.stop().await.unwrap(), StopOutcome::Committed);
+    assert_eq!(
+        addon.calls(),
+        vec!["focus_token".to_string(), "commit:t1:hello".to_string()]
+    );
+
+    // Switching to live with hold_live off makes a hold/Start take report the
+    // LiveDisabled status on the next take.
+    router.set_inject_settings(InjectSettings {
+        mode: InjectMode::Live,
+        live_preedit: true,
+        hold_live: false,
+        clipboard: ClipboardMode::Keep,
+        paste_settle_ms: 0,
+    });
+    match router.start(DictationVerb::Start).await.unwrap() {
+        StartOutcome::LiveUnavailable { status, .. } => assert_eq!(status, Status::LiveDisabled),
+        other => panic!("expected LiveDisabled, got {other:?}"),
+    }
+}
+
+#[tokio::test]
 async fn auto_live_commits_with_spacing_and_never_pastes() {
     let addon = FakeAddon::new(Some("t1"));
     let window = external_window();

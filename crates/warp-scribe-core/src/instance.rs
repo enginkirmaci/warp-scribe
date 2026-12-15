@@ -21,6 +21,15 @@ pub struct InstanceLock {
     path: PathBuf,
 }
 
+impl std::fmt::Debug for InstanceLock {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("InstanceLock")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
 impl InstanceLock {
     /// Claim the lock at the exact `instance.lock` path. Returns `Ok(None)`
     /// when another instance holds it; a missing parent is created privately.

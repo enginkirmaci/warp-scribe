@@ -1,10 +1,13 @@
 # ADR 0005 — GPUI surfaces, tray and zero-window lifecycle (T07)
 
-Status: accepted for the gate. The headless probes pass and the agent-run real
-Hyprland checks below passed; the literal typing-in-another-app focus pass and
-the pointer pass-through check remain owner-assisted steps (recorded at the
-end). Nothing here is claimed from headless tests alone for focus, placement
-or the tray.
+Status: accepted for the gate. The headless probes pass, the agent-run real
+Hyprland checks below passed, and the T21 production host live spot-check was
+owner-assisted on 2026-12-15 (live committed text in a Zenity GTK3 entry and
+an Alacritty Wayland terminal, non-focusing overlay, focus-change clipboard
+refusal, tray Start/Stop and clean quit). Pointer pass-through, multi-monitor
+placement and raising an already-open window remain owner-assisted pending
+steps (recorded at the end). Nothing here is claimed from headless tests alone
+for focus, placement or the tray.
 
 Date: 2026-12-15
 Environment: Omarchy 4.6.1, Hyprland 0.57.2 (Lua config), single monitor
@@ -265,30 +268,65 @@ non-overlay step; `hyprctl -j activewindow` stayed on its address.
    window in `hyprctl -j clients`, no `warp-scribe-overlay` layer, no
    `warp-scribe` SNI item. Scratch data folders were removed.
 
+## T21 production host — owner-assisted live spot-check (2026-12-15)
+
+The production T19/T20/T21 host was exercised with the owner on the same
+Hyprland desktop (real app tray + core/door + fcitx5 addon + overlay). No
+transcript content and no key is recorded here or in the logs.
+
+- **Live insertion:** a Zenity GTK3 entry and an Alacritty Wayland terminal
+  both received live committed text at the cursor through the Warp Scribe
+  fcitx5 addon.
+- **Overlay:** the layer-shell overlay was visible during the take and did not
+  take keyboard focus; the active window stayed the target application
+  throughout the insertions.
+- **Focus-change refusal:** when the target changed mid-take, the uncommitted
+  remainder was copied to the clipboard instead of being inserted (the T06
+  clipboard-only fallback; no blind paste).
+- **Tray:** Start and Stop from the tray menu controlled the take alongside
+  the CLI/Right Alt path.
+- **Clean quit:** the explicit quit removed the door endpoint files, dropped
+  the tray and exited the process; no stale endpoint files or leftover
+  process/window/tray item remained.
+- **Logs:** no transcript text or API key appeared in the rolling log.
+
+T21 hardening from the same review cycle (covered by the headless probes in
+`tests/surfaces_probe.rs`):
+
+- Deferred window-creation callbacks re-check the desired state before opening
+  and before assigning the handle: the overlay opens only while the core
+  snapshot is still active and the host is not quitting, and the main window
+  only while the host is not quitting (and no main window already exists).
+  Stale requests are discarded; a window created by a request that went stale
+  is removed instead of being left behind.
+- If clearing the overlay's input region (`set_input_region(Some(&[]))`)
+  fails, the newly created layer window is removed and the overlay is
+  recorded unavailable; a mapped layer with the default full input region is
+  never left behind.
+
 ## Remaining owner-assisted steps
 
-These are the parts of the T07 card that an agent must not perform on the
-owner's focused app:
+These are the remaining parts of the T07/T21 cards that an agent must not
+perform on the owner's focused app:
 
-1. Open a text field in a separate application (terminal/editor/browser),
-   type before the overlay, ask the tray for Show overlay (or trigger a
-   take), type during, hide the overlay, type after. Confirm the text and
-   caret never move to Warp Scribe and `hyprctl -j activewindow` remains that
-   application throughout. (The agent-run check proved the active window does
-   not change; the literal typing pass is the owner's.)
-2. Click once in the target application underneath the overlay's rectangle to
+1. Click once in the target application underneath the overlay's rectangle to
    confirm pointer input passes through (empty input region).
-3. If an existing main window is open, left-click the tray to confirm the
+2. If an existing main window is open, left-click the tray to confirm the
    existing window is raised/focused (the agent-run check opened the main
    window from a closed state; raising an existing Wayland window relies on
    GPUI's `Window::activate_window` xdg-activation request because GPUI 0.3.11
    exposes no API to pass ksni's `current_xdg_activation_token()` to it).
-4. On a multi-monitor machine, check which output receives the overlay with
+3. On a multi-monitor machine, check which output receives the overlay with
    `display_id: None` and whether the T24 display setting is needed (open
    question 3).
-5. Only if X11 must be supported: evaluate the `WindowKind::PopUp`
+4. Only if X11 must be supported: evaluate the `WindowKind::PopUp`
    override-redirect fallback on a live X11 session; the gate session is
    Wayland-only.
+
+The literal typing/live-dictation pass that was open after T07 is covered by
+the T21 owner-assisted spot-check above (Zenity GTK3 entry and Alacritty
+Wayland terminal); pointer pass-through, raising an already-open window and
+multi-monitor placement remain open.
 
 ## Consequences
 

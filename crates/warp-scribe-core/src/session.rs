@@ -134,11 +134,21 @@ impl SessionConfig {
             drain_timeout: crate::provider::DRAIN_TIMEOUT + DRAIN_GRACE,
         }
     }
+
+    /// Apply live settings without changing where recordings are spooled or
+    /// the heartbeat cadence.
+    pub fn apply_settings(&mut self, settings: &Settings) {
+        self.model = settings.model.clone();
+        self.reconnect_context = settings.reconnect_context;
+        self.drain_timeout = crate::provider::DRAIN_TIMEOUT + DRAIN_GRACE;
+    }
 }
 
 pub trait SourceFactory {
     type Source: SoundSource;
     fn open(&mut self) -> Result<Self::Source, AudioError>;
+    /// Apply settings for the next take. Only called while idle.
+    fn apply_settings(&mut self, _settings: &Settings) {}
 }
 
 /// The production PipeWire source. `max_session` is passed to `pw-record`'s
@@ -165,6 +175,10 @@ impl SourceFactory for PwRecordFactory {
 
     fn open(&mut self) -> Result<Self::Source, AudioError> {
         PwRecord::spawn(self.max_session)
+    }
+
+    fn apply_settings(&mut self, settings: &Settings) {
+        self.max_session = Some(Duration::from_secs(settings.max_session_secs.max(1)));
     }
 }
 
@@ -212,6 +226,8 @@ pub trait Connector {
     /// Keep the settings a later reconnect would use in step with a live
     /// `keyterms` edit.
     fn set_keyterms(&mut self, _keyterms: &[String]) {}
+    /// Apply settings for the next take/reconnect. Only called while idle.
+    fn apply_settings(&mut self, _settings: &Settings) {}
 }
 
 /// The production connector over the provider seam. It holds an
@@ -303,6 +319,12 @@ impl Connector for RealtimeConnector {
     fn set_keyterms(&mut self, keyterms: &[String]) {
         self.options.keyterms = keyterms.to_vec();
     }
+
+    fn apply_settings(&mut self, settings: &Settings) {
+        // Provider and key stay; the next connect/reconnect reads the new
+        // language/model/commit/VAD/keyterms/provider options.
+        self.options = LiveOptions::from_settings(settings);
+    }
 }
 
 #[allow(async_fn_in_trait)]
@@ -313,6 +335,8 @@ pub trait SessionInjector {
     async fn stop(&mut self) -> Result<StopOutcome, InjectError>;
     async fn cancel(&mut self);
     async fn abort(&mut self) -> Result<(), InjectError>;
+    /// Apply injection settings for the next take. Only called while idle.
+    fn apply_settings(&mut self, _settings: &Settings) {}
 }
 
 impl<A, W, P, N> SessionInjector for Router<A, W, P, N>
@@ -345,6 +369,10 @@ where
     async fn abort(&mut self) -> Result<(), InjectError> {
         Router::abort(self).await
     }
+
+    fn apply_settings(&mut self, settings: &Settings) {
+        Router::set_inject_settings(self, crate::inject::InjectSettings::from(settings));
+    }
 }
 
 #[allow(async_fn_in_trait)]
@@ -370,6 +398,9 @@ pub trait SessionEffects {
     /// Push the UI state after a phase or transcript change. A fake effects
     /// value has no surface, so the default is a no-op.
     async fn panel(&mut self, _snapshot: &Snapshot) {}
+    /// Apply settings owned by the effects (history model/language/retention,
+    /// future media/tones/UI state). Only called while idle.
+    fn apply_settings(&mut self, _settings: &Settings) {}
 }
 
 /// The object the controller/daemon drives. Implemented by [`Session`] for
@@ -384,6 +415,9 @@ pub trait SessionControl {
     async fn abort_connecting(&mut self);
     fn status(&self) -> Snapshot;
     fn phase(&self) -> Phase;
+    /// Apply saved settings to the session for the next take. Only called
+    /// while no take is active; sync because it only swaps owned config.
+    fn apply_settings(&mut self, _settings: &Settings) {}
 }
 
 impl<F, C, I, E> SessionControl for Session<F, C, I, E>
@@ -423,6 +457,10 @@ where
 
     fn phase(&self) -> Phase {
         Session::phase(self)
+    }
+
+    fn apply_settings(&mut self, settings: &Settings) {
+        Session::apply_settings(self, settings);
     }
 }
 
@@ -499,6 +537,18 @@ where
 
     pub fn phase(&self) -> Phase {
         self.phase
+    }
+
+    /// Apply saved settings to every seam for the next take. The controller
+    /// calls this only while no take is active; live keyterms use
+    /// [`Session::update_keyterms`] instead. The recordings directory and
+    /// heartbeat are construction-time state and stay unchanged.
+    pub fn apply_settings(&mut self, settings: &Settings) {
+        self.config.apply_settings(settings);
+        self.factory.apply_settings(settings);
+        self.connector.apply_settings(settings);
+        self.injector.apply_settings(settings);
+        self.effects.apply_settings(settings);
     }
 
     pub async fn start(&mut self, verb: DictationVerb) -> Result<(), SessionError> {

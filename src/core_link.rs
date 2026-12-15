@@ -224,6 +224,13 @@ struct AppEffects {
 }
 
 impl SessionEffects for AppEffects {
+    fn apply_settings(&mut self, settings: &Settings) {
+        self.model = settings.model.clone();
+        self.language = settings.language.clone();
+        self.retention_days = settings.history_retention_days;
+        self.retention_entries = settings.history_retention_entries;
+    }
+
     async fn listening(&mut self) {}
 
     async fn partial(&mut self, _text: &str) {}
@@ -379,6 +386,12 @@ pub fn start_prepared(
 /// capability/fallback state on the core's status snapshot (the CLI's human
 /// `status` and future doctor read it). This never logs a key or transcript;
 /// a missing fcitx5/addon is a fallback reason, not a startup failure.
+///
+/// Limitation: this is a one-shot startup probe, so `status.live` does not
+/// auto-refresh after an addon install/restart; `doctor` (or a later explicit
+/// refresh) performs its own live check. The status cache also extrapolates
+/// elapsed time only during Connecting/Recording/Finalising, so Error keeps
+/// the elapsed values captured at failure.
 fn spawn_live_probe(handle: Arc<CoreHandle>) {
     let _ = std::thread::Builder::new()
         .name("warp-scribe-live-probe".into())
@@ -423,4 +436,51 @@ fn probe_live() -> LiveStatus {
             },
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn app_effects_apply_settings_updates_history_model_language_and_retention() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recordings/history.json");
+        let (history, _) = History::open(&path);
+        let history = Arc::new(Mutex::new(history));
+        let mut effects = AppEffects {
+            history: history.clone(),
+            model: "old-model".to_string(),
+            language: "old-language".to_string(),
+            retention_days: 30,
+            retention_entries: 1000,
+        };
+        let settings = Settings {
+            model: "scribe_v2_realtime".to_string(),
+            language: "tr".to_string(),
+            history_retention_days: 7,
+            history_retention_entries: 1,
+            ..Settings::default()
+        };
+
+        SessionEffects::apply_settings(&mut effects, &settings);
+        assert_eq!(effects.model, "scribe_v2_realtime");
+        assert_eq!(effects.language, "tr");
+        assert_eq!(effects.retention_days, 7);
+        assert_eq!(effects.retention_entries, 1);
+
+        SessionEffects::history(&mut effects, "bir", Duration::from_secs(1)).await;
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        SessionEffects::history(&mut effects, "iki", Duration::from_secs(1)).await;
+        let entries = history.lock().unwrap().entries().to_vec();
+        assert_eq!(
+            entries.len(),
+            1,
+            "new retention_entries=1 trims the older entry"
+        );
+        assert_eq!(entries[0].text, "iki");
+        assert_eq!(entries[0].model, "scribe_v2_realtime");
+        assert_eq!(entries[0].language, "tr");
+    }
 }

@@ -137,8 +137,8 @@ fn core_link_starts_serves_forwards_quits_and_cleans_up() {
     let home = tempfile::tempdir().expect("scratch home");
     let env = scratch_env(home.path());
 
-    // prepare() runs the one-time importer and loads settings/history; no lock
-    // is taken until start_prepared().
+    // prepare() takes the instance lock first, then runs the one-time importer
+    // and loads settings/history; start_prepared() reuses the carried lock.
     let prepared = control::prepare(&env, false).expect("the core prepares");
     let paths = prepared.paths.clone();
     let fake = FakeSession::new();
@@ -208,21 +208,20 @@ fn core_link_starts_serves_forwards_quits_and_cleans_up() {
     );
     assert!(fake.stops() >= 1);
 
-    // While the first core holds the lock, a second start is refused without
-    // touching the live endpoint.
-    let prepared_two = control::prepare(&env, false).expect("second prepare");
-    let second = control::start_prepared(
-        FakeSession::new(),
-        prepared_two,
-        None,
-        LiveStatus::default(),
-    );
+    // While the first core holds the lock, a second lock-first prepare is
+    // refused before it can import or load settings/history, and the live
+    // endpoint is untouched.
+    let second = control::prepare(&env, false);
     match second {
         Err(ControlError::AlreadyRunning) => {}
         Err(other) => panic!("expected AlreadyRunning, got {other:?}"),
-        Ok(_) => panic!("a second core must not start while the lock is held"),
+        Ok(_) => panic!("a second prepare must not take the lock while it is held"),
     }
     assert!(port_file.is_file());
+    assert!(token_file.is_file());
+    // The lock-first path did not create an import report or new settings.
+    assert!(!paths.import_report_file.exists());
+    assert!(!paths.settings_file.exists());
 
     // The door's quit stops the session, unpublishes the endpoint and releases
     // the lock before replying; the host adapter sees the quit request.

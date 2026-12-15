@@ -22,7 +22,7 @@ use warp_scribe_core::session::{
     Connector, Phase, Pump, PwRecordFactory, RealtimeConnector, Session, SessionConfig,
     SessionEffects, SessionError, SessionInjector, Snapshot, SourceFactory, Transcriber,
 };
-use warp_scribe_core::settings::Settings;
+use warp_scribe_core::settings::{ClipboardMode, InjectMode, Settings};
 
 type Chunk = Result<Option<Vec<i16>>, AudioError>;
 type Event = Result<TranscriptEvent, ProviderError>;
@@ -50,6 +50,7 @@ struct ChannelFactory {
     source: Option<ChannelSource>,
     open_error: Option<AudioError>,
     order: Arc<Mutex<Vec<String>>>,
+    applied: Arc<Mutex<Vec<Settings>>>,
 }
 
 impl SourceFactory for ChannelFactory {
@@ -61,6 +62,10 @@ impl SourceFactory for ChannelFactory {
             return Err(error.clone());
         }
         self.source.take().ok_or(AudioError::Missing)
+    }
+
+    fn apply_settings(&mut self, settings: &Settings) {
+        self.applied.lock().unwrap().push(settings.clone());
     }
 }
 
@@ -114,6 +119,7 @@ struct FakeConnector {
     fail: bool,
     reconnect_fail: bool,
     reconnect_started: Option<mpsc::UnboundedSender<()>>,
+    applied: Arc<Mutex<Vec<Settings>>>,
 }
 
 impl Connector for FakeConnector {
@@ -147,12 +153,17 @@ impl Connector for FakeConnector {
             .pop_front()
             .ok_or_else(|| ProviderError::Connect("no reconnect client".to_string()))
     }
+
+    fn apply_settings(&mut self, settings: &Settings) {
+        self.applied.lock().unwrap().push(settings.clone());
+    }
 }
 
 #[derive(Clone, Default)]
 struct FakeInjector {
     calls: Arc<Mutex<Vec<String>>>,
     fail_commit: bool,
+    applied: Arc<Mutex<Vec<Settings>>>,
 }
 
 impl FakeInjector {
@@ -193,6 +204,10 @@ impl SessionInjector for FakeInjector {
         self.calls.lock().unwrap().push("abort".to_string());
         Ok(())
     }
+
+    fn apply_settings(&mut self, settings: &Settings) {
+        self.applied.lock().unwrap().push(settings.clone());
+    }
 }
 
 #[derive(Clone, Default)]
@@ -203,6 +218,7 @@ struct FakeEffects {
     /// The order of the calls that bracket the microphone, shared with the
     /// source factory so one list shows "pause, open, listening".
     order: Arc<Mutex<Vec<String>>>,
+    applied: Arc<Mutex<Vec<Settings>>>,
 }
 
 impl FakeEffects {
@@ -275,6 +291,10 @@ impl SessionEffects for FakeEffects {
             snapshot.last_transcript
         ));
     }
+
+    fn apply_settings(&mut self, settings: &Settings) {
+        self.applied.lock().unwrap().push(settings.clone());
+    }
 }
 
 #[derive(Clone)]
@@ -326,6 +346,8 @@ struct Harness {
     injector: FakeInjector,
     effects: FakeEffects,
     order: Arc<Mutex<Vec<String>>>,
+    factory_applied: Arc<Mutex<Vec<Settings>>>,
+    connector_applied: Arc<Mutex<Vec<Settings>>>,
     _recordings: tempfile::TempDir,
 }
 
@@ -361,6 +383,8 @@ fn harness(options: Options) -> Harness {
     };
     let source = ChannelSource { chunks: chunk_rx };
 
+    let factory_applied = Arc::new(Mutex::new(Vec::new()));
+    let connector_applied = Arc::new(Mutex::new(Vec::new()));
     let (reconnect_started_tx, reconnect_started_rx) = mpsc::unbounded_channel();
     let mut reconnect_clients = VecDeque::new();
     let mut reconnect_events = Vec::new();
@@ -385,6 +409,7 @@ fn harness(options: Options) -> Harness {
             source: Some(source),
             open_error: options.open_error,
             order: order.clone(),
+            applied: factory_applied.clone(),
         },
         FakeConnector {
             client: Some(client),
@@ -395,6 +420,7 @@ fn harness(options: Options) -> Harness {
             fail: options.fail_connect,
             reconnect_fail: options.reconnect_fail,
             reconnect_started: Some(reconnect_started_tx),
+            applied: connector_applied.clone(),
         },
         injector.clone(),
         effects.clone(),
@@ -421,6 +447,8 @@ fn harness(options: Options) -> Harness {
         injector,
         effects,
         order,
+        factory_applied,
+        connector_applied,
         _recordings: recordings,
     }
 }
@@ -993,10 +1021,19 @@ async fn session_config_and_factories_come_from_settings() {
     settings.reconnect_context = false;
     settings.max_session_secs = 120;
 
-    let config = SessionConfig::from_settings(&settings, &paths);
+    let mut config = SessionConfig::from_settings(&settings, &paths);
     assert_eq!(config.model, "scribe_v2_realtime");
     assert!(!config.reconnect_context);
     assert_eq!(config.recordings_dir, paths.recordings_dir);
+    assert_eq!(config.heartbeat, Duration::from_secs(2));
+    let recordings_before = config.recordings_dir.clone();
+    let mut next = Settings::default();
+    next.model = "scribe_v3_live".to_string();
+    next.reconnect_context = true;
+    config.apply_settings(&next);
+    assert_eq!(config.model, "scribe_v3_live");
+    assert!(config.reconnect_context);
+    assert_eq!(config.recordings_dir, recordings_before);
     assert_eq!(config.heartbeat, Duration::from_secs(2));
     assert_eq!(
         config.drain_timeout,
@@ -1010,6 +1047,94 @@ async fn session_config_and_factories_come_from_settings() {
     assert_eq!(connector.options().model, "scribe_v2_realtime");
     connector.set_keyterms(&["Warp".to_string()]);
     assert_eq!(connector.options().keyterms, vec!["Warp"]);
+}
+
+#[test]
+fn apply_settings_updates_the_session_and_forwards_to_every_hook() {
+    let harness = harness(Options::default());
+    let mut session = harness.session;
+    let mut settings = Settings::default();
+    settings.model = "scribe_v2_realtime".to_string();
+    settings.language = "tr".to_string();
+    settings.commit = "manual".to_string();
+    settings.vad_silence_threshold_secs = 1.0;
+    settings.keyterms = vec!["Warp".to_string(), "Scribe".to_string()];
+    settings.filter_background_audio = true;
+    settings.multilang_mode = true;
+    settings.keepalive_interval_ms = 500;
+    settings.reconnect_context = false;
+    settings.inject = InjectMode::Deferred;
+    settings.live_preedit = false;
+    settings.hold_live = false;
+    settings.clipboard = ClipboardMode::Restore;
+    settings.paste_settle_ms = 42;
+    settings.max_session_secs = 123;
+    settings.history_retention_days = 7;
+    settings.history_retention_entries = 50;
+
+    session.apply_settings(&settings);
+
+    assert_eq!(session.status().model, "scribe_v2_realtime");
+    assert_eq!(
+        harness.factory_applied.lock().unwrap().last(),
+        Some(&settings)
+    );
+    assert_eq!(
+        harness.connector_applied.lock().unwrap().last(),
+        Some(&settings)
+    );
+    assert_eq!(
+        harness.injector.applied.lock().unwrap().last(),
+        Some(&settings)
+    );
+    assert_eq!(
+        harness.effects.applied.lock().unwrap().last(),
+        Some(&settings)
+    );
+}
+
+#[tokio::test]
+async fn production_capture_and_connector_apply_settings_for_the_next_take() {
+    let mut settings = Settings::default();
+    settings.model = "scribe_v2_realtime".to_string();
+    settings.language = "tr".to_string();
+    settings.commit = "manual".to_string();
+    settings.vad_silence_threshold_secs = 1.0;
+    settings.keyterms = vec!["Warp".to_string(), "Scribe".to_string()];
+    settings.filter_background_audio = true;
+    settings.multilang_mode = true;
+    settings.keepalive_interval_ms = 500;
+    settings.max_session_secs = 123;
+
+    let mut connector = RealtimeConnector::scribe(&Settings::default(), None);
+    Connector::apply_settings(&mut connector, &settings);
+    let options = connector.options();
+    assert_eq!(options.model, "scribe_v2_realtime");
+    assert_eq!(options.language.as_deref(), Some("tr"));
+    assert_eq!(options.commit, "manual");
+    assert_eq!(options.vad_silence_threshold_secs, 1.0);
+    assert_eq!(options.keyterms, vec!["Warp", "Scribe"]);
+    assert!(options.filter_background_audio);
+    assert!(options.multilang_mode);
+    assert_eq!(options.keepalive_interval_ms, 500);
+
+    // The provider/key survived the settings swap: a missing key is still the
+    // same readable connect error (no network touched).
+    let mut without_key = RealtimeConnector::scribe(&Settings::default(), None);
+    Connector::apply_settings(&mut without_key, &settings);
+    let error = match without_key.connect().await {
+        Ok(_) => panic!("a connector without a key cannot connect"),
+        Err(error) => error,
+    };
+    assert!(
+        error.to_string().contains("no ElevenLabs API key"),
+        "{error}"
+    );
+
+    let mut factory = PwRecordFactory::from_settings(&Settings::default());
+    assert_eq!(factory.max_session, Some(Duration::from_secs(600)));
+    SourceFactory::apply_settings(&mut factory, &settings);
+    assert_eq!(factory.max_session, Some(Duration::from_secs(123)));
 }
 
 // ---------------------------------------------------------------------------
@@ -1337,6 +1462,7 @@ fn process_harness(max_session: Option<Duration>) -> (ProcessHarness, PathBuf) {
             fail: false,
             reconnect_fail: false,
             reconnect_started: None,
+            applied: Arc::new(Mutex::new(Vec::new())),
         },
         FakeInjector::default(),
         effects.clone(),

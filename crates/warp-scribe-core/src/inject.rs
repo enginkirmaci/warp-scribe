@@ -327,6 +327,15 @@ where
         &self.settings
     }
 
+    /// Replace the settings used by the next take (T19 live settings apply).
+    /// The router is only reconfigured while idle. The clipboard helper keeps
+    /// its construction-time copy: under the accepted T06 clipboard-only
+    /// route `restore` is inert (no paste/restore is ever attempted), so only
+    /// the router's own `paste_settle_ms`/mode/preedit/hold switches matter.
+    pub fn set_inject_settings(&mut self, settings: InjectSettings) {
+        self.settings = settings;
+    }
+
     pub async fn start(&mut self, verb: DictationVerb) -> Result<StartOutcome, InjectError> {
         self.reset();
         let window = self.window.active().await?;

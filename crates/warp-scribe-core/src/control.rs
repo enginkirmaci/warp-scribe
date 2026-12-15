@@ -99,10 +99,14 @@ impl Default for ControlConfig {
 }
 
 /// The prepared state after the first-use import and settings/history load.
-/// `prepare` lets a host build its session from the loaded settings (with
-/// async work if it needs it) and then hand the same state to
-/// [`start_prepared`] without running the importer twice.
-#[derive(Debug, Clone)]
+/// `prepare` takes the instance lock first, loads settings/history, and lets a
+/// host build its session from the loaded settings (with async work if it
+/// needs it) before handing the same state to [`start_prepared`] without
+/// running the importer twice. The carried lock is held for this whole window
+/// and passed to the core thread at [`start_prepared`], so a racing second
+/// launch fails with [`ControlError::AlreadyRunning`] before it can write an
+/// import report, settings or history backup.
+#[derive(Debug)]
 pub struct PreparedCore {
     pub env: Env,
     pub paths: Paths,
@@ -112,6 +116,8 @@ pub struct PreparedCore {
     /// Shared with the controller: session effects may clone this handle to
     /// append finished takes while the controller owns the document.
     pub history: Arc<Mutex<History>>,
+    /// Taken by `prepare`; moved into the core thread by `start_prepared`.
+    lock: Option<InstanceLock>,
 }
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -162,15 +168,26 @@ fn build_prepared(env: &Env, paths: &Paths, confirm_import: bool) -> PreparedCor
         settings,
         warnings,
         history: Arc::new(Mutex::new(history)),
+        lock: None,
     }
 }
 
-/// Run the one-time importer and load settings/history without taking the
-/// instance lock. A host that needs async setup before creating its session
-/// can call this, build the session, then call [`start_prepared`].
+/// Lock-first preparation: take the single-instance lock, then run the
+/// one-time importer and load settings/history. A second launch fails with
+/// [`ControlError::AlreadyRunning`] here, before the importer, settings or
+/// history loader can touch any file. A host that needs async setup before
+/// creating its session can call this, build the session, then call
+/// [`start_prepared`] (which reuses the carried lock).
 pub fn prepare(env: &Env, confirm_import: bool) -> Result<PreparedCore, ControlError> {
     let paths = Paths::discover(env).map_err(|error| ControlError::Paths(error.to_string()))?;
-    Ok(build_prepared(env, &paths, confirm_import))
+    let lock = InstanceLock::acquire(&paths.instance_lock_file)
+        .map_err(|error| ControlError::Instance(error.to_string()))?;
+    let Some(lock) = lock else {
+        return Err(ControlError::AlreadyRunning);
+    };
+    let mut prepared = build_prepared(env, &paths, confirm_import);
+    prepared.lock = Some(lock);
+    Ok(prepared)
 }
 
 /// Start a core around an already-built session. The first-use import runs
@@ -201,25 +218,26 @@ where
     start_prepared_inner(session, prepared, config.host_events, config.live, lock)
 }
 
-/// Start a core from a [`PreparedCore`]: acquires the instance lock (refusing
-/// a second core without touching anything), binds and publishes the door and
-/// serves on a dedicated thread. The importer does not run again here; a
-/// second startup with a previous report or existing new settings leaves them
-/// untouched unless [`prepare`] was called with confirmation.
+/// Start a core from a lock-first [`PreparedCore`]: takes over the instance
+/// lock that `prepare` acquired and carried (a second core was already refused
+/// there), binds and publishes the door and serves on a dedicated thread. The
+/// importer does not run again here; a second startup with a previous report
+/// or existing new settings leaves them untouched unless [`prepare`] was
+/// called with confirmation.
 pub fn start_prepared<S>(
     session: S,
-    prepared: PreparedCore,
+    mut prepared: PreparedCore,
     host_events: Option<Sender<HostEvent>>,
     live: LiveStatus,
 ) -> Result<CoreHandle, ControlError>
 where
     S: SessionControl + Send + 'static,
 {
-    let lock = InstanceLock::acquire(&prepared.paths.instance_lock_file)
-        .map_err(|error| ControlError::Instance(error.to_string()))?;
-    let Some(lock) = lock else {
-        return Err(ControlError::AlreadyRunning);
-    };
+    let lock = prepared.lock.take().ok_or_else(|| {
+        ControlError::Startup(
+            "the prepared core does not hold the instance lock; call prepare() first".to_string(),
+        )
+    })?;
     start_prepared_inner(session, prepared, host_events, live, lock)
 }
 
@@ -240,6 +258,7 @@ where
         settings,
         warnings,
         history,
+        lock: _,
     } = prepared;
 
     let initial = session.status();
@@ -757,17 +776,26 @@ impl<S: SessionControl> Controller<S> {
             Ok(new_settings) => {
                 self.settings = new_settings;
                 self.apply_owned_settings();
-                let snapshot = self.settings_snapshot();
-                self.emit(HostEvent::Settings(snapshot.clone()));
                 let note = if active {
+                    // Only keyterms may change mid-take: forward the new list
+                    // to the live session (and its reconnect options).
                     let keyterms = self.settings.keyterms.clone();
                     match self.session.update_keyterms(&keyterms).await {
                         Ok(()) => "saved and applied to the running take",
                         Err(_) => "saved; the running take kept its old terms",
                     }
                 } else {
+                    // Idle: push the whole settings document into the
+                    // production session seams so the next take uses it
+                    // (model/language/commit/VAD/keyterms/reconnect,
+                    // max_session, router inject/hold/preedit/clipboard and
+                    // effects history model/language/retention).
+                    self.session.apply_settings(&self.settings);
+                    let _ = self.refresh_status();
                     "saved and applied"
                 };
+                let snapshot = self.settings_snapshot();
+                self.emit(HostEvent::Settings(snapshot.clone()));
                 door::Response::settings(snapshot, Some(note.to_string()))
             }
             Err(error) => door::Response::error(error.to_string()),

@@ -147,6 +147,10 @@ pub struct Host {
     overlay_window: Option<AnyWindowHandle>,
     main_open_scheduled: bool,
     overlay_open_scheduled: bool,
+    /// Headless-probe seam: behaves as if clearing the overlay's input region
+    /// failed, so the probe can assert the window is removed and the overlay
+    /// is recorded unavailable. Production never sets this.
+    overlay_input_region_failure: bool,
     snapshot: CoreSnapshot,
     partial: Option<String>,
     level: Vec<f32>,
@@ -188,6 +192,7 @@ impl Host {
             overlay_window: None,
             main_open_scheduled: false,
             overlay_open_scheduled: false,
+            overlay_input_region_failure: false,
             snapshot: CoreSnapshot::default(),
             partial: None,
             level: Vec::new(),
@@ -373,6 +378,9 @@ impl Host {
 
     /// Open the main window, or raise the existing one.
     pub fn open_or_raise_main(&mut self, cx: &mut Context<Self>) {
+        if self.quitting {
+            return;
+        }
         if let Some(window) = self.main_window {
             match window.update(cx, |_, window, _| window.activate_window()) {
                 Ok(()) => {
@@ -395,13 +403,37 @@ impl Host {
             let Some(host) = host.upgrade() else {
                 return;
             };
+            // The request may have gone stale while it sat in the effect
+            // queue: a quit or another open must not be overtaken by a late
+            // window creation. Re-check before opening and again before
+            // assigning the handle.
+            let (quitting, already_open) =
+                host.read_with(&*cx, |host, _| (host.quitting, host.main_window.is_some()));
+            if quitting || already_open {
+                host.update(cx, |host, cx| {
+                    host.main_open_scheduled = false;
+                    if !host.quitting {
+                        tracing::info!("discarding a stale main-window open request");
+                    }
+                    cx.notify();
+                });
+                return;
+            }
             let opened = open_main_window(&host, cx);
             host.update(cx, |host, cx| {
                 host.main_open_scheduled = false;
                 match opened {
                     Ok(window) => {
-                        host.main_window = Some(window);
-                        tracing::info!("main window opened");
+                        if host.quitting || host.main_window.is_some() {
+                            // The host quit (or another request won) while the
+                            // window was being built: remove it instead of
+                            // leaving a window behind after quit.
+                            let _ = window.update(cx, |_, window, _| window.remove_window());
+                            tracing::info!("discarding a stale main-window open request");
+                        } else {
+                            host.main_window = Some(window);
+                            tracing::info!("main window opened");
+                        }
                     }
                     Err(error) => {
                         tracing::error!("could not open the main window: {error}");
@@ -416,7 +448,11 @@ impl Host {
     /// layer-shell creation is recorded and surfaced; no focusable window is
     /// substituted.
     pub fn show_overlay(&mut self, cx: &mut Context<Self>) {
-        if self.overlay_window.is_some() || self.overlay_open_scheduled {
+        if self.quitting
+            || !self.snapshot.is_active()
+            || self.overlay_window.is_some()
+            || self.overlay_open_scheduled
+        {
             return;
         }
         if let Some(reason) = self.overlay_policy.reason() {
@@ -438,17 +474,51 @@ impl Host {
             let Some(host) = host.upgrade() else {
                 return;
             };
-            let opened = open_overlay_window(&host, cx);
+            // A phase change or quit while this request sat in the effect
+            // queue makes it stale: never map an overlay for an idle host.
+            let (quitting, active, already_open, fail_input_region) = host.read_with(
+                &*cx,
+                |host, _| {
+                    (
+                        host.quitting,
+                        host.snapshot.is_active(),
+                        host.overlay_window.is_some(),
+                        host.overlay_input_region_failure,
+                    )
+                },
+            );
+            if quitting || !active || already_open {
+                host.update(cx, |host, cx| {
+                    host.overlay_open_scheduled = false;
+                    if !host.quitting && host.snapshot.is_active() {
+                        tracing::info!("discarding a stale overlay open request");
+                    }
+                    cx.notify();
+                });
+                return;
+            }
+            let opened = open_overlay_window(&host, cx, fail_input_region);
             host.update(cx, |host, cx| {
                 host.overlay_open_scheduled = false;
                 match opened {
                     Ok(window) => {
-                        host.overlay_window = Some(window);
-                        host.overlay_error = None;
-                        tracing::info!(
-                            "overlay shown: layer-shell namespace {} (focus false, keyboard interactivity none)",
-                            overlay::OVERLAY_NAMESPACE
-                        );
+                        if host.quitting
+                            || !host.snapshot.is_active()
+                            || host.overlay_window.is_some()
+                        {
+                            // Stale by the time the window was built: remove
+                            // it so a quit/phase change cannot leave a mapped
+                            // layer behind.
+                            let _ = window.update(cx, |_, window, _| window.remove_window());
+                            tracing::info!("discarding a stale overlay open request");
+                        } else {
+                            host.overlay_window = Some(window);
+                            host.overlay_error = None;
+                            tracing::info!(
+                                "overlay shown: layer-shell namespace {} (focus false, keyboard interactivity none)",
+                                overlay::OVERLAY_NAMESPACE
+                            );
+                        }
                     }
                     Err(error) => {
                         host.overlay_error = Some(error.to_string());
@@ -521,6 +591,11 @@ impl Host {
             return;
         }
         self.quitting = true;
+        // Pending deferred opens must be discarded; their callbacks re-check
+        // `quitting`, and clearing the scheduled flags keeps the host state
+        // honest in the meantime.
+        self.main_open_scheduled = false;
+        self.overlay_open_scheduled = false;
         tracing::info!(
             "explicit quit: removing windows, stopping the tray and shutting down the core"
         );
@@ -582,6 +657,14 @@ impl Host {
         self.quitting
     }
 
+    /// Headless-probe seam: simulate an overlay input-region clear failure so
+    /// the probe can assert that the newly opened layer is removed and the
+    /// overlay is recorded unavailable. Production never calls this.
+    #[doc(hidden)]
+    pub fn simulate_overlay_input_region_failure(&mut self, fail: bool) {
+        self.overlay_input_region_failure = fail;
+    }
+
     /// A one-line summary of the overlay's state for the placeholder window.
     pub fn overlay_status_label(&self) -> String {
         if self.overlay_window.is_some() {
@@ -613,9 +696,16 @@ fn open_main_window(host: &Entity<Host>, cx: &mut App) -> anyhow::Result<AnyWind
 }
 
 /// Open the layer-shell overlay outside any `Host` lease and make it
-/// input-transparent. A missing layer-shell protocol or a failed creation is
-/// an error; no focusable fallback window is ever opened.
-fn open_overlay_window(host: &Entity<Host>, cx: &mut App) -> anyhow::Result<AnyWindowHandle> {
+/// input-transparent. A missing layer-shell protocol, a failed creation or a
+/// failed input-region clear is an error; a newly created window is removed
+/// before returning the error (a mapped layer with the default full input
+/// region could swallow pointer input), and no focusable fallback window is
+/// ever opened.
+fn open_overlay_window(
+    host: &Entity<Host>,
+    cx: &mut App,
+    simulate_input_region_failure: bool,
+) -> anyhow::Result<AnyWindowHandle> {
     let Some(options) = overlay::overlay_window_options() else {
         anyhow::bail!("layer-shell window kind unavailable");
     };
@@ -628,8 +718,22 @@ fn open_overlay_window(host: &Entity<Host>, cx: &mut App) -> anyhow::Result<AnyW
     // passes through the surface (not just the transparent pixels). `None`
     // would mean "the whole surface".
     let empty: &[gpui::Bounds<gpui::Pixels>] = &[];
-    if let Err(error) = window.update(cx, |_, window, _| window.set_input_region(Some(empty))) {
-        tracing::warn!("overlay input region could not be cleared: {error}");
+    let cleared = if simulate_input_region_failure {
+        Err(anyhow::anyhow!(
+            "overlay input region could not be cleared: simulated failure"
+        ))
+    } else {
+        window
+            .update(cx, |_, window, _| window.set_input_region(Some(empty)))
+            .map_err(|error| anyhow::anyhow!("overlay input region could not be cleared: {error}"))
+    };
+    if let Err(error) = cleared {
+        if let Err(remove_error) = window.update(cx, |_, window, _| window.remove_window()) {
+            tracing::warn!(
+                "could not remove the overlay after its input region failed: {remove_error}"
+            );
+        }
+        return Err(error);
     }
     Ok(window)
 }

@@ -60,8 +60,24 @@ fn main() {
 
     // One-time importer first, then settings/history load (T19's prepare), then
     // the production T17 session and the T19 controller/door/instance lock.
+    // prepare() takes the instance lock first, then runs the one-time importer
+    // and loads settings/history. A racing second launch fails here before it
+    // can write an import report, settings or history backup.
     let prepared = match control::prepare(&env, false) {
         Ok(prepared) => prepared,
+        Err(ControlError::AlreadyRunning) => {
+            // Lost the startup race to another instance: a normal launch may
+            // still forward its open; a background launch returns quietly.
+            if !launch.background && warp_scribe_core::door::forward_open(&paths.config_dir) {
+                return;
+            }
+            if launch.background {
+                tracing::info!("another warp-scribe instance is already running");
+                return;
+            }
+            eprintln!("warp-scribe is already running; leaving it alone.");
+            std::process::exit(1);
+        }
         Err(error) => {
             tracing::error!("warp-scribe could not prepare its core: {error}");
             eprintln!("warp-scribe: {error}");

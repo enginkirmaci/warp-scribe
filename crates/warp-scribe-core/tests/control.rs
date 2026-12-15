@@ -37,6 +37,7 @@ struct FakeState {
     phase: Arc<Mutex<Phase>>,
     snapshot: Arc<Mutex<Snapshot>>,
     calls: Arc<Mutex<Vec<String>>>,
+    applied_settings: Arc<Mutex<Vec<settings::Settings>>>,
     start_delay_ms: Arc<AtomicU64>,
     fail_keyterms: Arc<AtomicBool>,
 }
@@ -60,6 +61,7 @@ impl FakeState {
             phase: Arc::new(Mutex::new(phase)),
             snapshot: Arc::new(Mutex::new(snapshot)),
             calls: Arc::new(Mutex::new(Vec::new())),
+            applied_settings: Arc::new(Mutex::new(Vec::new())),
             start_delay_ms: Arc::new(AtomicU64::new(0)),
             fail_keyterms: Arc::new(AtomicBool::new(false)),
         }
@@ -67,6 +69,10 @@ impl FakeState {
 
     fn calls(&self) -> Vec<String> {
         self.calls.lock().unwrap().clone()
+    }
+
+    fn applied_settings(&self) -> Vec<settings::Settings> {
+        self.applied_settings.lock().unwrap().clone()
     }
 
     fn phase(&self) -> Phase {
@@ -157,6 +163,17 @@ impl SessionControl for FakeSession {
 
     fn phase(&self) -> Phase {
         self.state.phase()
+    }
+
+    fn apply_settings(&mut self, settings: &warp_scribe_core::settings::Settings) {
+        self.state
+            .applied_settings
+            .lock()
+            .unwrap()
+            .push(settings.clone());
+        // Mirror the production SessionConfig: the snapshot model follows the
+        // applied settings immediately.
+        self.state.snapshot.lock().unwrap().model = settings.model.clone();
     }
 }
 
@@ -727,6 +744,15 @@ fn settings_get_set_validate_apply_and_refuse_mid_take_changes() {
     assert!(!updated.settings.show_popup);
     assert_eq!(updated.settings.keyterms, vec!["Warp", "Scribe"]);
     assert!(set.note.as_deref().unwrap().contains("applied"));
+    assert_eq!(
+        running.state.applied_settings().len(),
+        1,
+        "an idle settings_set pushes the new document into the session"
+    );
+    assert_eq!(
+        client.status().unwrap().status.unwrap().model,
+        "scribe_v2_realtime"
+    );
     let disk = settings::Settings::load(&running.paths.settings_file)
         .unwrap()
         .0;
@@ -818,6 +844,11 @@ fn settings_get_set_validate_apply_and_refuse_mid_take_changes() {
             .keyterms,
         vec!["Third"]
     );
+    assert_eq!(
+        running.state.applied_settings().len(),
+        1,
+        "mid-take changes never call apply_settings"
+    );
 
     assert!(client.stop().unwrap().ok);
     let mut after = BTreeMap::new();
@@ -825,6 +856,72 @@ fn settings_get_set_validate_apply_and_refuse_mid_take_changes() {
     let applied = client.settings_set(after).unwrap();
     assert!(applied.ok);
     assert!(!applied.settings.unwrap().settings.tones);
+    assert_eq!(running.state.applied_settings().len(), 2);
+}
+
+#[test]
+fn idle_settings_set_pushes_the_whole_document_into_the_session() {
+    let running = start(FakeState::new());
+    let client = client(&running);
+    let mut changes = BTreeMap::new();
+    for (key, value) in [
+        ("model", "scribe_v2_realtime"),
+        ("language", "tr"),
+        ("commit", "manual"),
+        ("inject", "deferred"),
+        ("live_preedit", "false"),
+        ("hold_live", "false"),
+        ("max_session_secs", "123"),
+        ("reconnect_context", "false"),
+        ("history_retention_days", "7"),
+        ("history_retention_entries", "50"),
+        ("keyterms", "Warp, Scribe"),
+        ("clipboard", "restore"),
+        ("paste_settle_ms", "42"),
+    ] {
+        changes.insert(key.to_string(), value.to_string());
+    }
+    let response = client.settings_set(changes).unwrap();
+    assert!(response.ok, "{response:?}");
+    assert!(
+        response
+            .note
+            .as_deref()
+            .unwrap()
+            .contains("saved and applied"),
+        "{:?}",
+        response.note
+    );
+    let applied = running.state.applied_settings();
+    assert_eq!(applied.len(), 1);
+    let settings = &applied[0];
+    assert_eq!(settings.model, "scribe_v2_realtime");
+    assert_eq!(settings.language, "tr");
+    assert_eq!(settings.commit, "manual");
+    assert_eq!(
+        settings.inject,
+        warp_scribe_core::settings::InjectMode::Deferred
+    );
+    assert!(!settings.live_preedit);
+    assert!(!settings.hold_live);
+    assert_eq!(settings.max_session_secs, 123);
+    assert!(!settings.reconnect_context);
+    assert_eq!(settings.history_retention_days, 7);
+    assert_eq!(settings.history_retention_entries, 50);
+    assert_eq!(settings.keyterms, vec!["Warp", "Scribe"]);
+    assert_eq!(
+        settings.clipboard,
+        warp_scribe_core::settings::ClipboardMode::Restore
+    );
+    assert_eq!(settings.paste_settle_ms, 42);
+    let disk = settings::Settings::load(&running.paths.settings_file)
+        .unwrap()
+        .0;
+    assert_eq!(&disk, settings);
+    assert_eq!(
+        client.status().unwrap().status.unwrap().model,
+        "scribe_v2_realtime"
+    );
 }
 
 #[test]
@@ -1064,6 +1161,64 @@ fn stale_endpoint_and_unlocked_lock_file_are_recovered() {
 }
 
 #[test]
+fn lock_first_prepare_refuses_a_second_instance_without_touching_files() {
+    let first = start(FakeState::new());
+    let paths = first.paths.clone();
+    let home = first._dir.path().to_path_buf();
+    let env = Env::new([("HOME", home.to_string_lossy().into_owned())]);
+
+    // While the first core holds the lock, a racing second launch must fail
+    // before the importer/settings/history loaders can touch anything.
+    let old_dir = home.join(".config/omarchy-scribe");
+    fs::create_dir_all(&old_dir).unwrap();
+    fs::write(
+        old_dir.join("config.toml"),
+        "model = \"scribe_v2_realtime\"\nlanguage = \"tr\"\n",
+    )
+    .unwrap();
+    fs::write(old_dir.join("api-key"), "old-fixture-key\n").unwrap();
+    fs::create_dir_all(&paths.config_dir).unwrap();
+    let marker_settings = br#"{"schema_version":1,"model":"marker-model"}"#;
+    let corrupt_history = br#"{"schema_version":1,"entries":"SECRET_SENTINEL"}"#;
+    fs::write(&paths.settings_file, marker_settings).unwrap();
+    fs::write(&paths.history_file, corrupt_history).unwrap();
+    assert!(!paths.import_report_file.exists());
+
+    let error = control::prepare(&env, false).unwrap_err();
+    assert!(matches!(error, ControlError::AlreadyRunning), "{error:?}");
+    assert!(!paths.import_report_file.exists(), "no report written");
+    assert!(!paths.key_file.exists(), "no key copied");
+    assert_eq!(fs::read(&paths.settings_file).unwrap(), marker_settings);
+    assert_eq!(fs::read(&paths.history_file).unwrap(), corrupt_history);
+    assert!(
+        !paths.history_file.with_extension("json.bak").exists(),
+        "history was not opened/backed up"
+    );
+
+    let start_error = control::start(
+        FakeSession {
+            state: FakeState::new(),
+        },
+        ControlConfig::new(env.clone()),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(start_error, ControlError::AlreadyRunning),
+        "{start_error:?}"
+    );
+    assert!(!paths.import_report_file.exists());
+    assert_eq!(fs::read(&paths.settings_file).unwrap(), marker_settings);
+    assert_eq!(fs::read(&paths.history_file).unwrap(), corrupt_history);
+    assert!(!paths.history_file.with_extension("json.bak").exists());
+
+    first.handle.shutdown();
+    // Once the lock is free, prepare proceeds normally (existing new settings
+    // still protect themselves from an implicit overwrite).
+    let prepared = control::prepare(&env, false).expect("prepare succeeds after shutdown");
+    let _ = prepared;
+}
+
+#[test]
 fn prepare_then_start_prepared_uses_the_loaded_settings_and_import() {
     let (dir, env, paths) = scratch();
     let old_dir = dir.path().join(".config/omarchy-scribe");
@@ -1137,6 +1292,29 @@ fn overloaded_connections_are_bounded_and_the_door_survives() {
     wait_for("door to answer ping after overload", || {
         client(&running).ping().is_ok_and(|response| response.ok)
     });
+}
+
+#[test]
+fn forward_helpers_fail_fast_against_a_non_speaking_listener() {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let held = std::thread::spawn(move || {
+        if let Ok((stream, _)) = listener.accept() {
+            // Accept and never answer: the forward budget must still fire.
+            std::thread::sleep(Duration::from_millis(1000));
+            drop(stream);
+        }
+    });
+    let (_dir, _env, paths) = scratch();
+    door::publish_endpoint_in(&paths.config_dir, port, "stale-token").unwrap();
+    let started = Instant::now();
+    assert!(!door::forward_open(&paths.config_dir));
+    assert!(
+        started.elapsed() < Duration::from_millis(1000),
+        "forward helpers must use the short budget: {:?}",
+        started.elapsed()
+    );
+    let _ = held.join();
 }
 
 #[test]
