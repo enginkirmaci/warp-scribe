@@ -1,0 +1,5 @@
+# Eski ayarlar — çok dilli başlık
+model = "scribe_v3_live"
+language = "türkçe"
+keyterms = ["İstanbul", "ğ", "ş"]
+inject = [

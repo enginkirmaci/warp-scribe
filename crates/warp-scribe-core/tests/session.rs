@@ -882,6 +882,93 @@ async fn cancel_deletes_the_spool_and_resets_the_phase() {
 }
 
 #[tokio::test]
+async fn a_source_end_with_a_failed_drain_reports_error_and_keeps_the_spool() {
+    let harness = harness(Options {
+        drain_hang: true,
+        drain_timeout: Duration::from_millis(50),
+        ..Options::default()
+    });
+    started(&harness);
+    let mut session = harness.session;
+    session.start(DictationVerb::Toggle).await.unwrap();
+    let spool = session.status().spool.unwrap();
+    harness.chunks.send(Ok(None)).unwrap();
+
+    let error = session.pump().await.unwrap_err();
+    assert!(
+        matches!(error, SessionError::DrainTimeout(_)),
+        "a failed drain at source end must not be reported as Finished: {error:?}"
+    );
+    assert_eq!(session.phase(), Phase::Error);
+    assert!(spool.exists(), "the failed take keeps its WAV for retry");
+    assert!(session.status().spool.is_some());
+    assert!(
+        harness
+            .effects
+            .calls()
+            .iter()
+            .any(|call| call.starts_with("error:")),
+        "{:?}",
+        harness.effects.calls()
+    );
+}
+
+#[tokio::test]
+async fn cancel_after_a_failure_preserves_the_kept_wav() {
+    let harness = harness(Options::default());
+    started(&harness);
+    let mut session = harness.session;
+    session.start(DictationVerb::Toggle).await.unwrap();
+    let spool = session.status().spool.unwrap();
+    push_chunk(&harness.chunks, 3);
+    assert_eq!(session.pump().await.unwrap(), Pump::Continue);
+    harness
+        .events
+        .send(Err(ProviderError::Server(ServerError::new(
+            "quota_exceeded",
+        ))))
+        .unwrap();
+    assert!(session.pump().await.is_err());
+    assert_eq!(session.phase(), Phase::Error);
+    assert!(spool.exists());
+
+    session.cancel().await;
+    assert_eq!(session.phase(), Phase::Idle);
+    assert!(
+        spool.exists(),
+        "cancel in Error must not delete the kept WAV"
+    );
+    assert_eq!(session.status().spool.as_deref(), Some(spool.as_path()));
+}
+
+#[tokio::test]
+async fn cancel_after_abort_connecting_preserves_the_spool() {
+    let harness = harness(Options {
+        connect_delay: Duration::from_secs(10),
+        ..Options::default()
+    });
+    let mut session = harness.session;
+    {
+        let start = session.start(DictationVerb::Toggle);
+        tokio::pin!(start);
+        tokio::select! {
+            result = &mut start => panic!("start finished unexpectedly: {result:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+        }
+    }
+    session.abort_connecting().await;
+    let spool = session.status().spool.unwrap();
+    assert!(spool.exists());
+    session.cancel().await;
+    assert_eq!(session.phase(), Phase::Idle);
+    assert!(
+        spool.exists(),
+        "cancel in Idle must not delete the aborted take's WAV"
+    );
+    assert_eq!(session.status().spool.as_deref(), Some(spool.as_path()));
+}
+
+#[tokio::test]
 async fn update_keyterms_reaches_the_live_client() {
     let harness = harness(Options::default());
     started(&harness);

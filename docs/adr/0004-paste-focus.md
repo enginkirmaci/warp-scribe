@@ -290,6 +290,11 @@ test logs.
   may not paste. That is a failure to insert (never a duplicate/retarget).
 - The clipboard itself is owned by T16's router; this module never sets or
   restores clipboard contents and never checks clipboard emptiness.
+- Under Option A no synthetic paste is sent, so T16's `clipboard = restore`
+  policy has no observable effect in v0.1: a no-context/focus-loss take copies
+  the transcript and reports "copied" (keep semantics). The restore helpers are
+  implemented and unit-tested for a future approved paste route (T25/T06 Option
+  B).
 - Virtual-keyboard injection is a compositor capability (wlroots protocol);
   compositors without it fail with `ProtocolUnavailable`. No `wtype`,
   `dotool`, `hyprctl`, Omarchy helper or Hyprland IPC is used.

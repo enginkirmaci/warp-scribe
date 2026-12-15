@@ -479,6 +479,45 @@ fn a_malformed_old_config_imports_nothing_and_never_echoes_values() {
 }
 
 #[test]
+fn a_multibyte_malformed_config_reports_a_safe_position_and_retries_when_fixed() {
+    let fx = Fixture::new();
+    fx.install_config("malformed-multibyte.toml");
+    fx.install_default_key();
+
+    let first = import::import(&fx.paths, &fx.env);
+    assert_eq!(first.status, ImportStatus::MalformedConfig);
+    assert!(first.report_written);
+    assert!(!fx.paths.settings_file.exists());
+    assert!(!fx.paths.key_file.exists());
+    let parser = first.report.parser_error.as_deref().unwrap();
+    assert!(parser.contains("invalid TOML at line"), "{parser}");
+    assert!(!parser.contains("türkçe"), "{parser}");
+    assert!(!parser.contains("İstanbul"), "{parser}");
+    assert!(fx.paths.import_report_file.exists());
+
+    // A parser-error report is not a completed import: fix the old config and
+    // the next default startup imports it.
+    fx.install_config("partial.toml");
+    let second = import::import(&fx.paths, &fx.env);
+    assert_eq!(second.status, ImportStatus::Imported);
+    assert!(second.report_written);
+    let (settings, _) = Settings::load(&fx.paths.settings_file).unwrap();
+    assert_eq!(settings.model, "scribe_v2_realtime");
+    assert!(!settings.show_popup);
+    assert_eq!(report_from_disk(&fx.paths).status, ImportStatus::Imported);
+
+    // Now the completed report is the one-time marker.
+    let report_bytes = fs::read(&fx.paths.import_report_file).unwrap();
+    let third = import::import(&fx.paths, &fx.env);
+    assert_eq!(third.status, ImportStatus::AlreadyImported);
+    assert!(!third.report_written);
+    assert_eq!(
+        fs::read(&fx.paths.import_report_file).unwrap(),
+        report_bytes
+    );
+}
+
+#[test]
 fn malformed_config_with_env_key_still_imports_nothing_and_leaks_nothing() {
     let fx = Fixture::new();
     fx.install_config("malformed.toml");

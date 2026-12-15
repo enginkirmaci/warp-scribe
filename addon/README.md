@@ -38,11 +38,11 @@ through fcitx5's DBusFrontend input contexts. It never touches the owner's
 service, bus, compositor or config. It skips (CTest code 77) when fcitx5,
 dbus-daemon or python3-dbus/gi are unavailable.
 
-## CI job seed (lead-owned files)
+## CI job and app metadata (landed; lead-owned files)
 
-`.github/workflows/ci.yml` and `app.toml` are lead-owned. Suggested CI job to
-build against fcitx5 5.1.x headers (Ubuntu 24.04 has fcitx5 5.1.7; Arch has
-5.1.24, as verified locally):
+`.github/workflows/ci.yml` and `app.toml` are lead-owned. The workflow carries
+the `fcitx5 addon` job below (Ubuntu 24.04 has fcitx5 5.1.7; Arch has 5.1.24,
+as verified locally), and `app.toml` declares the build hook:
 
 ```yaml
   addon:
@@ -64,9 +64,8 @@ build against fcitx5 5.1.x headers (Ubuntu 24.04 has fcitx5 5.1.7; Arch has
           ctest --test-dir build/addon --output-on-failure
 ```
 
-Suggested declaration in `app.toml` (lead-owned):
-
 ```toml
+# app.toml
 linux_extra_build = "scripts/build-addon"
 ```
 

@@ -115,8 +115,9 @@ impl History {
     ///
     /// A corrupt file or an unknown `schema_version` is copied aside to
     /// `history.json.bak` and replaced by an empty history; warnings say so
-    /// and never contain transcript text. The old file is not destroyed, so
-    /// a future build can still read it.
+    /// and never contain transcript text (a JSON parse warning carries only
+    /// the line and column, never serde's type/value message). The old file is
+    /// not destroyed, so a future build can still read it.
     pub fn open(path: impl Into<PathBuf>) -> (Self, Vec<String>) {
         let path = path.into();
         let mut warnings = Vec::new();
@@ -147,12 +148,8 @@ impl History {
                 warnings,
             ),
             Ok(doc) => {
-                warnings.push(format!(
-                    "{} is schema_version {}, not {VERSION}; kept as .bak and started fresh",
-                    path.display(),
-                    doc.schema_version
-                ));
-                let _ = backup(&path);
+                let reason = format!("schema_version {} is not {VERSION}", doc.schema_version);
+                warnings.push(backup_warning(&path, &reason));
                 (
                     Self {
                         path,
@@ -163,11 +160,15 @@ impl History {
                 )
             }
             Err(error) => {
-                warnings.push(format!(
-                    "{} is not valid history JSON ({error}); kept as .bak and started fresh",
-                    path.display()
-                ));
-                let _ = backup(&path);
+                // Never embed serde's Display here: it echoes wrong-typed
+                // values (a corrupt history must not put transcript text into
+                // a warning or log). Position only is safe.
+                let reason = format!(
+                    "not valid history JSON at line {}, column {}",
+                    error.line(),
+                    error.column()
+                );
+                warnings.push(backup_warning(&path, &reason));
                 (
                     Self {
                         path,
@@ -311,7 +312,15 @@ impl History {
 /// history is reported, not repaired.
 pub fn inspect(path: &Path) -> Result<usize, String> {
     let bytes = fs::read(path).map_err(|error| error.to_string())?;
-    let doc: Document = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+    // Position only: serde's Display can echo a wrong-typed value, which may
+    // be transcript text in a hand-corrupted file.
+    let doc: Document = serde_json::from_slice(&bytes).map_err(|error| {
+        format!(
+            "not valid history JSON at line {}, column {}",
+            error.line(),
+            error.column()
+        )
+    })?;
     if doc.schema_version != VERSION {
         return Err(format!(
             "schema_version {} is not {VERSION}; the app will keep it as .bak",
@@ -319,6 +328,21 @@ pub fn inspect(path: &Path) -> Result<usize, String> {
         ));
     }
     Ok(doc.entries.len())
+}
+
+/// Build the warning after a corrupt/unknown-version history was found. The
+/// backup is best effort; the claim is only made when the copy succeeded.
+fn backup_warning(path: &Path, reason: &str) -> String {
+    match backup(path) {
+        Ok(()) => format!(
+            "{}: {reason}; kept as .bak and started fresh",
+            path.display()
+        ),
+        Err(error) => format!(
+            "{}: {reason}; could not write .bak ({error}); starting with an empty history",
+            path.display()
+        ),
+    }
 }
 
 /// Copy a file that could not be read to `<name>.bak`, replacing an older

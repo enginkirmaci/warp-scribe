@@ -52,8 +52,10 @@ headers, so the rules are unit-tested against a fake context.
 - Token strings are opaque capability handles for this local API, not a
   secret. They contain no pointer values or client data; only a sequence
   number.
-- `Version` and `GetFocusToken` are safe probes: neither mutates client state;
-  an empty token means no focused input context.
+- `Version` is a pure availability probe and mutates nothing. `GetFocusToken`
+  reads the focused input context; when focus moved it may clear Warp Scribe's
+  own stale preedit/token, but it never touches another client's preedit or
+  commits text. An empty token means no focused input context.
 
 ### Preedit and commit rules
 

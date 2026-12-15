@@ -75,12 +75,18 @@ pub enum ImportStatus {
     NothingToImport,
     /// New settings already exist; explicit confirmation is required.
     NeedsConfirmation,
-    /// A previous import report exists; nothing was touched.
+    /// A previous *completed* import report exists; nothing was touched.
+    /// A report whose status is [`MalformedConfig`](Self::MalformedConfig) or
+    /// [`Failed`](Self::Failed) is not a completion marker: the next default
+    /// startup tries the import again once the old config is fixed.
     AlreadyImported,
-    /// The old config is not valid TOML; nothing was imported.
+    /// The old config is not valid TOML; nothing was imported. The parser
+    /// error (line/column/message only, never source values) is recorded in
+    /// the report, but this status does not complete the one-time import.
     MalformedConfig,
     /// The old config could not be read or the new settings could not be
-    /// written; nothing was imported.
+    /// written; nothing was imported. Like `MalformedConfig`, this does not
+    /// complete the one-time import and is retried on the next default run.
     Failed,
 }
 
@@ -316,7 +322,13 @@ pub fn import(paths: &Paths, env: &Env) -> ImportOutcome {
 }
 
 /// Run the importer. This is the function the first-use startup path calls
-/// before loading settings; a second call without confirmation is a no-op.
+/// before loading settings.
+///
+/// A previous report with status `Imported` (or `AlreadyImported`) marks the
+/// one-time import as completed and is a no-op without explicit confirmation.
+/// A report from a malformed or failed attempt is written for diagnosis but
+/// does **not** count as completed: the next default startup retries once the
+/// old config is fixed (or reports the same error again).
 pub fn run(paths: &Paths, env: &Env, options: &ImportOptions) -> ImportOutcome {
     let confirm = options.confirm_overwrite;
     let old_config_present = paths.old.config_file.exists();
@@ -328,21 +340,21 @@ pub fn run(paths: &Paths, env: &Env, options: &ImportOptions) -> ImportOutcome {
         return outcome(paths, report, false);
     }
 
-    // One-time marker: a written report means the import already ran.
+    // One-time marker: only a completed report (not a parser error or a
+    // failed attempt) means the import already ran. A malformed/failed report
+    // stays on disk for diagnosis; the next default startup retries.
     if paths.import_report_file.exists() && !confirm {
         if let Ok(text) = fs::read_to_string(&paths.import_report_file)
             && let Ok(report) = serde_json::from_str::<ImportReport>(&text)
+            && !report.failed()
         {
             let mut outcome = outcome(paths, report, false);
             outcome.status = ImportStatus::AlreadyImported;
             return outcome;
         }
-        let mut report = baseline(paths, ImportStatus::AlreadyImported);
-        report.error = Some(format!(
-            "the existing report {} could not be read; pass explicit confirmation to re-import",
-            paths.import_report_file.display()
-        ));
-        return outcome(paths, report, false);
+        // An unreadable report or a malformed/failed one is not a completed
+        // import: fall through to the attempt below (existing new settings are
+        // still protected by the confirmation check).
     }
 
     // Existing new settings are never overwritten without explicit consent.
@@ -542,17 +554,25 @@ fn baseline(paths: &Paths, status: ImportStatus) -> ImportReport {
 /// in a hand-edited config. The report must never echo config values.
 fn parser_error(text: &str, error: &toml::de::Error) -> String {
     let message = error.message();
-    match error.span() {
-        Some(span) => {
-            let offset = span.start.min(text.len());
-            let before = &text[..offset];
-            let line = before.bytes().filter(|byte| *byte == b'\n').count() + 1;
-            let line_start = before.rfind('\n').map_or(0, |index| index + 1);
-            let column = text[line_start..offset].chars().count() + 1;
+    match error.span().and_then(|span| line_column(text, span.start)) {
+        Some((line, column)) => {
             format!("invalid TOML at line {line}, column {column}: {message}")
         }
         None => format!("invalid TOML: {message}"),
     }
+}
+
+/// One-based (line, column) for a byte offset, or `None` when the offset is
+/// past the text or not on a UTF-8 character boundary. The TOML parser's span
+/// can name a byte inside a multibyte character; slicing there would panic,
+/// and a parser diagnostic must never crash the import.
+fn line_column(text: &str, offset: usize) -> Option<(usize, usize)> {
+    let offset = offset.min(text.len());
+    let before = text.get(..offset)?;
+    let line = before.bytes().filter(|byte| *byte == b'\n').count() + 1;
+    let line_start = before.rfind('\n').map_or(0, |index| index + 1);
+    let column = before[line_start..].chars().count() + 1;
+    Some((line, column))
 }
 
 struct MappedField {
@@ -1004,4 +1024,19 @@ pub enum ImportError {
 /// Serialize an outcome's report (for the UI/CLI); never includes a key.
 pub fn report_json(outcome: &ImportOutcome) -> String {
     outcome.report.to_json_pretty()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::line_column;
+
+    #[test]
+    fn line_column_refuses_a_byte_inside_a_multibyte_character() {
+        // "ağ" is a (1 byte) + ğ (2 bytes); offset 2 is inside ğ.
+        assert_eq!(line_column("ağ", 3), Some((1, 3)));
+        assert_eq!(line_column("ağ", 2), None);
+        assert_eq!(line_column("ağ", 99), Some((1, 3)));
+        assert_eq!(line_column("a\nbğ", 4), None);
+        assert_eq!(line_column("a\nbğ", 5), Some((2, 3)));
+    }
 }

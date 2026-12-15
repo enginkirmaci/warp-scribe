@@ -105,6 +105,50 @@ fn corrupt_file_is_kept_as_bak_and_replaced() {
 }
 
 #[test]
+fn json_parse_warnings_never_echo_transcript_values() {
+    // serde echoes wrong-typed string values in its Display; neither the open
+    // warning nor inspect's error may carry transcript text.
+    let sentinel = "SECRET_SENTINEL";
+    for document in [
+        format!(r#"{{"schema_version":1,"entries":"{sentinel}"}}"#),
+        format!(
+            r#"{{"schema_version":1,"entries":[{{"id":"x","started_at":"{sentinel}","ended_at":2,"model":"m","language":"tr","text":"t","duration_ms":1}}]}}"#
+        ),
+        format!(
+            r#"{{"schema_version":1,"entries":[{{"id":"x","started_at":1,"ended_at":2,"model":"m","language":"tr","text":"{sentinel}","duration_ms":"x"}}]}}"#
+        ),
+    ] {
+        let (_dir, path) = temp_path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &document).unwrap();
+
+        let (history, warnings) = History::open(&path);
+        assert!(history.is_empty());
+        assert_eq!(warnings.len(), 1);
+        let warning = &warnings[0];
+        assert!(
+            !warning.contains(sentinel),
+            "warning leaked transcript: {warning}"
+        );
+        assert!(
+            warning.contains("not valid history JSON at line 1, column"),
+            "{warning}"
+        );
+        assert!(warning.contains(".bak"), "{warning}");
+
+        let error = warp_scribe_core::history::inspect(&path).unwrap_err();
+        assert!(
+            !error.contains(sentinel),
+            "inspect leaked transcript: {error}"
+        );
+        assert!(
+            error.contains("not valid history JSON at line 1, column"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn unknown_version_is_kept_as_bak() {
     let (_dir, path) = temp_path();
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();

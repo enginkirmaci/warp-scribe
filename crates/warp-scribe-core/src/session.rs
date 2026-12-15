@@ -637,7 +637,11 @@ where
                 Ok(Pump::Continue)
             }
             Step::Source(Ok(None)) => {
-                let _ = self.stop().await;
+                // A clean source end stops like a key release, but a stop or
+                // drain failure must surface as an error (the outer `pump`
+                // records the failure once and keeps the WAV), not as a quiet
+                // `Finished` while the phase is Error.
+                self.stop_inner().await?;
                 Ok(Pump::Finished)
             }
             Step::Source(Err(error)) => Err(SessionError::Audio(error)),
@@ -759,6 +763,14 @@ where
     }
 
     pub async fn cancel(&mut self) {
+        // A cancel discards the audio of a take that is still being captured.
+        // A failed take (Error) or an aborted connecting take (Idle with a
+        // spool path) keeps its finalised WAV for retry-last: cancelling after
+        // the failure must not delete that recovery copy.
+        let discard_audio = matches!(
+            self.phase,
+            Phase::Connecting | Phase::Recording | Phase::Finalising
+        );
         if let Some(source) = self.source.as_mut() {
             source.stop().await;
         }
@@ -768,13 +780,15 @@ where
         self.source = None;
         self.client = None;
         self.injector.cancel().await;
-        if let Some(spool) = self.spool.take() {
-            let _ = spool.settle(TakeOutcome::Empty);
+        if discard_audio {
+            if let Some(spool) = self.spool.take() {
+                let _ = spool.settle(TakeOutcome::Empty);
+            }
+            if let Some(path) = self.spool_path.clone() {
+                let _ = settle_path(&path, TakeOutcome::Empty);
+            }
+            self.spool_path = None;
         }
-        if let Some(path) = self.spool_path.clone() {
-            let _ = settle_path(&path, TakeOutcome::Empty);
-        }
-        self.spool_path = None;
         self.set_phase(Phase::Idle);
         self.started = None;
         let snapshot = self.status();
