@@ -1,8 +1,8 @@
 # ADR 0001 — User-local fcitx5 addon loading and coexistence (T03)
 
-Status: accepted for the gate, with the live service installation/restart
-STILL OWNER-ASSISTED (no owner fcitx5 service or system directory was changed
-while proving this).
+Status: accepted for the gate. The user-local route was proven on the isolated
+fcitx5 5.1.24 instance and then, on 2026-12-15 with owner approval, installed
+and verified on the live session bus; no system-directory write was made.
 
 Date: 2026-12-15
 Environment: Omarchy 4.6.1, Hyprland 0.57.2 (Lua config), fcitx5 5.1.24
@@ -214,15 +214,28 @@ share/warp-scribe/fcitx5/libwarp_scribe_commit.so
   session environment (or the admin fallback).
 - An existing owner `FCITX_ADDON_DIRS` must be preserved/appended, not
   overwritten.
-- The live owner service still has no drop-in: nothing changes until the
-  owner explicitly installs it and restarts fcitx5. The isolated test only
-  proves the loader and layout behavior with the same fcitx5 5.1.24 binary.
+- The live owner service was initially untouched; the owner later approved the
+  user-local install and fcitx5 restart (see the verification below).
 - Old addon coexistence was shown by both objects being exported and both
   addon ids being listed; no shared id, path or interface collision exists.
 
-## Live owner-assisted steps still pending
+## Live owner-assisted verification (completed 2026-12-15)
 
-These are deliberately **not** performed by the agent:
+The owner approved `warp-scribe-cli addon install` and the fcitx5 restart.
+`scripts/build-addon` staged the payload, `WARP_SCRIBE_ADDON_DIR=... addon
+install` created only the four user-owned files listed below and ran
+`systemctl --user daemon-reload`, then the owner-approved
+`systemctl --user restart omarchy-fcitx5.service` restarted the unit (new
+PID 2045595; drop-in present; `FCITX_ADDON_DIRS` includes the payload and
+`/usr/lib/fcitx5`). `busctl --user introspect org.fcitx.Fcitx5 /warp_scribe`
+showed `io.github.enginkirmaci.WarpScribe1` with `Version`, `GetFocusToken`,
+`SetPreeditFor`, `CommitStringFor`, `CommitString`, `SetPreedit`; the old
+`/scribe` object still showed `io.github.omarchy.Scribe1`; `GetAddonsV2`
+listed both `warp_scribe_commit` and `scribe_commit`; `warp-scribe-cli addon
+status` reported `installed`, `loaded: true`, `restart needed: false`; no
+root-owned fcitx5 file changed.
+
+Original owner-assisted steps (now performed):
 
 1. Stage the payload to `~/.local/share/warp-scribe/fcitx5/` and copy
    `warp_scribe_commit.conf` to `~/.local/share/fcitx5/addon/` (user-owned

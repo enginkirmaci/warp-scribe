@@ -1,10 +1,9 @@
 # ADR 0002 — Focus-token addon contract and commit/preedit matrix (T04)
 
-Status: implementation and isolated automated tests PASS. The real-application
-live matrix is **OWNER-ASSISTED PENDING** — it cannot be run by the agent
-without touching the owner's desktop, fcitx5 service or compositor, and no
-transcript text may be recorded. The table in "Owner-assisted live matrix"
-below is the evidence record to fill in.
+Status: implementation and isolated automated tests PASS. Owner-assisted live
+spot checks on the production app PASS on 2026-12-15 (see "Live spot checks");
+the full multi-app matrix below is still **OWNER-ASSISTED PENDING**. No
+transcript text is recorded here.
 
 Date: 2026-12-15
 Addon: `warp_scribe_commit`, `libwarp_scribe_commit.so`, object `/warp_scribe`,
@@ -220,6 +219,22 @@ The test is CTest-registered and exits 77 (skip) if fcitx5, dbus-daemon or
 the Python D-Bus bindings are unavailable. No owner service, session bus,
 compositor, config or real application is used. All text used by tests is
 fixed synthetic sample text.
+
+## Live spot checks (2026-12-15, owner-assisted)
+
+The production app ran with the installed user-local addon on the owner's
+session (`/warp_scribe` and old `/scribe` both loaded). A Zenity GTK3 entry
+with an input context received live committed text while the overlay was
+shown; the active window remained the entry throughout. An Alacritty Wayland
+terminal with a focused input context also received the live committed text
+at the cursor (verified by flushing the terminal line with Enter; the line
+matched the stored history entry). In an earlier terminal attempt the focus
+moved during the take: the addon reported focus change, live typing stopped,
+the remainder was copied to the clipboard instead of being inserted into a
+different window, and no live text reached the terminal. The overlay stayed
+non-focusing in all takes. The full matrix below (GTK4 Wayland/XWayland,
+Chromium, Qt, no-field window, Right Alt held, fcitx inactive and old-addon
+coexistence per app) remains pending and is not claimed.
 
 ## Owner-assisted live matrix — PENDING
 
