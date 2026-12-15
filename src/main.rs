@@ -9,9 +9,11 @@ use std::ffi::OsStr;
 
 use gpui::{AppContext as _, QuitMode};
 use gpui_platform::application;
-use warp_scribe::host::{AppEvent, Host, HostConfig, Launch};
+use warp_scribe::host::{Host, HostConfig, HostEvent, Launch};
 use warp_scribe::overlay::OverlayPolicy;
-use warp_scribe::{door, instance, logging, paths, theme};
+use warp_scribe::{core_link, logging, theme};
+use warp_scribe_core::control::{self, ControlError, LiveStatus};
+use warp_scribe_core::paths::{Env, Paths};
 
 /// Whether one launch argument asks for the support line. It takes an
 /// `OsStr` so non-UTF-8 argv can never panic before the answer.
@@ -27,58 +29,86 @@ fn main() {
     }
 
     let launch = Launch::parse(std::env::args_os().skip(1));
-    let data_dir = paths::AppPaths::config_dir();
-
-    // A live instance takes the launch. A normal second launch forwards
-    // "open" and exits; a repeated `--background` launch (a second autostart
-    // trigger) only checks the instance is alive and exits without opening a
-    // window or starting a second core.
-    if launch.background {
-        if door::forward(&data_dir, door::cmd::PING) {
-            return;
-        }
-    } else if door::forward(&data_dir, door::cmd::OPEN) {
-        return;
-    }
-
-    // The door may not be bound yet, or a crashed run may have left a stale
-    // endpoint. The lock keeps the data folder single-writer either way; the
-    // kernel releases it however this process ends.
-    let _instance = match instance::InstanceLock::acquire_in(&data_dir) {
-        Ok(Some(lock)) => lock,
-        Ok(None) => {
-            eprintln!("warp-scribe is already running; its door did not answer. Leaving it alone.");
-            std::process::exit(1);
-        }
+    let env = Env::from_process();
+    let paths = match Paths::discover(&env) {
+        Ok(paths) => paths,
         Err(error) => {
-            eprintln!("warp-scribe could not take its instance lock: {error}");
+            eprintln!("warp-scribe could not resolve its data folders: {error}");
             std::process::exit(1);
         }
     };
 
-    let _log_guard = logging::initialize();
-    // crashes reach the rolling log
+    // A live instance takes the launch before any lock, log, core or window:
+    // a normal second launch forwards `open`, a repeated `--background`
+    // autostart launch only pings; both exit without creating a second core.
+    if launch.background {
+        if warp_scribe_core::door::forward_ping(&paths.config_dir) {
+            return;
+        }
+    } else if warp_scribe_core::door::forward_open(&paths.config_dir) {
+        return;
+    }
+
+    let _log_guard = logging::initialize(&paths.logs_dir);
+    // crashes reach the rolling log; a stale endpoint/lock is recovered by the
+    // core's next start (the kernel releases the lock when this process ends)
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         tracing::error!("panic: {info}");
         default_hook(info);
     }));
 
+    // One-time importer first, then settings/history load (T19's prepare), then
+    // the production T17 session and the T19 controller/door/instance lock.
+    let prepared = match control::prepare(&env, false) {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            tracing::error!("warp-scribe could not prepare its core: {error}");
+            eprintln!("warp-scribe: {error}");
+            std::process::exit(1);
+        }
+    };
+    for warning in &prepared.warnings {
+        // Settings/history/import sentences only; never an API key.
+        tracing::warn!("{warning}");
+    }
+    let core = match core_link::start_prepared(prepared, None, LiveStatus::default()) {
+        Ok(core) => core,
+        Err(ControlError::AlreadyRunning) => {
+            // Lost the startup race to another instance: a normal launch may
+            // still forward its open; a background launch returns quietly.
+            if !launch.background && warp_scribe_core::door::forward_open(&paths.config_dir) {
+                return;
+            }
+            if launch.background {
+                tracing::info!("another warp-scribe instance is already running");
+                return;
+            }
+            eprintln!("warp-scribe is already running; leaving it alone.");
+            std::process::exit(1);
+        }
+        Err(error) => {
+            tracing::error!("warp-scribe could not start its core: {error}");
+            eprintln!("warp-scribe: {error}");
+            std::process::exit(1);
+        }
+    };
+
     let overlay_policy = OverlayPolicy::detect();
-    let (events_tx, events_rx) = std::sync::mpsc::channel::<AppEvent>();
+    let (events_tx, events_rx) = std::sync::mpsc::channel::<HostEvent>();
 
     application()
         // The tray app outlives its last window: only Host::quit exits, and
-        // that path stops capture (later), flushes state, drops the door and
-        // the tray, then calls App::quit.
+        // that path stops capture, flushes state, drops the door and the tray,
+        // then calls App::quit.
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx: &mut gpui::App| {
             warpui_kit_core::bootstrap::init(cx, None, false, theme::apply_kit_theme);
 
             let config = HostConfig {
-                data_dir,
                 launch,
                 overlay_policy,
+                core: Box::new(core),
                 events_tx,
                 events_rx,
                 start_tray: true,

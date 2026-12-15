@@ -1,21 +1,18 @@
 //! The live overlay: a non-focusing Wayland layer-shell surface created per
 //! take and removed when done.
 //!
-//! T07 proves the creation-time contract from the pinned GPUI:
+//! T21 keeps the T07 contract that the gate proved on this desktop: a
+//! `WindowKind::LayerShell` window on the overlay layer, anchored to the
+//! bottom edge only (horizontally centred, as wide as its card),
+//! `KeyboardInteractivity::None`, `focus: false`, a transparent background,
+//! no `cx.activate`, and an input region cleared right after creation so
+//! pointer input passes through. Layer-shell options are creation-time in
+//! this GPUI: there is no hide API, so "done" removes the window and the next
+//! take creates a new one.
 //!
-//! - `WindowKind::LayerShell` with `KeyboardInteractivity::None`, the overlay
-//!   layer, anchored to the bottom edge only (so it is centred horizontally
-//!   and is only as wide as its card), transparent background, `focus: false`;
-//! - the app never calls `cx.activate` for it and GPUI's platform `activate`
-//!   is a no-op on Linux anyway;
-//! - the surface's input region is cleared right after creation, so it passes
-//!   pointer input through even over its own rectangle.
-//!
-//! Layer-shell options are creation-time in this GPUI: there is no hide API,
-//! so "done" means removing the window and creating a fresh one for the next
-//! take. `gpui_kit::open_window` (which mounts `base::Root`) is used for both
-//! the main window and the overlay; the T07 ADR records whether Root caused
-//! any trouble on the real desktop.
+//! T21's overlay is intentionally minimal (title + phase + live partial
+//! text). T24 owns the full state language, the 13-band voice display, reduce
+//! motion and the done/copied/no-speech/error cards.
 
 use gpui::layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions};
 use gpui::prelude::*;
@@ -23,12 +20,13 @@ use gpui::{
     Context, Entity, FontWeight, IntoElement, Render, Window, WindowBackgroundAppearance,
     WindowBounds, WindowKind, WindowOptions, div, point, px, size,
 };
+use warp_scribe_core::session::Phase;
 
 use crate::host::Host;
 use crate::theme;
 
 /// The layer-shell namespace, for compositor rules and for identifying the
-/// probe's surface in `hyprctl layers`.
+/// surface in `hyprctl layers`.
 pub const OVERLAY_NAMESPACE: &str = "warp-scribe-overlay";
 
 /// The overlay's fixed footprint: a compact card centred at the bottom, small
@@ -45,7 +43,7 @@ pub enum OverlayPolicy {
     /// advertise it, window creation fails and the host records the reason;
     /// no focusable window is substituted.
     WaylandLayerShell,
-    /// No overlay: the reason is logged and shown in the main window.
+    /// No overlay: the reason is logged and shown in the placeholder window.
     Disabled(String),
 }
 
@@ -119,8 +117,19 @@ pub fn overlay_window_options() -> Option<WindowOptions> {
     None
 }
 
-/// The overlay card. It reads the probe's phase from the host so a state
-/// change repaints it; it has no focusable elements and no input handlers.
+/// The heading for a core phase in the minimal T21 overlay.
+pub fn phase_heading(phase: Phase) -> &'static str {
+    match phase {
+        Phase::Idle => "Ready",
+        Phase::Connecting => "Preparing…",
+        Phase::Recording => "Listening…",
+        Phase::Finalising => "Transcribing…",
+        Phase::Error => "Error",
+    }
+}
+
+/// The overlay card. It reads the host's phase and live partial text; it has
+/// no focusable elements and no input handlers.
 pub struct OverlayView {
     host: Entity<Host>,
 }
@@ -134,10 +143,25 @@ impl OverlayView {
 
 impl Render for OverlayView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let phase = self.host.read(cx).phase();
+        let (heading, detail) = {
+            let host = self.host.read(cx);
+            let phase = host.snapshot().phase;
+            let heading = phase_heading(phase);
+            let detail = host
+                .partial()
+                .filter(|text| !text.trim().is_empty())
+                .map(|text| text.to_string())
+                .unwrap_or_else(|| match phase {
+                    Phase::Connecting => "Getting ready".into(),
+                    Phase::Recording => "Speak now".into(),
+                    Phase::Finalising => "Finishing the take".into(),
+                    _ => "Warp Scribe".into(),
+                });
+            (heading, detail)
+        };
         div()
             .size_full()
-            .debug_selector(|| "probe-overlay".into())
+            .debug_selector(|| "scribe-overlay".into())
             .flex()
             .items_center()
             .justify_center()
@@ -176,9 +200,24 @@ impl Render for OverlayView {
                             )
                             .child(
                                 div()
-                                    .text_size(px(theme::font_meta()))
-                                    .text_color(theme::text_muted())
-                                    .child(format!("{} — overlay probe", phase.label())),
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .text_size(px(theme::font_meta()))
+                                            .text_color(theme::accent_ink())
+                                            .child(heading),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .text_size(px(theme::font_meta()))
+                                            .text_color(theme::text_muted())
+                                            .child(detail),
+                                    ),
                             ),
                     ),
             )
@@ -224,5 +263,14 @@ mod tests {
         let policy = OverlayPolicy::Disabled("test reason".into());
         assert_eq!(policy.reason(), Some("test reason"));
         assert_eq!(OverlayPolicy::WaylandLayerShell.reason(), None);
+    }
+
+    #[test]
+    fn phase_headings_cover_every_core_phase() {
+        assert_eq!(phase_heading(Phase::Idle), "Ready");
+        assert_eq!(phase_heading(Phase::Connecting), "Preparing…");
+        assert_eq!(phase_heading(Phase::Recording), "Listening…");
+        assert_eq!(phase_heading(Phase::Finalising), "Transcribing…");
+        assert_eq!(phase_heading(Phase::Error), "Error");
     }
 }

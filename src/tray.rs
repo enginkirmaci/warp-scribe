@@ -1,14 +1,17 @@
-//! The StatusNotifier tray: a throwaway T07 probe of the `ksni 0.3` seam.
+//! The StatusNotifier tray: the production transport, kept deliberately
+//! small for the T21 walking skeleton.
 //!
 //! The tray runs on its own thread with a current-thread Tokio runtime; the
-//! GPUI thread never touches D-Bus. Menu and activation callbacks only send
-//! an [`AppEvent`] down a plain channel, and state updates from the UI are
-//! queued on an unbounded channel and applied on the tray thread. That is the
-//! "updates do not block the GPUI thread" half of the T07 gate.
+//! GPUI thread never touches D-Bus. Menu and activation callbacks only send a
+//! [`HostEvent`] down a plain channel, and state updates from the UI are
+//! queued on an unbounded channel and applied on the tray thread. The host
+//! pump polls the channel on a timer (this GPUI rev does not wake foreground
+//! tasks from other threads), so tray updates never block the UI thread.
 //!
-//! Left click activates [`ProbeTray::activate`] which asks for the main
-//! window; the right-click menu carries open, the overlay toggles, a phase
-//! probe verb and the explicit quit path.
+//! T23 owns the full tray: real phase icons from the T08 brand assets, the
+//! complete menu (History, Settings, status, Retry, Resume media), and the
+//! enable/disable rules. T21 wires left-click open, Start/Stop, the phase
+//! tooltip with a bounded last transcript, and Quit.
 
 use std::sync::mpsc::Sender;
 use std::thread::{self, JoinHandle};
@@ -17,9 +20,10 @@ use std::time::Duration;
 use gpui::Rgba;
 use ksni::menu::StandardItem;
 use ksni::{Category, Icon, MenuItem, Status, ToolTip, Tray, TrayMethods};
+use warp_scribe_core::session::Phase as CorePhase;
 use warpui_kit_core::palette;
 
-use crate::host::AppEvent;
+use crate::host::HostEvent;
 
 /// The largest plain-text detail the tooltip carries, in characters.
 pub const DETAIL_MAX_CHARS: usize = 160;
@@ -27,58 +31,68 @@ pub const DETAIL_MAX_CHARS: usize = 160;
 /// The tray's icon size. `ksni::Icon` carries ARGB32 pixels.
 pub const TRAY_ICON_SIZE: usize = 32;
 
-/// The four phases the tray shows, matching the plan's idle/recording/
-/// transcribing/error set.
+/// The four tray phases: idle, recording (preparing/recording), transcribing
+/// (finalising) and error.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub enum Phase {
+pub enum TrayPhase {
     #[default]
     Idle,
-    Listening,
+    Recording,
     Transcribing,
     Error,
 }
 
-impl Phase {
-    /// The word the tooltip and the probe UI show for this phase.
+impl TrayPhase {
+    /// The word the tooltip and menu show for this phase.
     pub fn label(self) -> &'static str {
         match self {
-            Phase::Idle => "Idle",
-            Phase::Listening => "Listening",
-            Phase::Transcribing => "Transcribing",
-            Phase::Error => "Error",
+            TrayPhase::Idle => "Idle",
+            TrayPhase::Recording => "Recording",
+            TrayPhase::Transcribing => "Transcribing",
+            TrayPhase::Error => "Error",
         }
     }
 
-    /// The next phase in the probe's cycle; the real app derives the phase
-    /// from the core session instead.
-    pub fn next(self) -> Self {
-        match self {
-            Phase::Idle => Phase::Listening,
-            Phase::Listening => Phase::Transcribing,
-            Phase::Transcribing => Phase::Error,
-            Phase::Error => Phase::Idle,
+    /// Map the core session phase onto the tray's four phases. `Connecting`
+    /// is shown as recording because the microphone is being prepared for the
+    /// same take; T23 may split it into a preparing icon.
+    pub fn from_core(phase: CorePhase) -> Self {
+        match phase {
+            CorePhase::Idle => TrayPhase::Idle,
+            CorePhase::Connecting | CorePhase::Recording => TrayPhase::Recording,
+            CorePhase::Finalising => TrayPhase::Transcribing,
+            CorePhase::Error => TrayPhase::Error,
         }
     }
 }
 
-/// What the tray shows. The real tray also carries the bounded last
-/// transcript; the probe's detail is a stand-in line.
+/// What the tray shows: the phase and the bounded plain-text detail (the last
+/// transcript, else the last error). The host builds this from the core
+/// snapshot on its pump.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrayState {
-    pub phase: Phase,
+    pub phase: TrayPhase,
     pub detail: String,
 }
 
 impl Default for TrayState {
     fn default() -> Self {
         Self {
-            phase: Phase::Idle,
+            phase: TrayPhase::Idle,
             detail: "No transcript yet".into(),
         }
     }
 }
 
 impl TrayState {
+    /// Build the tray state from a core snapshot's phase and bounded detail.
+    pub fn from_snapshot(snapshot: &crate::core_host::CoreSnapshot) -> Self {
+        Self {
+            phase: TrayPhase::from_core(snapshot.phase),
+            detail: snapshot.detail().to_string(),
+        }
+    }
+
     /// The tooltip description: the phase, then the bounded plain-text last
     /// transcript. HTML/control whitespace is flattened so the host cannot
     /// render the detail as markup or as a multi-line surprise.
@@ -110,14 +124,14 @@ pub enum TrayCommand {
 
 /// The tray model and its `ksni::Tray` implementation.
 pub struct ProbeTray {
-    events: Sender<AppEvent>,
+    events: Sender<HostEvent>,
     state: TrayState,
 }
 
 impl ProbeTray {
-    /// Build the probe tray. Menu callbacks and activation forward to the GUI
+    /// Build the tray. Menu callbacks and activation forward to the GUI
     /// through `events`; nothing here blocks.
-    pub fn new(events: Sender<AppEvent>) -> Self {
+    pub fn new(events: Sender<HostEvent>) -> Self {
         Self {
             events,
             state: TrayState::default(),
@@ -178,24 +192,24 @@ impl Tray for ProbeTray {
     /// Left click opens the main window; the menu stays on right click
     /// because `MENU_ON_ACTIVATE` is the default `false`.
     fn activate(&mut self, _x: i32, _y: i32) {
-        let _ = self.events.send(AppEvent::Open);
+        let _ = self.events.send(HostEvent::Open);
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
         let open = self.events.clone();
-        let show = self.events.clone();
-        let hide = self.events.clone();
-        let cycle = self.events.clone();
+        let start = self.events.clone();
+        let stop = self.events.clone();
         let quit = self.events.clone();
         vec![
             Self::standard("Open Warp Scribe", move |_| {
-                let _ = open.send(AppEvent::Open);
+                let _ = open.send(HostEvent::Open);
             }),
-            Self::standard("Show overlay", move |_| {
-                let _ = show.send(AppEvent::ShowOverlay);
+            MenuItem::Separator,
+            Self::standard("Start dictation", move |_| {
+                let _ = start.send(HostEvent::Start);
             }),
-            Self::standard("Hide overlay", move |_| {
-                let _ = hide.send(AppEvent::HideOverlay);
+            Self::standard("Stop dictation", move |_| {
+                let _ = stop.send(HostEvent::Stop);
             }),
             MenuItem::Separator,
             StandardItem {
@@ -204,12 +218,9 @@ impl Tray for ProbeTray {
                 ..Default::default()
             }
             .into(),
-            Self::standard("Advance phase (probe)", move |_| {
-                let _ = cycle.send(AppEvent::CyclePhase);
-            }),
             MenuItem::Separator,
             Self::standard("Quit", move |_| {
-                let _ = quit.send(AppEvent::Quit);
+                let _ = quit.send(HostEvent::Quit);
             }),
         ]
     }
@@ -223,17 +234,17 @@ fn rgb(color: Rgba) -> [u8; 3] {
     ]
 }
 
-/// A small perfunctory tray glyph for the probe: a filled disc in the
-/// phase's colour with a dark five-bar voice mark. The real phase icons
-/// replace this in T23; the point here is that each phase has a distinct
+/// The T21 tray glyph: a filled disc in the phase's colour with a dark
+/// five-bar voice mark. T23 replaces this with real phase icons derived from
+/// the T08 brand assets; the point here is that each phase has a distinct
 /// ARGB32 pixmap the SNI host can show.
-pub fn phase_icon(phase: Phase) -> Icon {
+pub fn phase_icon(phase: TrayPhase) -> Icon {
     let ramp = palette::current_ramp();
     let (fill, ink) = match phase {
-        Phase::Idle => (rgb(ramp.text), rgb(ramp.well)),
-        Phase::Listening => (rgb(ramp.accent), rgb(ramp.on_accent)),
-        Phase::Transcribing => (rgb(palette::MARK_SECOND), rgb(ramp.well)),
-        Phase::Error => (rgb(palette::DANGER), rgb(ramp.on_accent)),
+        TrayPhase::Idle => (rgb(ramp.text), rgb(ramp.well)),
+        TrayPhase::Recording => (rgb(ramp.accent), rgb(ramp.on_accent)),
+        TrayPhase::Transcribing => (rgb(palette::MARK_SECOND), rgb(ramp.well)),
+        TrayPhase::Error => (rgb(palette::DANGER), rgb(ramp.on_accent)),
     };
     let size = TRAY_ICON_SIZE;
     let mut data = Vec::with_capacity(size * size * 4);
@@ -287,9 +298,9 @@ const SHUTDOWN_WAIT: Duration = Duration::from_millis(800);
 
 impl TrayLink {
     /// Start the tray thread. The spawn result arrives as
-    /// [`AppEvent::TrayReady`] or [`AppEvent::TrayFailed`] on `events`; this
+    /// [`HostEvent::TrayReady`] or [`HostEvent::TrayFailed`] on `events`; this
     /// call itself never touches D-Bus and never blocks.
-    pub fn spawn(events: Sender<AppEvent>) -> Self {
+    pub fn spawn(events: Sender<HostEvent>) -> Self {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let (commands, mut command_rx) = tokio::sync::mpsc::unbounded_channel::<TrayCommand>();
         let for_thread = events.clone();
@@ -306,7 +317,7 @@ impl TrayLink {
                             let tray = ProbeTray::new(for_thread.clone());
                             match tray.assume_sni_available(true).spawn().await {
                                 Ok(handle) => {
-                                    let _ = for_thread.send(AppEvent::TrayReady);
+                                    let _ = for_thread.send(HostEvent::TrayReady);
                                     while let Some(command) = command_rx.recv().await {
                                         match command {
                                             TrayCommand::SetState(state) => {
@@ -323,13 +334,13 @@ impl TrayLink {
                                 }
                                 Err(error) => {
                                     let _ =
-                                        for_thread.send(AppEvent::TrayFailed(error.to_string()));
+                                        for_thread.send(HostEvent::TrayFailed(error.to_string()));
                                 }
                             }
                         });
                     }
                     Err(error) => {
-                        let _ = for_thread.send(AppEvent::TrayFailed(error.to_string()));
+                        let _ = for_thread.send(HostEvent::TrayFailed(error.to_string()));
                     }
                 }
                 let _ = done_tx.send(());
@@ -338,7 +349,7 @@ impl TrayLink {
         let join = match join {
             Ok(join) => Some(join),
             Err(error) => {
-                let _ = events.send(AppEvent::TrayFailed(format!(
+                let _ = events.send(HostEvent::TrayFailed(format!(
                     "could not start the tray thread: {error}"
                 )));
                 None
@@ -398,15 +409,25 @@ mod tests {
     }
 
     #[test]
-    fn phase_cycle_and_labels_cover_the_four_states() {
-        let mut phase = Phase::Idle;
-        let mut seen = vec![phase.label()];
-        for _ in 0..3 {
-            phase = phase.next();
-            seen.push(phase.label());
-        }
-        assert_eq!(seen, ["Idle", "Listening", "Transcribing", "Error"]);
-        assert_eq!(Phase::Error.next(), Phase::Idle);
+    fn core_phases_map_to_the_four_tray_phases() {
+        assert_eq!(TrayPhase::from_core(CorePhase::Idle), TrayPhase::Idle);
+        assert_eq!(
+            TrayPhase::from_core(CorePhase::Connecting),
+            TrayPhase::Recording
+        );
+        assert_eq!(
+            TrayPhase::from_core(CorePhase::Recording),
+            TrayPhase::Recording
+        );
+        assert_eq!(
+            TrayPhase::from_core(CorePhase::Finalising),
+            TrayPhase::Transcribing
+        );
+        assert_eq!(TrayPhase::from_core(CorePhase::Error), TrayPhase::Error);
+        assert_eq!(TrayPhase::Idle.label(), "Idle");
+        assert_eq!(TrayPhase::Recording.label(), "Recording");
+        assert_eq!(TrayPhase::Transcribing.label(), "Transcribing");
+        assert_eq!(TrayPhase::Error.label(), "Error");
     }
 
     #[test]
@@ -417,46 +438,39 @@ mod tests {
         tray.activate(0, 0);
         assert!(matches!(
             rx.recv_timeout(Duration::from_millis(200)),
-            Ok(AppEvent::Open)
+            Ok(HostEvent::Open)
         ));
 
         let menu = tray.menu();
         let labels = labels(&menu);
         assert!(labels.contains(&"Open Warp Scribe".to_string()));
-        assert!(labels.contains(&"Show overlay".to_string()));
-        assert!(labels.contains(&"Hide overlay".to_string()));
+        assert!(labels.contains(&"Start dictation".to_string()));
+        assert!(labels.contains(&"Stop dictation".to_string()));
         assert!(labels.contains(&"Quit".to_string()));
         assert!(labels.iter().any(|label| label == "Phase: Idle"));
 
         for item in menu {
             if let MenuItem::Standard(standard) = &item {
                 match standard.label.as_str() {
-                    "Show overlay" => {
+                    "Start dictation" => {
                         (standard.activate)(&mut tray);
                         assert!(matches!(
                             rx.recv_timeout(Duration::from_millis(200)),
-                            Ok(AppEvent::ShowOverlay)
+                            Ok(HostEvent::Start)
                         ));
                     }
-                    "Hide overlay" => {
+                    "Stop dictation" => {
                         (standard.activate)(&mut tray);
                         assert!(matches!(
                             rx.recv_timeout(Duration::from_millis(200)),
-                            Ok(AppEvent::HideOverlay)
-                        ));
-                    }
-                    "Advance phase (probe)" => {
-                        (standard.activate)(&mut tray);
-                        assert!(matches!(
-                            rx.recv_timeout(Duration::from_millis(200)),
-                            Ok(AppEvent::CyclePhase)
+                            Ok(HostEvent::Stop)
                         ));
                     }
                     "Quit" => {
                         (standard.activate)(&mut tray);
                         assert!(matches!(
                             rx.recv_timeout(Duration::from_millis(200)),
-                            Ok(AppEvent::Quit)
+                            Ok(HostEvent::Quit)
                         ));
                     }
                     _ => {}
@@ -468,11 +482,11 @@ mod tests {
     #[test]
     fn tooltip_is_phase_labeled_flat_and_bounded() {
         let state = TrayState {
-            phase: Phase::Listening,
+            phase: TrayPhase::Recording,
             detail: format!("  hello\n\tworld  {}", "x".repeat(400)),
         };
         let description = state.tooltip_description();
-        assert!(description.starts_with("Listening — hello world "));
+        assert!(description.starts_with("Recording — hello world "));
         assert!(!description.contains('\n'));
         assert!(!description.contains('\t'));
         let detail = bounded_detail(&state.detail);
@@ -481,12 +495,34 @@ mod tests {
     }
 
     #[test]
+    fn the_tray_state_comes_from_the_core_snapshot() {
+        let snapshot = crate::core_host::CoreSnapshot {
+            phase: CorePhase::Finalising,
+            last_transcript: Some("hello".into()),
+            ..Default::default()
+        };
+        let state = TrayState::from_snapshot(&snapshot);
+        assert_eq!(state.phase, TrayPhase::Transcribing);
+        assert_eq!(state.detail, "hello");
+        assert_eq!(state.tooltip_description(), "Transcribing — hello");
+
+        let error = crate::core_host::CoreSnapshot {
+            phase: CorePhase::Error,
+            last_error: Some("the microphone is unavailable".into()),
+            ..Default::default()
+        };
+        let state = TrayState::from_snapshot(&error);
+        assert_eq!(state.phase, TrayPhase::Error);
+        assert!(state.tooltip_description().contains("microphone"));
+    }
+
+    #[test]
     fn every_phase_has_a_distinct_argb32_pixmap() {
         let icons: Vec<Icon> = [
-            Phase::Idle,
-            Phase::Listening,
-            Phase::Transcribing,
-            Phase::Error,
+            TrayPhase::Idle,
+            TrayPhase::Recording,
+            TrayPhase::Transcribing,
+            TrayPhase::Error,
         ]
         .into_iter()
         .map(phase_icon)

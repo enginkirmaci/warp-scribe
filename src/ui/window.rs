@@ -1,21 +1,20 @@
-//! The main window of the T07 surface probe.
+//! The minimal T21 main window placeholder.
 //!
-//! It is a normal, suite-styled window whose only job is to show the host's
-//! state and offer the probe verbs (show/hide overlay, advance phase, quit)
-//! so the real desktop gate can exercise every surface without a tray menu.
-//! History, Settings, About and the titlebar family kit land with T22.
+//! T22 replaces this with the real suite window: family titlebar and rail
+//! (History default, Settings, About) and the family About screen with the
+//! MIT identity. The T21 walking skeleton shows only the app identity, the
+//! live core phase and a short status line, and must stay readable while the
+//! overlay and tray are exercised.
 
 use gpui::prelude::*;
-use gpui::{
-    AnyElement, Context, Entity, FontWeight, IntoElement, Render, SharedString, Window, div, px,
-};
-use warpui_kit_core::controls::{BtnKind, button};
+use gpui::{Context, Entity, FontWeight, IntoElement, Render, SharedString, Window, div, px};
+use warp_scribe_core::session::Phase;
 
 use crate::host::Host;
 use crate::theme;
 
-/// The probe main window. It observes the host so tray, door and phase
-/// changes repaint it.
+/// The placeholder main window. It observes the host so phase, partial and
+/// snapshot changes repaint it.
 pub struct MainWindow {
     host: Entity<Host>,
 }
@@ -25,80 +24,47 @@ impl MainWindow {
         cx.observe(&host, |_, _, cx| cx.notify()).detach();
         Self { host }
     }
+}
 
-    fn action_button(
-        &self,
-        id: &'static str,
-        label: &'static str,
-        kind: BtnKind,
-        action: fn(&mut Host, &mut Context<Host>),
-    ) -> AnyElement {
-        let host = self.host.clone();
-        button(
-            id,
-            label,
-            kind,
-            theme::accent(),
-            theme::font_control(),
-            true,
-            move |_, _, cx| {
-                host.update(cx, action);
-            },
-        )
+/// A readable sentence for a core phase in the placeholder window.
+fn phase_word(phase: Phase) -> &'static str {
+    match phase {
+        Phase::Idle => "Idle",
+        Phase::Connecting => "Preparing",
+        Phase::Recording => "Recording",
+        Phase::Finalising => "Transcribing",
+        Phase::Error => "Error",
     }
 }
 
 impl Render for MainWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (phase, overlay, tray, main, door, forwarded) = {
+        let (phase, detail, partial, overlay, tray, model) = {
             let host = self.host.read(cx);
+            let snapshot = host.snapshot();
+            let detail = host
+                .partial()
+                .filter(|text| !text.trim().is_empty())
+                .map(|text| text.to_string())
+                .unwrap_or_else(|| snapshot.detail().to_string());
             (
-                host.phase().label().to_string(),
+                phase_word(snapshot.phase).to_string(),
+                detail,
+                host.partial().map(|text| text.to_string()),
                 host.overlay_status_label(),
                 host.tray_status().label(),
-                if host.main_window().is_some() {
-                    "open"
-                } else {
-                    "closed"
-                }
-                .to_string(),
-                match host.door_port() {
-                    Some(port) => format!("127.0.0.1:{port}"),
-                    None => "not listening".into(),
-                },
-                host.forwarded_opens().to_string(),
+                snapshot.model.clone(),
             )
         };
 
-        let show = self.action_button(
-            "probe-show-overlay",
-            "Show overlay",
-            BtnKind::Outline,
-            Host::show_overlay,
-        );
-        let hide = self.action_button(
-            "probe-hide-overlay",
-            "Hide overlay",
-            BtnKind::Outline,
-            Host::hide_overlay,
-        );
-        let cycle = self.action_button(
-            "probe-cycle-phase",
-            "Advance phase",
-            BtnKind::Chip,
-            Host::cycle_phase,
-        );
-        let quit = self.action_button("probe-quit", "Quit", BtnKind::Outline, Host::quit);
-
         div()
             .size_full()
-            .debug_selector(|| "probe-main".into())
+            .debug_selector(|| "scribe-main".into())
             .flex()
             .flex_col()
             .bg(theme::surface())
             .text_color(theme::text())
             .font_family(theme::ui_font())
-            // the bar is the family's chrome step; the real titlebar arrives with T22
             .child(
                 div()
                     .flex()
@@ -112,7 +78,6 @@ impl Render for MainWindow {
                     .border_color(theme::hairline())
                     .child(
                         div()
-                            .debug_selector(|| "probe-status-card".into())
                             .flex()
                             .items_center()
                             .gap_2()
@@ -126,14 +91,14 @@ impl Render for MainWindow {
                                 div()
                                     .text_size(px(theme::font_meta()))
                                     .text_color(theme::text_muted())
-                                    .child("T07 surfaces probe"),
+                                    .child("dictation"),
                             ),
                     )
                     .child(
                         div()
                             .text_size(px(theme::font_meta()))
                             .text_color(theme::text_muted())
-                            .child("throwaway host"),
+                            .child("T21 walking skeleton"),
                     ),
             )
             .child(
@@ -148,20 +113,20 @@ impl Render for MainWindow {
                         div()
                             .text_size(px(theme::font_screen_title()))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("Surfaces probe"),
+                            .child("Warp Scribe"),
                     )
                     .child(
                         div()
                             .text_size(px(theme::font_body()))
                             .text_color(theme::text_dim())
                             .child(
-                                "Normal window, non-focusing layer-shell overlay, ksni tray and the \
-                                 zero-window lifecycle. The real History, Settings and About host \
-                                 replaces this probe in T21–T22.",
+                                "Hold Right Alt to dictate, or start and stop from the tray. \
+                                 History, Settings and About arrive with T22.",
                             ),
                     )
                     .child(
                         div()
+                            .debug_selector(|| "scribe-status-card".into())
                             .flex()
                             .flex_col()
                             .gap_2()
@@ -171,22 +136,26 @@ impl Render for MainWindow {
                             .border_1()
                             .border_color(theme::hairline())
                             .child(status_row("Phase", phase))
+                            .child(status_row(
+                                if partial.is_some() {
+                                    "Live text"
+                                } else {
+                                    "Last text"
+                                },
+                                detail,
+                            ))
+                            .child(status_row("Model", model))
                             .child(status_row("Overlay", overlay))
-                            .child(status_row("Tray", tray))
-                            .child(status_row("Main window", main))
-                            .child(status_row("Door", door))
-                            .child(status_row("Forwarded opens", forwarded)),
+                            .child(status_row("Tray", tray)),
                     )
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(show)
-                            .child(hide)
-                            .child(cycle)
-                            .child(div().flex_1())
-                            .child(quit),
+                            .text_size(px(theme::font_meta()))
+                            .text_color(theme::text_muted())
+                            .child(
+                                "Close this window at any time: the tray and core keep running. \
+                                 Quit from the tray (or `warp-scribe-cli quit`) to stop them.",
+                            ),
                     ),
             )
     }

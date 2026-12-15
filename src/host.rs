@@ -1,21 +1,31 @@
-//! The probe's app-level host: one entity owns the windows, the overlay, the
-//! door, the tray link and the phase state, so closing the main window frees
-//! the window while the process and tray stay alive.
+//! The production app-level host: one retained entity owns the windows, the
+//! overlay, the tray link and the last core snapshot.
 //!
-//! Two rules shape this module:
+//! The headless core (controller, session, door and instance lock) lives in
+//! `warp-scribe-core` (T19) behind [`CoreBackend`]; this entity never
+//! constructs a session. It reads the cached snapshot, forwards tray/window
+//! commands to the core and applies the resulting state to the tray, the
+//! overlay and the placeholder main window on a timer pump.
+//!
+//! Hard rules from the T07 gate, kept here:
 //!
 //! - **The main window is just a view.** Closing it removes the window and
 //!   clears the handle; it never asks the application to quit. Under
-//!   `QuitMode::Explicit`, only [`Host::quit`] ends the process.
+//!   `QuitMode::Explicit`, only [`Host::quit`] (tray Quit, the CLI's relayed
+//!   `quit`, or an explicit host request) ends the process.
+//! - **Retain the host app-wide.** `--background` has no window holding a
+//!   strong handle, and every task/observer here is weak, so a GPUI global
+//!   ([`HostRetainer`]) keeps the entity alive for the app lifetime.
+//! - **Open windows outside `host.update`.** `gpui_kit::open_window` draws the
+//!   new view synchronously and the views read the host, so window creation
+//!   is scheduled with `cx.defer` and runs after the entity lease ends.
 //! - **Window-closed callbacks only post events.** GPUI fires
-//!   `on_window_closed` inside `update_window`; updating the host entity from
-//!   there while the host is already leased (e.g. an overlay hide started
-//!   from a host update) would re-enter the entity. The callback sends an
-//!   [`AppEvent::WindowClosed`] that the foreground pump drains on the main
-//!   thread outside any host lease.
+//!   `on_window_closed` inside `update_window`; posting a [`HostEvent`] and
+//!   draining it on the pump avoids re-entering the host entity.
+//! - **Poll, do not rely on foreground wakeups.** This GPUI does not service
+//!   cross-thread channel wakeups on foreground tasks, so the pump polls on a
+//!   background-executor timer.
 
-use std::ffi::OsString;
-use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::Duration;
 
@@ -24,26 +34,22 @@ use gpui::{
     WindowId, WindowOptions, px, size,
 };
 
-use crate::door::Door;
+use crate::core_host::{CoreBackend, CoreCommand, CoreSnapshot, CoreUpdate, HostRequest};
 use crate::overlay::{self, OverlayPolicy, OverlayView};
-use crate::tray::{Phase, TrayLink, TrayState};
+use crate::tray::{TrayLink, TrayPhase, TrayState};
 use crate::ui::window::MainWindow;
 
-/// How often the foreground pump drains cross-thread events. This GPUI does
-/// not service cross-thread channel wakeups on foreground tasks, so the pump
-/// polls on a background-executor timer (the suite's `pump.rs` pattern).
+/// How often the foreground pump drains cross-thread events and polls the
+/// core snapshot.
 const POLL_INTERVAL: Duration = Duration::from_millis(40);
 
-/// The probe's launch contract: `warp-scribe [--background]
-/// [--probe-overlay-ms <ms>] [--version|-V]`. Unknown arguments are ignored so
-/// a stale desktop shortcut never blocks the window.
+/// The launch contract: `warp-scribe [--background] [--version|-V]`. Unknown
+/// arguments are ignored so a stale desktop shortcut never blocks the window.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Launch {
-    /// Start in the tray without opening the main window (autostart's flag).
+    /// Start the core and tray without opening the main window (autostart's
+    /// flag).
     pub background: bool,
-    /// Probe-only live-check hook: show the overlay after startup and hide it
-    /// again after this many milliseconds. Never used by a normal launch.
-    pub probe_overlay_ms: Option<u64>,
 }
 
 impl Launch {
@@ -51,37 +57,27 @@ impl Launch {
     /// this runs, in `main`.
     pub fn parse<I>(args: I) -> Self
     where
-        I: IntoIterator<Item = OsString>,
+        I: IntoIterator<Item = std::ffi::OsString>,
     {
         let mut launch = Self::default();
-        let mut args = args
-            .into_iter()
-            .map(|arg| arg.to_string_lossy().into_owned());
-        while let Some(arg) = args.next() {
-            match arg.as_str() {
-                "--background" => launch.background = true,
-                "--probe-overlay-ms" => {
-                    launch.probe_overlay_ms = args.next().and_then(|value| value.parse().ok());
-                }
-                _ => {}
+        for arg in args {
+            if arg == "--background" {
+                launch.background = true;
             }
         }
         launch
     }
 }
 
-/// Events from the tray thread, a second launch through the door, and GPUI's
-/// window-closed callback. All are drained on the GPUI thread.
+/// Events from the tray thread and GPUI's window-closed callback. All are
+/// drained on the GPUI thread by the pump.
 #[derive(Clone, Debug)]
-pub enum AppEvent {
+pub enum HostEvent {
     /// Open (or raise) the main window: tray left click / menu row.
     Open,
-    /// The same request, forwarded by a second normal launch through the
-    /// door. Logged distinctly so the second-instance contract is visible.
-    ForwardedOpen,
-    ShowOverlay,
-    HideOverlay,
-    CyclePhase,
+    Start,
+    Stop,
+    Toggle,
     /// Explicit quit: the only path that ends the process.
     Quit,
     /// A window closed; the host clears its handle but keeps running.
@@ -90,7 +86,7 @@ pub enum AppEvent {
     TrayFailed(String),
 }
 
-/// The tray's state as the probe UI reports it.
+/// The tray's state as the host reports it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TrayStatus {
     /// Not started in this host (the headless probes disable the tray).
@@ -115,36 +111,15 @@ impl TrayStatus {
 }
 
 /// Everything `Host` needs to start, injected from `main` so the probes can
-/// use a temp data folder and turn the tray off.
+/// use a fake core snapshot and turn the tray off.
 pub struct HostConfig {
-    pub data_dir: PathBuf,
     pub launch: Launch,
     pub overlay_policy: OverlayPolicy,
-    pub events_tx: Sender<AppEvent>,
-    pub events_rx: Receiver<AppEvent>,
+    pub core: Box<dyn CoreBackend>,
+    pub events_tx: Sender<HostEvent>,
+    pub events_rx: Receiver<HostEvent>,
     /// Start the real ksni tray. Headless probes pass `false`.
     pub start_tray: bool,
-}
-
-/// The app-level probe host.
-pub struct Host {
-    data_dir: PathBuf,
-    launch: Launch,
-    overlay_policy: OverlayPolicy,
-    overlay_error: Option<String>,
-    door: Option<Door>,
-    tray: Option<TrayLink>,
-    tray_status: TrayStatus,
-    events_tx: Sender<AppEvent>,
-    events_rx: Receiver<AppEvent>,
-    main_window: Option<AnyWindowHandle>,
-    overlay_window: Option<AnyWindowHandle>,
-    main_open_scheduled: bool,
-    overlay_open_scheduled: bool,
-    phase: Phase,
-    detail: String,
-    forwarded_opens: u64,
-    quitting: bool,
 }
 
 /// Keeps the host entity alive for the application's lifetime. Every task and
@@ -158,29 +133,39 @@ struct HostRetainer {
 
 impl gpui::Global for HostRetainer {}
 
+/// The app-level host entity.
+pub struct Host {
+    launch: Launch,
+    overlay_policy: OverlayPolicy,
+    overlay_error: Option<String>,
+    core: Box<dyn CoreBackend>,
+    tray: Option<TrayLink>,
+    tray_status: TrayStatus,
+    events_tx: Sender<HostEvent>,
+    events_rx: Receiver<HostEvent>,
+    main_window: Option<AnyWindowHandle>,
+    overlay_window: Option<AnyWindowHandle>,
+    main_open_scheduled: bool,
+    overlay_open_scheduled: bool,
+    snapshot: CoreSnapshot,
+    partial: Option<String>,
+    level: Vec<f32>,
+    quitting: bool,
+}
+
 impl Host {
-    /// Build the host: start the door and (unless disabled) the tray thread.
-    /// No window opens here; `start` runs once the entity exists.
+    /// Build the host around a core backend: start the tray thread unless
+    /// disabled. No window opens here; `start` runs once the entity exists.
     pub fn new(config: HostConfig, _cx: &mut Context<Self>) -> Self {
         let HostConfig {
-            data_dir,
             launch,
             overlay_policy,
+            core,
             events_tx,
             events_rx,
             start_tray,
         } = config;
 
-        let door = match Door::start(data_dir.clone(), events_tx.clone()) {
-            Ok(door) => {
-                tracing::info!("door listening on 127.0.0.1:{}", door.port());
-                Some(door)
-            }
-            Err(error) => {
-                tracing::warn!("door unavailable: {error}");
-                None
-            }
-        };
         let (tray, tray_status) = if start_tray {
             (
                 Some(TrayLink::spawn(events_tx.clone())),
@@ -191,11 +176,10 @@ impl Host {
         };
 
         Self {
-            data_dir,
             launch,
             overlay_policy,
             overlay_error: None,
-            door,
+            core,
             tray,
             tray_status,
             events_tx,
@@ -204,19 +188,19 @@ impl Host {
             overlay_window: None,
             main_open_scheduled: false,
             overlay_open_scheduled: false,
-            phase: Phase::Idle,
-            detail: "No transcript yet".into(),
-            forwarded_opens: 0,
+            snapshot: CoreSnapshot::default(),
+            partial: None,
+            level: Vec::new(),
             quitting: false,
         }
     }
 
-    /// Register the window-closed observer, spawn the foreground event pump,
-    /// open the main window unless `--background`, and arm the probe overlay
-    /// hook when requested.
+    /// Register the window-closed observer, start the foreground pump, apply
+    /// the core's initial snapshot, and open the main window unless
+    /// `--background`.
     pub fn start(&mut self, cx: &mut Context<Self>) {
         // Retain the host for the app lifetime (see HostRetainer): the tray
-        // and door must still reach it after `--background` with no window.
+        // and the core must still reach it after `--background` with no window.
         let retained = cx.entity();
         cx.set_global(HostRetainer { _host: retained });
 
@@ -224,15 +208,16 @@ impl Host {
         // a host update can never re-enter the host entity.
         let events = self.events_tx.clone();
         cx.on_window_closed(move |_cx, window_id| {
-            let _ = events.send(AppEvent::WindowClosed(window_id));
+            let _ = events.send(HostEvent::WindowClosed(window_id));
         })
         .detach();
 
-        // Foreground pump: drain tray/door/window events on the GPUI thread.
+        // Foreground pump: drain tray/window events, take door-relayed host
+        // requests and poll the core snapshot on the GPUI thread.
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(POLL_INTERVAL).await;
-                let running = match this.update(cx, |host, cx| host.drain_events(cx)) {
+                let running = match this.update(cx, |host, cx| host.pump(cx)) {
                     Ok(running) => running,
                     Err(_) => break,
                 };
@@ -246,27 +231,147 @@ impl Host {
         if !self.launch.background {
             self.open_or_raise_main(cx);
         } else {
-            tracing::info!("started in the background: tray and door only, no main window");
+            tracing::info!("started in the background: tray and core only, no main window");
         }
 
-        if let Some(ms) = self.launch.probe_overlay_ms {
-            cx.spawn(async move |this, cx| {
-                cx.background_executor()
-                    .timer(Duration::from_millis(700))
-                    .await;
-                let _ = this.update(cx, |host, cx| host.show_overlay(cx));
-                cx.background_executor()
-                    .timer(Duration::from_millis(ms))
-                    .await;
-                let _ = this.update(cx, |host, cx| host.hide_overlay(cx));
-                tracing::info!("probe overlay auto-hide after {ms} ms");
-            })
-            .detach();
+        let snapshot = self.core.snapshot();
+        self.apply_snapshot(snapshot, cx);
+    }
+
+    /// Drain queued host events, core requests, live updates and the latest
+    /// core snapshot. Returns `false` once the host is quitting so the pump
+    /// stops.
+    pub fn pump(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.quitting {
+            return false;
+        }
+        let mut changed = false;
+        while let Ok(event) = self.events_rx.try_recv() {
+            if !self.handle_event(event, cx) {
+                return false;
+            }
+            changed = true;
+        }
+
+        for request in self.core.take_host_requests() {
+            match request {
+                HostRequest::Open => {
+                    tracing::info!("open request relayed by the core door");
+                    self.open_or_raise_main(cx);
+                    changed = true;
+                }
+                HostRequest::Quit => {
+                    tracing::info!("quit request relayed by the core door");
+                    self.quit(cx);
+                    return false;
+                }
+            }
+        }
+
+        for update in self.core.take_updates() {
+            match update {
+                CoreUpdate::Partial(text) => {
+                    self.partial = text.filter(|text| !text.trim().is_empty());
+                    changed = true;
+                }
+                CoreUpdate::Level(level) => {
+                    self.level = level;
+                    changed = true;
+                }
+            }
+        }
+
+        let snapshot = self.core.snapshot();
+        if self.snapshot.visible_change(&snapshot) {
+            self.apply_snapshot(snapshot, cx);
+            changed = true;
+        } else if snapshot != self.snapshot {
+            // Only elapsed time moved: keep the snapshot fresh without
+            // repainting or pushing the same tray state again.
+            self.snapshot = snapshot;
+        }
+        if changed {
+            cx.notify();
+        }
+        !self.quitting
+    }
+
+    fn handle_event(&mut self, event: HostEvent, cx: &mut Context<Self>) -> bool {
+        match event {
+            HostEvent::Open => {
+                self.open_or_raise_main(cx);
+                true
+            }
+            HostEvent::Start => {
+                tracing::info!("tray requested start");
+                self.core.command(CoreCommand::Start);
+                true
+            }
+            HostEvent::Stop => {
+                tracing::info!("tray requested stop");
+                self.core.command(CoreCommand::Stop);
+                true
+            }
+            HostEvent::Toggle => {
+                tracing::info!("tray requested toggle");
+                self.core.command(CoreCommand::Toggle);
+                true
+            }
+            HostEvent::Quit => {
+                self.quit(cx);
+                false
+            }
+            HostEvent::WindowClosed(window_id) => {
+                self.window_closed(window_id, cx);
+                true
+            }
+            HostEvent::TrayReady => {
+                self.tray_status = TrayStatus::Ready;
+                tracing::info!("tray registered with the StatusNotifier host");
+                true
+            }
+            HostEvent::TrayFailed(reason) => {
+                tracing::warn!("tray unavailable: {reason}");
+                self.tray_status = TrayStatus::Unavailable(reason);
+                true
+            }
         }
     }
 
-    /// Open the main window, or raise the existing one. This is called for
-    /// the initial normal launch, a tray click and a forwarded `open`.
+    fn apply_snapshot(&mut self, snapshot: CoreSnapshot, cx: &mut Context<Self>) {
+        let phase_changed = self.snapshot.phase != snapshot.phase;
+        let active = snapshot.is_active();
+        let snapshot_partial = snapshot.partial.clone();
+        self.snapshot = snapshot;
+        if phase_changed {
+            // Phase words only: never a transcript or a key.
+            tracing::info!("core phase: {}", self.snapshot.phase);
+        }
+        if !active {
+            self.partial = None;
+            self.level.clear();
+        } else if let Some(partial) = snapshot_partial {
+            self.partial = Some(partial);
+        }
+
+        self.push_tray_state();
+        if active {
+            if self.overlay_window.is_none() && !self.overlay_open_scheduled {
+                self.show_overlay(cx);
+            }
+        } else {
+            self.hide_overlay(cx);
+        }
+        cx.notify();
+    }
+
+    fn push_tray_state(&self) {
+        if let Some(tray) = &self.tray {
+            tray.set_state(TrayState::from_snapshot(&self.snapshot));
+        }
+    }
+
+    /// Open the main window, or raise the existing one.
     pub fn open_or_raise_main(&mut self, cx: &mut Context<Self>) {
         if let Some(window) = self.main_window {
             match window.update(cx, |_, window, _| window.activate_window()) {
@@ -370,8 +475,9 @@ impl Host {
         cx.notify();
     }
 
-    /// Close the main window while keeping the process alive (the tray app's
-    /// close-to-tray behavior).
+    /// Close the main window while keeping the process, tray and core alive
+    /// (the tray app's close-to-tray behavior). T23 reads the setting; T21
+    /// always keeps the process.
     pub fn close_main(&mut self, cx: &mut Context<Self>) {
         let Some(window) = self.main_window.take() else {
             return;
@@ -385,107 +491,13 @@ impl Host {
         cx.notify();
     }
 
-    /// Cycle the probe phase and push the new tooltip/icon state to the tray
-    /// without waiting for D-Bus.
-    pub fn cycle_phase(&mut self, cx: &mut Context<Self>) {
-        self.set_phase(self.phase.next(), cx);
-    }
-
-    pub fn set_phase(&mut self, phase: Phase, cx: &mut Context<Self>) {
-        self.phase = phase;
-        self.push_tray_state();
-        tracing::info!("phase: {}", phase.label());
-        cx.notify();
-    }
-
-    /// The bounded last-transcript detail the tray tooltip shows; the real
-    /// app feeds this from the core.
-    pub fn set_detail(&mut self, detail: impl Into<String>, cx: &mut Context<Self>) {
-        self.detail = detail.into();
-        self.push_tray_state();
-        cx.notify();
-    }
-
-    fn push_tray_state(&self) {
-        if let Some(tray) = &self.tray {
-            tray.set_state(TrayState {
-                phase: self.phase,
-                detail: self.detail.clone(),
-            });
-        }
-    }
-
-    /// Drain queued cross-thread events on the GPUI thread. Returns `false`
-    /// once the host is quitting so the pump stops.
-    pub fn drain_events(&mut self, cx: &mut Context<Self>) -> bool {
-        let mut changed = false;
-        let mut running = true;
-        while let Ok(event) = self.events_rx.try_recv() {
-            if self.handle_event(event, cx) {
-                changed = true;
-            } else {
-                running = false;
-                break;
-            }
-        }
-        if changed {
-            cx.notify();
-        }
-        running && !self.quitting
-    }
-
-    fn handle_event(&mut self, event: AppEvent, cx: &mut Context<Self>) -> bool {
-        match event {
-            AppEvent::Open => {
-                self.open_or_raise_main(cx);
-                true
-            }
-            AppEvent::ForwardedOpen => {
-                self.forwarded_opens += 1;
-                tracing::info!("forwarded open received from a second launch");
-                self.open_or_raise_main(cx);
-                true
-            }
-            AppEvent::ShowOverlay => {
-                self.show_overlay(cx);
-                true
-            }
-            AppEvent::HideOverlay => {
-                self.hide_overlay(cx);
-                true
-            }
-            AppEvent::CyclePhase => {
-                self.cycle_phase(cx);
-                true
-            }
-            AppEvent::Quit => {
-                self.quit(cx);
-                false
-            }
-            AppEvent::WindowClosed(window_id) => {
-                self.window_closed(window_id);
-                true
-            }
-            AppEvent::TrayReady => {
-                self.tray_status = TrayStatus::Ready;
-                tracing::info!("tray registered with the StatusNotifier host");
-                true
-            }
-            AppEvent::TrayFailed(reason) => {
-                tracing::warn!("tray unavailable: {reason}");
-                self.tray_status = TrayStatus::Unavailable(reason);
-                true
-            }
-        }
-    }
-
-    fn window_closed(&mut self, window_id: WindowId) {
+    fn window_closed(&mut self, window_id: WindowId, cx: &mut Context<Self>) {
         if self
             .main_window
             .is_some_and(|window| window.window_id() == window_id)
         {
             self.main_window = None;
-            tracing::info!("main window closed; keeping the process and tray alive");
+            tracing::info!("main window closed; keeping the process, tray and core alive");
         }
         if self
             .overlay_window
@@ -493,43 +505,57 @@ impl Host {
         {
             self.overlay_window = None;
             tracing::info!("overlay window closed");
+            // If a take is still active, recreate the overlay; otherwise it
+            // stays closed until the next active phase.
+            if self.snapshot.is_active() && !self.quitting {
+                self.show_overlay(cx);
+            }
         }
     }
 
-    /// The one explicit quit path: remove the overlay, stop the tray and the
-    /// door (which retires its endpoint files), then ask GPUI to exit.
+    /// The one explicit quit path: remove the overlay and main window, stop
+    /// the tray, then ask the core to stop capture, flush state, unpublish its
+    /// door endpoint and release its lock; finally exit GPUI.
     pub fn quit(&mut self, cx: &mut Context<Self>) {
         if self.quitting {
             return;
         }
         self.quitting = true;
-        tracing::info!("explicit quit: removing the overlay, stopping the door and the tray");
+        tracing::info!(
+            "explicit quit: removing windows, stopping the tray and shutting down the core"
+        );
         self.hide_overlay(cx);
+        if let Some(window) = self.main_window.take() {
+            let _ = window.update(cx, |_, window, _| window.remove_window());
+        }
         if let Some(mut tray) = self.tray.take() {
             tray.shutdown();
         }
-        if let Some(door) = self.door.take() {
-            door.shutdown();
-        }
+        self.core.shutdown();
+        tracing::info!("shutdown complete; exiting");
         cx.quit();
     }
 
     // ---- read side, for the views and the headless probes -----------------
 
-    pub fn data_dir(&self) -> &std::path::Path {
-        &self.data_dir
-    }
-
     pub fn launch(&self) -> &Launch {
         &self.launch
     }
 
-    pub fn phase(&self) -> Phase {
-        self.phase
+    pub fn snapshot(&self) -> &CoreSnapshot {
+        &self.snapshot
     }
 
-    pub fn detail(&self) -> &str {
-        &self.detail
+    pub fn partial(&self) -> Option<&str> {
+        self.partial.as_deref()
+    }
+
+    pub fn level(&self) -> &[f32] {
+        &self.level
+    }
+
+    pub fn tray_phase(&self) -> TrayPhase {
+        TrayPhase::from_core(self.snapshot.phase)
     }
 
     pub fn overlay_policy(&self) -> &OverlayPolicy {
@@ -552,19 +578,11 @@ impl Host {
         self.overlay_window
     }
 
-    pub fn forwarded_opens(&self) -> u64 {
-        self.forwarded_opens
-    }
-
     pub fn is_quitting(&self) -> bool {
         self.quitting
     }
 
-    pub fn door_port(&self) -> Option<u16> {
-        self.door.as_ref().map(Door::port)
-    }
-
-    /// A one-line summary of the overlay's state for the probe window.
+    /// A one-line summary of the overlay's state for the placeholder window.
     pub fn overlay_status_label(&self) -> String {
         if self.overlay_window.is_some() {
             return "shown (layer-shell, non-focusing)".into();
@@ -616,8 +634,8 @@ fn open_overlay_window(host: &Entity<Host>, cx: &mut App) -> anyhow::Result<AnyW
     Ok(window)
 }
 
-/// The probe's main window options, so the headless probe can assert the
-/// identity the desktop entry matches.
+/// The main window's options, so the headless probes can assert the identity
+/// the desktop entry matches.
 pub fn main_window_options() -> WindowOptions {
     WindowOptions {
         app_id: Some("warp-scribe".into()),
@@ -635,19 +653,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn launch_parses_background_and_the_probe_overlay_hook() {
+    fn launch_parses_background_and_ignores_unknown_args() {
         let launch = Launch::parse([
-            OsString::from("--background"),
-            OsString::from("--probe-overlay-ms"),
-            OsString::from("1500"),
-            OsString::from("--ignored"),
+            std::ffi::OsString::from("--background"),
+            std::ffi::OsString::from("--ignored"),
         ]);
         assert!(launch.background);
-        assert_eq!(launch.probe_overlay_ms, Some(1500));
-
-        let bare = Launch::parse([OsString::from("--probe-overlay-ms"), OsString::from("nope")]);
+        let bare = Launch::parse([std::ffi::OsString::from("--ignored")]);
         assert!(!bare.background);
-        assert_eq!(bare.probe_overlay_ms, None);
     }
 
     #[test]

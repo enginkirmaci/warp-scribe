@@ -1,59 +1,139 @@
-//! Headless probes for the T07 surface host: the normal main window, the
-//! non-focusing layer-shell overlay window, close-to-tray under
-//! `QuitMode::Explicit`, the second-launch door forward, tray event delivery
-//! and the explicit quit path.
+//! Headless probes for the T21 production host shell: a retained app-level
+//! host, the placeholder main window, the non-focusing layer-shell overlay,
+//! tray event delivery, core snapshot/update pumping, close-to-tray and the
+//! explicit quit path.
 //!
-//! These exercise the real views and the real host entity through the
-//! `warp_scribe` library boundary. Focus, placement and the SNI host itself
-//! are real-desktop facts and are recorded in `docs/adr/0005-gpui-surfaces.md`;
-//! nothing here claims to prove them headlessly.
+//! The headless core (T19/T20) is represented by a small fake snapshot behind
+//! `CoreBackend`; the real door/instance/integration is exercised by the live
+//! owner-assisted check and the separate core/CLI probes. Focus, placement and
+//! the SNI host remain real-desktop facts recorded in ADR 0005.
 
+use std::path::PathBuf;
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
-use warp_scribe::door::{self, cmd};
-use warp_scribe::host::{AppEvent, Host, HostConfig, Launch};
+use warp_scribe::core_host::{CoreBackend, CoreCommand, CoreSnapshot, CoreUpdate, HostRequest};
+use warp_scribe::host::{Host, HostConfig, HostEvent, Launch};
 use warp_scribe::overlay::OverlayPolicy;
-use warp_scribe::tray::Phase;
+use warp_scribe::tray::TrayPhase;
+use warp_scribe_core::session::Phase;
+
+#[derive(Default)]
+struct FakeState {
+    snapshot: CoreSnapshot,
+    updates: Vec<CoreUpdate>,
+    commands: Vec<CoreCommand>,
+    host_requests: Vec<HostRequest>,
+    shutdowns: usize,
+    endpoint_files: Option<(PathBuf, PathBuf)>,
+}
+
+/// A scriptable core behind `CoreBackend`. It records tray commands and
+/// explicit shutdowns and can relay door requests exactly like the production
+/// core does.
+#[derive(Clone)]
+struct FakeCore(Arc<Mutex<FakeState>>);
+
+impl FakeCore {
+    fn new() -> Self {
+        Self(Arc::new(Mutex::new(FakeState::default())))
+    }
+
+    fn with_endpoints(dir: &std::path::Path) -> Self {
+        let port = dir.join("ipc.port");
+        let token = dir.join("ipc.token");
+        std::fs::write(&port, "45454\n").unwrap();
+        std::fs::write(&token, "probe-token\n").unwrap();
+        Self(Arc::new(Mutex::new(FakeState {
+            endpoint_files: Some((port, token)),
+            ..Default::default()
+        })))
+    }
+
+    fn set_snapshot(&self, snapshot: CoreSnapshot) {
+        self.0.lock().unwrap().snapshot = snapshot;
+    }
+
+    fn set_phase(&self, phase: Phase) {
+        self.0.lock().unwrap().snapshot.phase = phase;
+    }
+
+    fn push_update(&self, update: CoreUpdate) {
+        self.0.lock().unwrap().updates.push(update);
+    }
+
+    fn push_request(&self, request: HostRequest) {
+        self.0.lock().unwrap().host_requests.push(request);
+    }
+
+    fn commands(&self) -> Vec<CoreCommand> {
+        self.0.lock().unwrap().commands.clone()
+    }
+
+    fn shutdowns(&self) -> usize {
+        self.0.lock().unwrap().shutdowns
+    }
+}
+
+impl CoreBackend for FakeCore {
+    fn snapshot(&self) -> CoreSnapshot {
+        self.0.lock().unwrap().snapshot.clone()
+    }
+
+    fn command(&self, command: CoreCommand) {
+        self.0.lock().unwrap().commands.push(command);
+    }
+
+    fn take_host_requests(&self) -> Vec<HostRequest> {
+        std::mem::take(&mut self.0.lock().unwrap().host_requests)
+    }
+
+    fn take_updates(&self) -> Vec<CoreUpdate> {
+        std::mem::take(&mut self.0.lock().unwrap().updates)
+    }
+
+    fn shutdown(&self) {
+        let mut state = self.0.lock().unwrap();
+        state.shutdowns += 1;
+        if let Some((port, token)) = state.endpoint_files.take() {
+            let _ = std::fs::remove_file(port);
+            let _ = std::fs::remove_file(token);
+        }
+    }
+}
 
 struct Probe {
     host: Entity<Host>,
-    events: mpsc::Sender<AppEvent>,
-    dir: tempfile::TempDir,
+    events: mpsc::Sender<HostEvent>,
+    core: FakeCore,
 }
 
 fn start_probe(
     cx: &mut TestAppContext,
     launch: Launch,
     policy: OverlayPolicy,
-    start_tray: bool,
+    core: FakeCore,
 ) -> Probe {
     cx.update(gpui_kit::init);
     cx.update(warp_scribe::theme::apply_kit_theme);
-    let dir = tempfile::tempdir().expect("a scratch data folder");
-    let data_dir = dir.path().to_path_buf();
     let (events_tx, events_rx) = mpsc::channel();
-    let host = cx.update(|cx| {
-        cx.new(|cx| {
-            Host::new(
-                HostConfig {
-                    data_dir,
-                    launch,
-                    overlay_policy: policy,
-                    events_tx: events_tx.clone(),
-                    events_rx,
-                    start_tray,
-                },
-                cx,
-            )
-        })
-    });
+    let config = HostConfig {
+        launch,
+        overlay_policy: policy,
+        core: Box::new(core.clone()),
+        events_tx: events_tx.clone(),
+        events_rx,
+        start_tray: false,
+    };
+    let host = cx.update(|cx| cx.new(|cx| Host::new(config, cx)));
     host.update(cx, |host, cx| host.start(cx));
+    cx.run_until_parked();
     Probe {
         host,
         events: events_tx,
-        dir,
+        core,
     }
 }
 
@@ -72,159 +152,279 @@ fn overlay_window(probe: &Probe, cx: &TestAppContext) -> Option<gpui::AnyWindowH
 }
 
 #[gpui_kit::gpui::test]
-fn a_normal_launch_opens_main_and_closing_it_keeps_the_host_and_door_alive(
+fn a_normal_launch_opens_main_and_closing_it_keeps_host_core_and_tray_alive(
     cx: &mut TestAppContext,
 ) {
     let probe = start_probe(
         cx,
         Launch::default(),
         OverlayPolicy::WaylandLayerShell,
-        false,
+        FakeCore::new(),
     );
-    cx.run_until_parked();
-
     let main = main_window(&probe, cx).expect("a normal launch opens the main window");
-    assert!(probe.dir.path().join("ipc.port").exists());
-    assert!(probe.dir.path().join("ipc.token").exists());
-    assert!(
-        probe
-            .host
-            .read_with(cx, |host, _| host.door_port().is_some())
-    );
 
-    // The real view renders: the probe's root and status card are in the frame.
+    // The real placeholder view renders: root and status card are in the frame.
     let mut view = VisualTestContext::from_window(main, cx);
     view.run_until_parked();
     view.update(|window, cx| drop(window.draw(cx)));
-    assert!(view.debug_bounds("probe-main").is_some());
-    assert!(view.debug_bounds("probe-status-card").is_some());
+    assert!(view.debug_bounds("scribe-main").is_some());
+    assert!(view.debug_bounds("scribe-status-card").is_some());
     drop(view);
 
-    // Closing the main window removes the window, not the process or the door.
+    // Closing the main window removes the window, not the host, core or tray.
     probe.host.update(cx, |host, cx| host.close_main(cx));
     cx.run_until_parked();
     pump(cx);
     assert!(main_window(&probe, cx).is_none());
     assert!(!probe.host.read_with(cx, |host, _| host.is_quitting()));
-    assert!(
-        probe.dir.path().join("ipc.port").exists(),
-        "the door outlives the last window"
-    );
-    assert!(
-        probe
-            .host
-            .read_with(cx, |host, _| host.door_port().is_some())
-    );
+    assert_eq!(probe.core.shutdowns(), 0);
+
+    // Reopening from the tray/forwarded open creates one window again, never
+    // a second one on repeated requests.
+    probe.events.send(HostEvent::Open).unwrap();
+    probe.events.send(HostEvent::Open).unwrap();
+    pump(cx);
+    let reopened = main_window(&probe, cx).expect("open reopens the main window");
+    assert_eq!(cx.update(|cx| cx.windows().len()), 1);
+    cx.update_window(reopened, |_, window, cx| drop(window.draw(cx)))
+        .expect("reopened window draws");
+
+    // The host is still alive and still forwards tray commands to the core.
+    probe.events.send(HostEvent::Start).unwrap();
+    pump(cx);
+    assert_eq!(probe.core.commands(), vec![CoreCommand::Start]);
 }
 
 #[gpui_kit::gpui::test]
-fn a_second_launch_forwards_open_and_a_background_ping_does_not_open_a_window(
-    cx: &mut TestAppContext,
-) {
+fn background_launch_opens_no_window_until_an_open_request_comes(cx: &mut TestAppContext) {
     let probe = start_probe(
         cx,
-        Launch::default(),
+        Launch { background: true },
         OverlayPolicy::WaylandLayerShell,
-        false,
+        FakeCore::new(),
     );
-    cx.run_until_parked();
+    assert!(main_window(&probe, cx).is_none());
+    assert_eq!(cx.update(|cx| cx.windows().len()), 0);
+
+    probe.events.send(HostEvent::Open).unwrap();
+    pump(cx);
     assert!(main_window(&probe, cx).is_some());
-
-    probe.host.update(cx, |host, cx| host.close_main(cx));
-    cx.run_until_parked();
-    pump(cx);
-    assert!(main_window(&probe, cx).is_none());
-
-    // A repeated autostart launch pings only: the live instance stays closed
-    // and the second process has nothing to open.
-    assert!(door::forward(probe.dir.path(), cmd::PING));
-    pump(cx);
-    assert!(
-        main_window(&probe, cx).is_none(),
-        "a background liveness probe opens nothing"
-    );
-
-    // A normal second launch forwards "open": the live host reopens the main
-    // window; no second host is constructed by the client path.
-    assert!(door::forward(probe.dir.path(), cmd::OPEN));
-    pump(cx);
-    assert!(
-        main_window(&probe, cx).is_some(),
-        "the forwarded open reopens the main window"
-    );
-    assert_eq!(
-        probe.host.read_with(cx, |host, _| host.forwarded_opens()),
-        1
-    );
-    assert!(!probe.host.read_with(cx, |host, _| host.is_quitting()));
 }
 
 #[gpui_kit::gpui::test]
-fn the_overlay_opens_as_its_own_window_and_hides_without_touching_main(cx: &mut TestAppContext) {
+fn the_host_is_retained_for_the_app_lifetime_without_any_window_handle(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(warp_scribe::theme::apply_kit_theme);
+    let (events_tx, events_rx) = mpsc::channel();
+    let core = FakeCore::new();
+    let host = cx.update(|cx| {
+        cx.new(|cx| {
+            Host::new(
+                HostConfig {
+                    launch: Launch { background: true },
+                    overlay_policy: OverlayPolicy::WaylandLayerShell,
+                    core: Box::new(core),
+                    events_tx: events_tx.clone(),
+                    events_rx,
+                    start_tray: false,
+                },
+                cx,
+            )
+        })
+    });
+    host.update(cx, |host, cx| host.start(cx));
+    assert_eq!(cx.update(|cx| cx.windows().len()), 0);
+    // Main's local handle leaves its run closure; only the app-level
+    // retention keeps the background host alive for the tray and the core.
+    drop(host);
+
+    events_tx
+        .send(HostEvent::Open)
+        .expect("the host is retained");
+    pump(cx);
+    assert_eq!(
+        cx.update(|cx| cx.windows().len()),
+        1,
+        "the retained host still drains events and opens the main window"
+    );
+}
+
+#[gpui_kit::gpui::test]
+fn core_snapshot_and_updates_drive_tray_phase_and_overlay(cx: &mut TestAppContext) {
+    let core = FakeCore::new();
+    core.set_snapshot(CoreSnapshot {
+        phase: Phase::Recording,
+        model: "scribe_v3_live".into(),
+        ..Default::default()
+    });
     let probe = start_probe(
         cx,
-        Launch::default(),
+        Launch { background: true },
         OverlayPolicy::WaylandLayerShell,
-        false,
+        core,
     );
-    cx.run_until_parked();
-    let main = main_window(&probe, cx).expect("main window");
 
-    probe.host.update(cx, |host, cx| host.show_overlay(cx));
-    cx.run_until_parked();
-    let overlay = overlay_window(&probe, cx).expect("the overlay window opens");
-    assert_ne!(overlay.window_id(), main.window_id());
+    assert_eq!(
+        probe.host.read_with(cx, |host, _| host.tray_phase()),
+        TrayPhase::Recording
+    );
+    let overlay = overlay_window(&probe, cx).expect("recording shows the overlay");
     assert!(
         probe
             .host
-            .read_with(cx, |host, _| host.overlay_error().is_none())
+            .read_with(cx, |host, _| host.snapshot().is_active())
     );
 
     let mut view = VisualTestContext::from_window(overlay, cx);
     view.run_until_parked();
     view.update(|window, cx| drop(window.draw(cx)));
-    assert!(
-        view.debug_bounds("probe-overlay").is_some(),
-        "the real overlay view draws in its layer-shell window"
-    );
+    assert!(view.debug_bounds("scribe-overlay").is_some());
     drop(view);
 
-    // One overlay per take: a second show request keeps the existing window.
-    probe.host.update(cx, |host, cx| host.show_overlay(cx));
-    assert_eq!(overlay_window(&probe, cx), Some(overlay));
-    assert_eq!(main_window(&probe, cx), Some(main));
-
-    // Hiding removes the overlay only; the main window and host continue.
-    probe.host.update(cx, |host, cx| host.hide_overlay(cx));
-    cx.run_until_parked();
+    // A live partial update reaches the host (and repaints the overlay).
+    probe
+        .core
+        .push_update(CoreUpdate::Partial(Some("hello wor".into())));
     pump(cx);
-    assert!(overlay_window(&probe, cx).is_none());
-    assert_eq!(main_window(&probe, cx), Some(main));
-    assert!(!probe.host.read_with(cx, |host, _| host.is_quitting()));
-    assert!(
+    assert_eq!(
         probe
             .host
-            .read_with(cx, |host, _| host.overlay_status_label().contains("hidden"))
+            .read_with(cx, |host, _| host.partial().map(str::to_string)),
+        Some("hello wor".to_string())
+    );
+
+    // Finalising keeps the overlay and moves the tray to transcribing.
+    probe.core.set_phase(Phase::Finalising);
+    pump(cx);
+    assert_eq!(
+        probe.host.read_with(cx, |host, _| host.tray_phase()),
+        TrayPhase::Transcribing
+    );
+    assert!(overlay_window(&probe, cx).is_some());
+
+    // Idle hides the overlay, clears the live text and quiets the tray.
+    probe.core.set_phase(Phase::Idle);
+    pump(cx);
+    assert!(overlay_window(&probe, cx).is_none());
+    assert_eq!(
+        probe.host.read_with(cx, |host, _| host.tray_phase()),
+        TrayPhase::Idle
+    );
+    assert!(probe.host.read_with(cx, |host, _| host.partial().is_none()));
+
+    // Error hides the overlay and reports error through the tray/snapshot.
+    probe.core.set_snapshot(CoreSnapshot {
+        phase: Phase::Error,
+        last_error: Some("the microphone is unavailable".into()),
+        ..Default::default()
+    });
+    pump(cx);
+    assert!(overlay_window(&probe, cx).is_none());
+    assert_eq!(
+        probe.host.read_with(cx, |host, _| host.tray_phase()),
+        TrayPhase::Error
+    );
+    assert!(probe.host.read_with(cx, |host, _| {
+        host.snapshot().detail().contains("microphone")
+    }));
+}
+
+#[gpui_kit::gpui::test]
+fn the_overlay_is_recreated_for_each_new_take(cx: &mut TestAppContext) {
+    let core = FakeCore::new();
+    let probe = start_probe(
+        cx,
+        Launch { background: true },
+        OverlayPolicy::WaylandLayerShell,
+        core,
+    );
+    assert!(overlay_window(&probe, cx).is_none());
+
+    probe.core.set_phase(Phase::Connecting);
+    pump(cx);
+    let first = overlay_window(&probe, cx).expect("connecting shows the overlay");
+
+    probe.core.set_phase(Phase::Idle);
+    pump(cx);
+    assert!(overlay_window(&probe, cx).is_none());
+
+    probe.core.set_phase(Phase::Recording);
+    pump(cx);
+    let second = overlay_window(&probe, cx).expect("a new take opens a fresh overlay");
+    assert_ne!(first.window_id(), second.window_id());
+}
+
+#[gpui_kit::gpui::test]
+fn core_host_requests_open_and_quit_are_relayed(cx: &mut TestAppContext) {
+    let core = FakeCore::new();
+    let probe = start_probe(
+        cx,
+        Launch { background: true },
+        OverlayPolicy::WaylandLayerShell,
+        core,
+    );
+    assert!(main_window(&probe, cx).is_none());
+
+    probe.core.push_request(HostRequest::Open);
+    pump(cx);
+    assert!(
+        main_window(&probe, cx).is_some(),
+        "a door-relayed open opens the main window"
+    );
+
+    probe.core.push_request(HostRequest::Quit);
+    pump(cx);
+    assert!(probe.host.read_with(cx, |host, _| host.is_quitting()));
+    assert_eq!(probe.core.shutdowns(), 1);
+}
+
+#[gpui_kit::gpui::test]
+fn tray_events_queue_commands_and_quit_runs_the_explicit_shutdown(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().expect("scratch endpoint dir");
+    let core = FakeCore::with_endpoints(dir.path());
+    let probe = start_probe(
+        cx,
+        Launch::default(),
+        OverlayPolicy::WaylandLayerShell,
+        core,
+    );
+    assert!(dir.path().join("ipc.port").exists());
+
+    probe.events.send(HostEvent::Start).unwrap();
+    probe.events.send(HostEvent::Stop).unwrap();
+    probe.events.send(HostEvent::Toggle).unwrap();
+    pump(cx);
+    assert_eq!(
+        probe.core.commands(),
+        vec![CoreCommand::Start, CoreCommand::Stop, CoreCommand::Toggle]
+    );
+    assert!(!probe.host.read_with(cx, |host, _| host.is_quitting()));
+
+    probe.events.send(HostEvent::Quit).unwrap();
+    pump(cx);
+    assert!(probe.host.read_with(cx, |host, _| host.is_quitting()));
+    assert_eq!(probe.core.shutdowns(), 1);
+    assert!(main_window(&probe, cx).is_none());
+    assert!(overlay_window(&probe, cx).is_none());
+    assert!(
+        !dir.path().join("ipc.port").exists() && !dir.path().join("ipc.token").exists(),
+        "explicit quit reaches the core shutdown that retires the door endpoint"
     );
 }
 
 #[gpui_kit::gpui::test]
 fn a_disabled_overlay_policy_creates_no_window_and_records_the_reason(cx: &mut TestAppContext) {
+    let core = FakeCore::new();
+    core.set_phase(Phase::Recording);
     let probe = start_probe(
         cx,
-        Launch::default(),
+        Launch { background: true },
         OverlayPolicy::Disabled("no layer-shell on this compositor".into()),
-        false,
+        core,
     );
-    cx.run_until_parked();
-    let windows_before = cx.update(|cx| cx.windows().len());
-
-    probe.host.update(cx, |host, cx| host.show_overlay(cx));
-    cx.run_until_parked();
-
     assert_eq!(
         cx.update(|cx| cx.windows().len()),
-        windows_before,
+        0,
         "the fallback never opens a focusable substitute window"
     );
     assert!(overlay_window(&probe, cx).is_none());
@@ -241,155 +441,22 @@ fn a_disabled_overlay_policy_creates_no_window_and_records_the_reason(cx: &mut T
 }
 
 #[gpui_kit::gpui::test]
-fn background_launch_opens_no_window_until_a_request_comes(cx: &mut TestAppContext) {
-    let probe = start_probe(
-        cx,
-        Launch {
-            background: true,
-            probe_overlay_ms: None,
-        },
-        OverlayPolicy::WaylandLayerShell,
-        false,
-    );
-    cx.run_until_parked();
-    assert!(main_window(&probe, cx).is_none());
-    assert_eq!(cx.update(|cx| cx.windows().len()), 0);
-
-    probe
-        .events
-        .send(AppEvent::Open)
-        .expect("the host is alive");
-    pump(cx);
-    assert!(main_window(&probe, cx).is_some());
-}
-
-#[gpui_kit::gpui::test]
-fn the_host_is_retained_for_the_app_lifetime_without_any_window_handle(cx: &mut TestAppContext) {
-    cx.update(gpui_kit::init);
-    cx.update(warp_scribe::theme::apply_kit_theme);
-    let dir = tempfile::tempdir().expect("a scratch data folder");
-    let (events_tx, events_rx) = mpsc::channel();
-    let host = cx.update(|cx| {
-        cx.new(|cx| {
-            Host::new(
-                HostConfig {
-                    data_dir: dir.path().to_path_buf(),
-                    launch: Launch {
-                        background: true,
-                        probe_overlay_ms: None,
-                    },
-                    overlay_policy: OverlayPolicy::WaylandLayerShell,
-                    events_tx: events_tx.clone(),
-                    events_rx,
-                    start_tray: false,
-                },
-                cx,
-            )
-        })
-    });
-    host.update(cx, |host, cx| host.start(cx));
-    assert_eq!(cx.update(|cx| cx.windows().len()), 0);
-    // Main's local handle leaves its run closure; only the app-level
-    // retention keeps the background host alive for the tray and the door.
-    drop(host);
-
-    events_tx
-        .send(AppEvent::Open)
-        .expect("the host is retained");
-    pump(cx);
-    assert_eq!(
-        cx.update(|cx| cx.windows().len()),
-        1,
-        "the retained host still drains events and opens the main window"
-    );
-
-    // A second launch's door forward reaches the retained host too.
-    assert!(door::forward(dir.path(), cmd::OPEN));
-    pump(cx);
-    assert_eq!(cx.update(|cx| cx.windows().len()), 1);
-}
-
-#[gpui_kit::gpui::test]
-fn the_probe_overlay_hook_shows_and_hides_on_its_timer(cx: &mut TestAppContext) {
-    let probe = start_probe(
-        cx,
-        Launch {
-            background: true,
-            probe_overlay_ms: Some(200),
-        },
-        OverlayPolicy::WaylandLayerShell,
-        false,
-    );
-
-    cx.executor().advance_clock(Duration::from_millis(800));
-    cx.run_until_parked();
-    assert!(
-        overlay_window(&probe, cx).is_some(),
-        "the overlay shows after the startup delay"
-    );
-
-    cx.executor().advance_clock(Duration::from_millis(250));
-    cx.run_until_parked();
-    assert!(
-        overlay_window(&probe, cx).is_none(),
-        "the overlay hides after its duration"
-    );
-    assert!(!probe.host.read_with(cx, |host, _| host.is_quitting()));
-}
-
-#[gpui_kit::gpui::test]
-fn tray_events_are_pumped_and_explicit_quit_stops_the_door(cx: &mut TestAppContext) {
+fn explicit_quit_removes_overlay_and_main_before_exiting(cx: &mut TestAppContext) {
+    let core = FakeCore::new();
+    core.set_phase(Phase::Recording);
     let probe = start_probe(
         cx,
         Launch::default(),
         OverlayPolicy::WaylandLayerShell,
-        false,
+        core,
     );
-    cx.run_until_parked();
-    let main = main_window(&probe, cx).expect("main window");
-
-    probe
-        .events
-        .send(AppEvent::ShowOverlay)
-        .expect("event receiver lives");
-    pump(cx);
+    assert!(main_window(&probe, cx).is_some());
     assert!(overlay_window(&probe, cx).is_some());
 
-    probe
-        .events
-        .send(AppEvent::CyclePhase)
-        .expect("event receiver lives");
-    pump(cx);
-    assert_eq!(
-        probe.host.read_with(cx, |host, _| host.phase()),
-        Phase::Listening
-    );
-
-    probe
-        .events
-        .send(AppEvent::HideOverlay)
-        .expect("event receiver lives");
-    pump(cx);
-    assert!(overlay_window(&probe, cx).is_none());
-    assert!(probe.dir.path().join("ipc.port").exists());
-
-    probe
-        .events
-        .send(AppEvent::Quit)
-        .expect("event receiver lives");
-    pump(cx);
-
+    probe.host.update(cx, |host, cx| host.quit(cx));
+    cx.run_until_parked();
     assert!(probe.host.read_with(cx, |host, _| host.is_quitting()));
-    assert!(
-        probe
-            .host
-            .read_with(cx, |host, _| host.door_port().is_none())
-    );
-    assert!(
-        !probe.dir.path().join("ipc.port").exists(),
-        "explicit quit retires the door endpoint"
-    );
-    assert!(!probe.dir.path().join("ipc.token").exists());
-    // Quit did not depend on closing the main window first.
-    assert_eq!(main_window(&probe, cx), Some(main));
+    assert_eq!(probe.core.shutdowns(), 1);
+    assert!(main_window(&probe, cx).is_none());
+    assert!(overlay_window(&probe, cx).is_none());
 }

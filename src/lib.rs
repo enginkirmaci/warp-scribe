@@ -5,18 +5,17 @@
 //! `crates/warp-scribe-core`; the console client links that crate directly
 //! and never imports this GPUI library.
 //!
-//! The modules under `host`, `tray`, `overlay`, `door` and `instance` are the
-//! T07 surface probe: a throwaway host that proves the normal window, the
-//! non-focusing layer-shell overlay, the `ksni` tray, `QuitMode::Explicit`,
-//! close-to-tray and the second-launch forward on the real desktop. The
-//! production tray/overlay host replaces them in T21–T24.
+//! T21 is the production walking-skeleton host: one retained app-level
+//! [`host::Host`] owns the windows, the non-focusing layer-shell overlay, the
+//! `ksni` tray link and the last core snapshot. It reaches the core (T19) only
+//! through the narrow [`core_host::CoreBackend`] seam; the host never
+//! constructs a session itself.
 
-pub mod door;
+pub mod core_host;
+pub mod core_link;
 pub mod host;
-pub mod instance;
 pub mod logging;
 pub mod overlay;
-pub mod paths;
 pub mod theme;
 pub mod tray;
 pub mod ui;

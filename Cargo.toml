@@ -7,7 +7,7 @@
 
 [package]
 name = "warp-scribe"
-version = "0.1.18"
+version = "0.1.19"
 edition = "2024"
 description = "Warp Scribe — live dictation at the cursor with ElevenLabs Scribe"
 license = "MIT"
@@ -20,7 +20,7 @@ warp-scribe-core = { path = "crates/warp-scribe-core" }
 
 # kit line: pinned by tag, patched to kits/ by warp-suite's local build
 warpui-kit-core = { git = "https://github.com/enginkirmaci/warp-suite", tag = "kits-v0.2.193", package = "warpui-kit-core" }
-warpui-kit-platform = { git = "https://github.com/enginkirmaci/warp-suite", tag = "kits-v0.2.193", package = "warpui-kit-platform" }
+warpui-kit-platform = { git = "https://github.com/enginkirmaci/warp-suite", tag = "kits-v0.2.193", package = "warpui-kit-platform", default-features = false }
 
 # the gpui stack, pinned here because the app builds standalone
 gpui = { package = "gpui-pre", version = "=0.3.11" }
