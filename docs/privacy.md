@@ -7,7 +7,7 @@ machine and what is stored locally, based on the current code and the v0.1
 plan. It is not copied from the old Omarchy app's documentation.
 
 > **Documentation status:** current documentation for v0.1 Linux (app baseline
-> 0.1.35, commit `4c49a20`). See [Status and coverage](parity.md) for what is implemented and
+> 0.1.36, commit `006cb29`). See [Status and coverage](parity.md) for what is implemented and
 > the remaining T39/T40 release gates.
 
 ## What leaves the machine

@@ -21,7 +21,7 @@ through T34 are complete. See [CLI reference](cli.md) and
 [Status and coverage](parity.md).
 
 > **Documentation status:** current documentation for v0.1 Linux (app baseline
-> 0.1.35, commit `4c49a20`). All v0.1 implementation tasks through T34 are
+> 0.1.36, commit `006cb29`). All v0.1 implementation tasks through T34 are
 > landed; remaining work is the T39 parity audit/owner acceptance and T40
 > release/pin.
 

@@ -110,7 +110,7 @@ the provenance rules that are easy to break.
   layer-shell capability means no overlay (never a focusable fallback), and
   pointer pass-through/multi-monitor remain owner-assisted checks where
   recorded. Tray (ksni) runs on its own thread; GPUI never touches D-Bus.
-- Main-window state at the 0.1.35 baseline (commit `4c49a20`; all v0.1
+- Main-window state at the 0.1.36 baseline (commit `006cb29`; all v0.1
   implementation tasks through T34 are landed; 0.1.30 landed T30–T32, 0.1.27
   landed T34/T28 fixes, 0.1.26 landed T22–T24/T26–T29/T33): the T22 shell/rail,
   About screen (`Copy version`, MIT identity/licence dialog, installed-sibling

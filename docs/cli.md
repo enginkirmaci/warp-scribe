@@ -9,7 +9,7 @@ Warp Scribe ships two binaries from the same package:
   It answers `--version` before any core, lock, log or window starts.
 
 > **Documentation status:** current documentation for v0.1 Linux against the
-> 0.1.35 app baseline (commit `4c49a20`). T33's standalone commands (`config`, `history`, `usage`,
+> 0.1.36 app baseline (commit `006cb29`). T33's standalone commands (`config`, `history`, `usage`,
 > `copy-last`, `media`, `transcribe`), `doctor`/`verify-key`, all of T34
 > (`settings`/`settings get`/`settings set`, `retry-last`, `history clear`,
 > `paste-last`), and the T25 History view/re-paste, T30–T31 Settings and T32
@@ -71,7 +71,7 @@ exits. Under `QuitMode::Explicit` no window closure ends the process by itself.
 Support line (`--version` / `-V`):
 
 ```text
-Warp Scribe 0.1.35 (commit) · channel
+Warp Scribe 0.1.36 (commit) · channel
 ```
 
 `--help`, `-h` or `help` as the first argument prints the usage and exits 0.

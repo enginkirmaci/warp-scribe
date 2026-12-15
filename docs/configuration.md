@@ -12,7 +12,7 @@ It is written `0600` in a `0700` directory, atomically, and never contains the
 API key (see [Privacy](privacy.md)).
 
 > **Documentation status:** current documentation for v0.1 Linux (app baseline
-> 0.1.35, commit `4c49a20`). See [Status and coverage](parity.md) for the current implementation
+> 0.1.36, commit `006cb29`). See [Status and coverage](parity.md) for the current implementation
 > status; all v0.1 implementation tasks through T34 (including T25 History
 > view/re-paste and T30–T32 Settings/onboarding) are landed.
 
