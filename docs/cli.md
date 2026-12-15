@@ -8,16 +8,26 @@ Warp Scribe ships two binaries from the same package:
   `warp-scribe-core` directly and never imports the GPUI application library.
   It answers `--version` before any core, lock, log or window starts.
 
-This page documents the commands and flags implemented in the current
-checkout, then lists the remaining command set planned by T33/T34. The first
-pass is still landing those commands; see [Status and coverage](parity.md).
+> **Documentation status:** interim documentation for v0.1 Linux against the
+> 0.1.34 app baseline (commit `4656c64`). T33's standalone commands (`config`, `history`, `usage`,
+> `copy-last`, `media`, `transcribe`), `doctor`/`verify-key`, all of T34
+> (`settings`/`settings get`/`settings set`, `retry-last`, `history clear`,
+> `paste-last`), and the T25 History view/re-paste, T30–T31 Settings and T32
+> onboarding UIs are implemented. All v0.1 implementation tasks through T34
+> are landed; only T39/T40 release gates remain; see
+> [Status and coverage](parity.md).
 
 ## Conventions
 
 - **Exit codes:** `0` success; `1` the command failed (for example the app is
-  not running, the door refused it, validation or a verification failed, or a
-  doctor check failed); `2` usage error (unknown command, unknown flag,
-  missing/unexpected argument). `--help` and `--version` exit `0`.
+  not running, the door refused it, validation or a verification failed, a
+  history/clipboard/ticket operation failed, or a doctor check failed); `2`
+  usage error (unknown command, unknown flag, missing/unexpected argument,
+  bad `--limit`/`--mode`/`--pace`/missing `--file`). `--help` and `--version`
+  exit `0`.
+- Every command accepts `--help`/`-h` as its first/any argument where noted and
+  prints its usage; usage errors print the error and the relevant usage to
+  stderr.
 - Human-readable errors go to stderr; data and normal output go to stdout.
   Errors report once and never contain the API key; `status` intentionally
   includes the last transcript as its documented field, while other commands
@@ -25,9 +35,10 @@ pass is still landing those commands; see [Status and coverage](parity.md).
 - The lifecycle and state commands talk only to the running app's loopback
   door (`127.0.0.1`, token in `~/.warp/scribe/ipc.token`). **They never launch
   the app.** With no running Warp Scribe they print
-  `Warp Scribe is not running` to stderr and exit `1`.
-- The standalone diagnostics (`doctor`, `verify-key`, `addon`) never need or
-  start the app. Planned standalone commands (T33) follow the same rule.
+  `Warp Scribe is not running` to stderr and exit `1`. Standalone commands
+  never require, launch or create the app/door.
+- A `--version`/`-V` anywhere in the argument list is answered before dispatch
+  with the family support line.
 
 ## `warp-scribe` (application)
 
@@ -50,11 +61,10 @@ exits. Under `QuitMode::Explicit` no window closure ends the process by itself.
 
 ## `warp-scribe-cli` (console client)
 
-Support line (`--version` / `-V`, accepted with a command too because it is
-answered before dispatch):
+Support line (`--version` / `-V`):
 
 ```text
-Warp Scribe 0.1.25 (commit) · channel
+Warp Scribe 0.1.34 (commit) · channel
 ```
 
 `--help`, `-h` or `help` as the first argument prints the usage and exits 0.
@@ -74,6 +84,20 @@ Unknown commands/flags exit 2.
 | `addon uninstall` | `[--json]` | no | Remove Warp Scribe's owned addon files and managed drop-in. |
 | `doctor` | `[--json] [--online]` | no | Read-only diagnostics with fixes; `--online` verifies the key with a realtime handshake and uploads no audio. |
 | `verify-key` | none | no | Verify the stored/environment key with a realtime handshake; prints `valid` or the reason; exits 0 only when valid; uploads no audio. |
+| `config path` | none | no | Print the resolved new file paths (never the key value). |
+| `config check` | none | no | Parse settings, report warnings/key presence and source; never prints the key. |
+| `history` | `[--json] [--limit N]` | no | List history newest-first; default limit 20, `--limit 0` = all. |
+| `history search <text>` | `[--json] [--limit N]` | no | Turkish-lenient search over history text, newest-first. |
+| `history clear [--yes]` | none | yes | Count history entries through the running app; `--yes` clears them through the app. |
+| `usage` | `[--json]` | no | Local dictation totals this month (UTC) and all time; no network/key. |
+| `copy-last` | `[--id <entry>]` | no | Copy the newest or selected history entry's text to the Wayland clipboard with `wl-copy`. |
+| `paste-last` | `[--id <entry>]` | yes | Re-paste the newest or selected history entry through the running app: one token-verified insert, or one clipboard-copy fallback. |
+| `media` / `media status` | `[--json]` | no | Read-only view of players recorded in the passive MPRIS ticket. |
+| `media resume` | `[--json]` (ignored) | no | Give held players back and retire the ticket; works with the app stopped. |
+| `transcribe --file <wav>` | `[--mode batch\|realtime] [--json] [--events] [--pace realtime\|none]` | no | Transcribe a 16 kHz mono 16-bit WAV through Scribe (default realtime). |
+| `settings` / `settings get` | `[--json]` | yes | Read the full settings snapshot through the running app (path + values + key presence; never the key). |
+| `settings set <key> <value> ...` | `[--json]` | yes | Validate, write atomically and apply settings live through the running app. |
+| `retry-last` | none | yes | Ask the running app to batch-transcribe and deliver the newest failed recording once. |
 
 `start`, `stop`, `toggle` and `quit` accept no arguments (an extra argument is
 a usage error, exit 2). They are the hold/toggle verbs used by the Right Alt
@@ -174,6 +198,7 @@ The stable check ids emitted by the current code are:
 |---|---|
 | `paths` | `HOME`/data folders resolve (fail if not). |
 | `config` | `settings.json` parses; warnings for clamped values or loose `0600` mode; fail on malformed data/newer schema. |
+| `language` | `language` is `auto` or a valid 2–3 letter code (warn if invalid); info line normally names the code. |
 | `key_present` | A key exists in `ELEVENLABS_API_KEY` or the key file; reports source without value. |
 | `key_permissions` | Key file is private (warn if group/other readable) or key comes from the environment. |
 | `key_online` | Skipped offline; with `--online` verifies the key via realtime handshake (no audio); fail names the reason. |
@@ -209,42 +234,220 @@ stdout and exits 0 when valid; a refusal reason is printed and exits 1; no key
 or a network/error case prints a sentence to stderr and exits 1. It writes
 nothing. Warnings about settings/key-file permissions go to stderr.
 
-## Planned commands (T33/T34/T26 — not yet in this checkout)
+### `config path` / `config check`
 
-The v0.1 plan adds the remaining old-app command set. At this first-pass
-documentation point they are **not** in `warp-scribe-cli`'s `USAGE` or
-dispatch; final documentation verification will happen after T33/T34/T26
-land. Their intended contracts from the task cards are:
+Standalone and read-only (never needs the app, never creates state):
 
-| Planned command | Shape | Purpose / contract |
-|---|---|---|
-| `config path` / `config check` | standalone | Print resolved paths; parse config and report key presence/source without printing the key. |
-| `history [--json] [--limit N]` | standalone | List history newest-first (the planned task card names JSON/limit; `--limit 0` likely all, final flags to verify). |
-| `history search <text> [--json]` | standalone | Turkish-lenient search over history text, newest first. |
-| `history clear --yes` | live app (T34) | Clear history through the running app after confirmation; without `--yes` report count and exit 0. |
-| `usage [--json]` | standalone | Sum stored durations for this month (UTC) and all time; no network call. |
-| `copy-last` | standalone | Copy the selected/newest history entry's text once. |
-| `paste-last [--id <entry>]` | live app (T34) | Paste one history entry through the app's router at most once; missing app exits 1 with a sentence and no auto-launch. |
-| `media status [--json]` | standalone | Report held MPRIS players from the ticket. |
-| `media resume` | standalone | Release held media; missing ticket is an empty success. |
-| `retry-last` | live app (T26/T33) | Batch-transcribe the newest failed WAV, deliver at most once (clipboard-copy under the T06 route), record history/usage once with source `retry-last`, delete the WAV on success; no failed take is a quiet exit-0 no-op. |
-| `settings [--json]`, `settings get`, `settings set <key> <value>` | live app (T34) | Report the schema values/path/key presence (never the key); validate, write atomically and apply live; comma-separated lists; mid-take only `keyterms` is accepted, others refused. |
-| `transcribe --file <wav>` | standalone (T33) | Batch or realtime file transcription for debugging/measurement, with events/JSON output; parser rules and mode flag to verify at final pass. |
+- `config path` prints six lines: `config=…`, `key=…`, `history=…`,
+  `recordings=…`, `logs=…`, `import_report=…` for the resolved paths. Old
+  Omarchy paths are intentionally not listed (they are import sources only).
+- `config check` loads `settings.json` (missing file = defaults), prints
+  sanitization/permission/language warnings to stderr with a `warning:` prefix,
+  then stdout `config: ok (<path>)` and `key: present (<source>)` or
+  `key: missing`. It exits 0 with a missing key; it exits 1 only on a settings
+  parse error (stdout empty, file untouched). The key value is never printed.
+- Missing subcommand/unknown subcommand/extra arguments/`--help` follow the
+  usual exit 2/exit 0 conventions with `config path|check` usage.
 
-Planned commands must not auto-launch the app and must keep the same exit
-conventions (0/1/2) and redaction rules. `doctor`, `verify-key`, and the addon
-commands from T29/T15 are already implemented above.
+### `history [--json] [--limit N]` / `history search <text>` / `history clear [--yes]`
+
+`history` and `history search` are standalone; they read the versioned history
+file without the app. `history clear` is **app-required** (below). Default limit is
+`20` newest entries; `--limit 0` shows all; a non-numeric/missing limit is a
+usage error (exit 2). `history search` joins the remaining words into one query
+with spaces and uses the Turkish-lenient fold (`İ`, `I`, `ı`, `i` compare as
+`i`); an empty query is exit 2, an unknown argument is exit 2.
+
+- Human output: `no dictations yet` or one line per entry (date, model,
+  duration, whitespace-collapsed text, newest first).
+- `--json`: pretty JSON array of full history entries (fields: `id`,
+  `started_at`, `ended_at`, `model`, `language`, `text`, `duration_ms`, optional
+  `outcome`, `error`, `source`).
+- A corrupt/unknown-version history is copied to `history.json.bak` (by
+  `History::open`) with a warning; warnings go to stderr and never echo
+  transcript text.
+- `history clear` talks only to the running app's door and never launches it;
+  with no running app it prints `Warp Scribe is not running` and exits 1.
+  - `history clear` (no `--yes`) asks the running core for the current entry
+    count, prints exactly
+    `This removes <N> history entries.` and
+    ``Run `warp-scribe-cli history clear --yes` to confirm.``, and exits 0
+    without changing the history document. Zero entries prints
+    `This removes 0 history entries.` and exits 0.
+  - `history clear --yes` asks the running core to clear the shared history
+    document (it writes an empty versioned history atomically through the
+    app; the CLI never removes the history file itself), prints
+    `history cleared` to stdout on success, and exits 0.
+  - Only `--yes` is meaningful after `clear` (the global `--json` flag is
+    accepted and ignored for clear); any other/extra argument (including a
+    misspelled flag) is a usage error (exit 2) and never clears. A door/clear
+    failure exits 1 with a sentence. `history --help` documents
+    `history clear [--yes]`.
+
+### `usage [--json]`
+
+Standalone; sums stored history durations for this month (UTC) and all time;
+no network call and no key. Human output is two lines (`this month (UTC): …` /
+`all time: …`, or "no dictations yet"). `--json` prints pretty JSON:
+
+```json
+{"month":{"dictations":0,"duration_ms":0},"all":{"dictations":0,"duration_ms":0}}
+```
+
+Unknown arguments exit 2; `--help` prints usage and exits 0.
+
+### `copy-last [--id <entry>]`
+
+Standalone; copies the newest history entry (or the entry selected by
+`--id <id>` / `--id=<id>` from `warp-scribe-cli history --json`) to the Wayland
+clipboard through `wl-copy`, using text on stdin so leading dashes/long text
+are safe. It never needs or creates the app/door. Success prints nothing and
+exits 0. Missing history/entry/empty entry text, an unknown id, a missing
+`wl-copy` or a clipboard failure print a clear error and exit 1; missing/empty
+`--id` or unknown flags exit 2.
+
+### `paste-last [--id <entry>]`
+
+**App-required.** Re-pastes the newest history entry, or the entry selected by
+`--id <id>` / `--id=<id>` from `warp-scribe-cli history --json`, through the
+running app's door; it never launches the app. Missing app prints
+`Warp Scribe is not running` and exits 1; missing/empty `--id`, `--id=`, or
+unknown arguments are usage errors (exit 2). The core looks up the entry;
+missing history, an unknown id, an empty-text entry, a busy take (connecting/
+recording/finalising) or a failed paste reports a clear error and exits 1, no
+entry is pasted, and the transcript is never printed. A busy take error is
+`stop the current dictation before pasting a history entry`.
+
+While idle, the core performs a **target/token-verified** re-paste:
+
+1. It requires an active external target that is not Warp Scribe (own
+   `warp-scribe*` windows are never targets) and a live fcitx5 focus token.
+2. It re-checks that the active target is still the same external target, then
+   calls `CommitStringFor(token, text)` exactly once through the focus-token
+   addon (`Pasted <N> characters.`, `paste_outcome: committed`).
+3. If no external target/token can be confirmed, the target changed, the
+   addon/fcitx call fails, or Warp Scribe itself is focused, it falls back to
+   exactly **one** clipboard copy with a safe reason message
+   (`Copied to clipboard instead: <reason>.`, `paste_outcome: copied`); it
+   never does both and never sends a synthetic key chord (T06 remains
+   clipboard-only).
+4. If the clipboard fallback also fails, the command prints the safe error to
+   stderr and exits 1.
+
+On success the CLI prints the door note to stdout (`Pasted N characters.` or
+`Copied to clipboard instead: <reason>.`, never transcript text) and exits 0.
+The door response also carries `paste_outcome` (`committed`/`copied`) and
+`note`. `--help` prints the usage; there is no `--json` flag. The History
+view's Paste action calls the same target-verified core/session path after
+hiding the main window and waiting for the previous app to regain focus; a
+committed insert leaves the window hidden with the external target focused, a
+clipboard-copy fallback or error reopens History with the safe notice/error,
+Paste is disabled while a take is active, and it never pastes twice.
+
+### `media [status] [--json]` / `media resume`
+
+Standalone; reads the passive MPRIS ticket at `~/.warp/scribe/media-pause.json`
+without modifying it. `status` is the default action.
+
+- `media status [--json]`: a missing, unreadable, corrupt or future-version
+  ticket is an empty success (`[]` in JSON, `Media: nothing paused by Scribe.`
+  in human mode). Human lines are `<mode>: <identity> — <title>` (or without
+  the title); `--json` is a JSON array of the ticket's held-player records with
+  `bus`, `identity`, `title` and `hold` (`{"mode":"paused"}` or
+  `{"mode":"muted","volume":…}`). That JSON can contain private player/title
+  data; the running-app `status` exposes only identity and mode.
+- `media resume`: releases the held players and retires the ticket; works with
+  the app stopped. It prints `Media resumed.` when a ticket was retired or
+  `Nothing was paused by Scribe.` when there was no ticket, and exits 0
+  (missing ticket is an empty success). `--json` is accepted but ignored for
+  resume. Unknown action/extra argument exits 2.
+- The app also recovers crash-left tickets at its own start/quit.
+
+### `transcribe --file <wav> [--mode batch|realtime] [--json] [--events] [--pace realtime|none]`
+
+Standalone file transcription through the Scribe provider seam; never opens the
+microphone, starts the app or touches its door. It reads `settings.json` and
+the key like the app, printing warnings to stderr.
+
+- `--file <wav>` (required; accepts `--file <path>` or `--file=<path>`): a
+  16 kHz mono 16-bit WAV; invalid/missing WAV is a failure (exit 1, with JSON
+  still parseable when `--json` is set).
+- `--mode batch|realtime` (default `realtime`): batch posts the original WAV
+  to Scribe batch; realtime streams 100 ms PCM16 chunks.
+- `--pace realtime|none` (default `realtime`): realtime pacing or send as fast
+  as possible (realtime mode).
+- `--events`: prints `partial:`/`committed:`/`error:` event lines as they
+  arrive; goes to stderr when `--json` is set so JSON remains parseable.
+- `--json`: prints one compact JSON object `{text, segments, model, duration_s,
+  error?}` (the `Transcription` serde shape) even for setup failures where
+  possible. Without `--json`, success prints the text; failures print the error
+  to stderr and exit 1. Usage errors exit 2. This is a paid network request.
+
+### `settings [--json]` / `settings get [--json]` / `settings set <key> <value> ... [--json]`
+
+App-required (the running app must own the door; never launches it). `settings`
+and `settings get` show the full snapshot; `settings set` sends validated
+key/value changes through the door. Missing app prints `Warp Scribe is not
+running` (exit 1); invalid subcommand/odd or empty key/value pairs/extra
+arguments exit 2.
+
+- Snapshot JSON (`--json`) is one compact object with the flattened 27 settings
+  fields (`window_box` included) plus `path` and `key_present`; the key value is
+  never present. Human output lists `config: <path>`, every field (lists as
+  comma-separated or `none`, `window_box` as `x=… y=… w=… h=…` or `none`), and
+  `key: present|missing`. `--json` may appear anywhere in the arguments.
+- `settings set <key> <value> [<key> <value> ...]`: keys are the 26 editable
+  fields listed in [Configuration](configuration.md#keys) (`model`, `language`,
+  `commit`, `vad_silence_threshold_secs`, `keyterms`,
+  `filter_background_audio`, `multilang_mode`, `secondary_languages`,
+  `keepalive_interval_ms`, `reconnect_context`, `inject`, `live_preedit`,
+  `hold_live`, `commit_timeout_ms`, `clipboard`, `paste_settle_ms`,
+  `show_popup`, `tones`, `pause_media`, `max_session_secs`, `history`,
+  `history_retention_days`, `history_retention_entries`, `start_at_login`,
+  `close_to_tray`, `reduce_motion`). `keyterms`/`secondary_languages` are
+  comma-separated lists. Validation, atomic write and live apply happen in the
+  core; a rejected value leaves the running config and file untouched (exit 1
+  with the core's sentence on stderr). `osd`, `keep_audio` and `key_file` are
+  not settings. During a take only `keyterms` is accepted (forwarded live);
+  other changes are refused with `stop the current dictation before changing
+  settings`. A successful `set` prints the updated snapshot on stdout and the
+  door note (`saved and applied`, or `saved and applied to the running take`)
+  to stderr prefixed with `warp-scribe-cli: `.
+
+### `retry-last`
+
+App-required; no flags besides `--help`; extra arguments exit 2. It asks the
+running app (door `RetryLast`) to batch-transcribe the newest failed WAV once,
+write the empty `0600` `<take>.txt` metadata marker, deliver at most once,
+record the recovered text in history when history is enabled (once, with
+source `retry-last`; usage reflects the stored entries), and delete the WAV on
+success. It never prints transcript text. On success it
+prints the controller's safe summary to stdout and exits 0, for example
+`No failed recording to retry.`, the no-speech message, or
+`Retried <file>: insertion was unavailable, so the text is on the clipboard and
+in history (finished marker <path>).` (under the v0.1 T06 clipboard-only route
+delivery is a clipboard copy; a future approved paste route could report
+`pasted`). A failed retry/refusal prints the next-step error to stderr and
+exits 1; with no running app it prints `Warp Scribe is not running` and exits 1.
+
+## Implementation status
+
+All v0.1 implementation tasks through T34 are landed in 0.1.34 (T33/T34 CLI,
+T25 History view/re-paste, T30–T31 Settings panes, T32 onboarding). The
+remaining release gates are T39 parity audit/owner acceptance and T40
+tag/publish/suite pin; see [Status and coverage](parity.md).
 
 ## App-required vs standalone behaviour
 
 - **Live/app-required:** `start`, `stop`, `toggle`, `status`, `quit`,
-  `retry-last`, `settings`, `settings set`, `history clear`, `paste-last` and
-  the UI's re-paste action. They require the running app's door; none launches
-  the app.
-- **Standalone/read-only:** `doctor`, `verify-key`, `addon status`, `addon
-  install`, `addon uninstall`, and the planned `config`, `history` read/search,
+  `retry-last`, `settings`/`settings get`/`settings set`, `history clear`,
+  `paste-last` and the UI re-paste action. They require the running app's
+  door; none launches the app.
+- **Standalone/read-only or local-file:** `doctor`, `verify-key`, `addon
+  status`, `addon install`, `addon uninstall`, `config`, `history` read/search,
   `usage`, `copy-last`, `media`, `transcribe`. They read/write only their own
-  local files or perform an explicitly requested network handshake.
+  local files, perform an explicitly requested network call, or copy to the
+  Wayland clipboard; they never need or launch the app.
 - **Deliberate difference from `omarchy-scribe`:** there is no `daemon` verb
   (Warp Scribe's GUI owns the core) and no Omarchy backend-selection/helper
   commands. Hold verbs stay distinct and never auto-launch the app.

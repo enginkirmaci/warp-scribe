@@ -8,11 +8,24 @@ live transcript. It is the Linux-first member of the MIT side of the warp
 suite, meant as a full parity replacement for the old MIT `omarchy-scribe`
 app while leaving the old app installed and untouched.
 
-**Status:** v0.1 Linux parity work is in its final phase (T22–T34 landing).
-Windows is **not** supported in v0.1; a Windows slice is planned after the
-Linux release (T41–T45). See [Status and coverage](docs/parity.md) for exactly
-what is verified in the current checkout, what is still landing, and the code
-gaps found while writing these docs.
+**Status:** v0.1 Linux parity work is in its final phase. The current baseline
+(0.1.34, commit `4656c64`) lands T25 and completes all v0.1 implementation
+tasks through T34: the History view (newest-first list, Turkish-lenient search,
+selectable detail with metadata, Copy, target-verified Paste, Delete, two-step
+clear with exact count and usage) joins the T30–T32 Settings panes,
+key verify/store flow, doctor/import display, Feedback held-player/Resume,
+explicit T06 inert clipboard labels, first-run onboarding with its
+`onboarding.json` marker, generated Right Alt snippet and production
+`PanelServices`. 0.1.30 landed T30–T32; 0.1.27 landed all T34
+(`settings`/`get`/`set`, `retry-last`, `history clear`, `paste-last`) and T28
+notice/cue/marker fixes; 0.1.26 landed the main-window shell/About, tray,
+autostart, overlay, recovery/media/tones/notifications core, doctor and
+offline CLI. The remaining release gates are the T39 parity audit/owner
+acceptance and T40's v0.1 tag/publish/suite pin (plus the T35 remote workflow
+dry-run/publish dispatch, still owner-approved). Windows is **not** supported
+in v0.1; a Windows slice is planned after the Linux release (T41–T45). See
+[Status and coverage](docs/parity.md) for exactly what is verified in the
+current checkout and the remaining release/owner checks and code gaps.
 
 **Docs:** [Configuration](docs/configuration.md) ·
 [CLI reference](docs/cli.md) · [Privacy](docs/privacy.md) ·
@@ -32,6 +45,31 @@ gaps found while writing these docs.
   launch to the existing instance, and quits only through the explicit quit
   path. There is no background daemon binary: the GUI owns the core, and
   `warp-scribe-cli` is its console client.
+- **A suite main window.** The family titlebar and rail has History (default:
+  newest-first list with Turkish-lenient search, full selectable transcript
+  and metadata detail, Copy, Paste, Delete, two-step exact-count clear and
+  usage), About, and Settings with six sections — General, Dictation,
+  Injection, History, Feedback and Diagnostics. General includes start at
+  login, close to tray, show popup, reduce motion, the shared suite text
+  size/palette controls, API-key presence and the verify-current /
+  verify-and-save key flow; Dictation and Injection expose the full recognizer
+  and insertion settings with inline validation (including explicit T06 inert
+  labels for `clipboard = restore` and `paste_settle_ms`); History links to the
+  full History view and its clear action; Feedback lists held media players (identity and
+  mode only) with Resume media; Diagnostics refreshes the read-only doctor
+  checks and shows the import report. About shows Warp Scribe's MIT identity,
+  version/commit/channel facts, installed sibling apps, `Copy version` and the
+  full MIT licence dialog.
+- **Guided first-run onboarding.** A fresh HOME opens a page in the main
+  window (not a blocking modal): privacy/cost disclosure, API key entry with
+  in-memory verification before an optional `0600` save (or an existing
+  environment/imported key), the one-time import report, user-local fcitx5
+  addon status/install (never restarting fcitx5), the generated Right Alt
+  snippet with its one load line and manual check, read-only diagnostics and
+  the autostart default. Finishing marks `~/.warp/scribe/onboarding.json`
+  complete; skipping never does and leaves a Continue setup route in History/
+  Settings. New keys are never displayed after entry and an environment
+  `ELEVENLABS_API_KEY` takes precedence without being copied.
 - **A non-focusing overlay.** A Wayland layer-shell card (`KeyboardInteractivity
   ::None`, pointer-transparent, never activated) shows preparing, listening
   with live partial text and 13-band levels, transcribing, done/copied,
@@ -50,22 +88,38 @@ gaps found while writing these docs.
 - **Nothing lost.** Every take is spooled to a private WAV while recording.
   Successful and empty takes delete their WAV; failed takes keep it for
   `retry-last` (Scribe batch), with 7-day/200 MB pruning that always keeps the
-  newest failed take. Recovered transcripts enter history/usage once with
-  source `retry-last`.
+  newest failed take. A retry writes an **empty** `0600` `<take>.txt`
+  metadata-only finished marker (no transcript text), delivers at most once,
+  records the recovered text in history when history is enabled (once, with
+  source `retry-last`; usage reflects the stored entries), and deletes the WAV
+  on success.
 - **History, search, usage and re-paste.** Local text + metadata only (never
   audio paths), newest-first Turkish-lenient search, retention, copy/paste and
-  clear actions, plus local usage totals. The History pane and re-paste
-  hand-off are landing with T25; the core and storage are implemented.
+  clear/delete actions, plus local usage totals. The History view lists entries
+  newest-first, filters with the Turkish-lenient search, shows the full
+  selectable transcript with metadata (started/ended, duration, model,
+  language, optional outcome/source/error), copies to the clipboard, deletes
+  one entry, clears through a two-step exact-count confirmation and shows the
+  usage line. Paste hides the window, waits for the previous app to regain
+  focus, then inserts once through the focus-token addon (or copies with a
+  safe message if the target/token cannot be confirmed, reopening the window
+  on a copy fallback or error). The same actions are available from the CLI
+  (`history`, `history search`, `history clear`, `usage`, `copy-last`,
+  `paste-last`).
 - **Quiet while dictating.** Playing MPRIS players are paused (or muted when
   they cannot pause) before the microphone opens, recorded in a crash-safe
   `0600` ticket, released after the take, and recoverable after a crash or
   from the tray's Resume media action. Device/sink volume is never touched.
   Missing players or a failure never fails dictation.
 - **Feedback you can turn off.** Start/stop/error cues are generated and cached
-  privately; failures raise at most one desktop notification with a Retry
-  action (or a plain bounded fallback) that never contains a transcript, key
-  or window title. Tones, popup, media pause and notification behavior are
-  controlled by settings.
+  privately and are owned by the session lifecycle (start when listening
+  begins before the provider connection; stop on entering transcribing before
+  the drain; error on failure). Failures raise at most one desktop
+  notification with a Retry action (or a plain bounded fallback); lost-live
+  and clipboard-copy notices also go to generic desktop notifications with
+  the fixed `Dictation notice` headline and no Retry action. No notification
+  contains a transcript, key, track title or window title. Tones, popup,
+  media pause and notification behavior are controlled by settings.
 - **Diagnostics without a running app.** `warp-scribe-cli doctor [--json]
   [--online]` explains common failures with stable check ids and hints;
   `verify-key` proves the key with a free realtime handshake that uploads no
@@ -102,8 +156,8 @@ gaps found while writing these docs.
   restart is an owner action.
 - PipeWire tools: `pw-record` for capture, `pw-play` for tones (optional;
   missing tones never fail a take), `wl-clipboard` (`wl-copy`; `wl-paste` for
-  the reserved restore path), and `notify-send` for failure notifications
-  (optional).
+  the reserved restore path), and `notify-send` for failure notifications and
+  lost-live/copy notices (optional; missing notifications never fail a take).
 - A StatusNotifierItem host for the tray (for example the Omarchy/Quickshell
   shell); without one the app keeps running without a tray.
 - An ElevenLabs account and API key. Audio is sent to ElevenLabs Scribe; see
@@ -190,10 +244,47 @@ the placeholder with the absolute `bin/warp-scribe` path yourself.
 
 ### First run, key and onboarding
 
-First-run onboarding (T32) is landing; when it lands it will guide the
-privacy/cost disclosure, key entry/verification or imported key, the import
-report, addon status/install, the generated Hyprland snippet and the autostart
-default. The underlying commands work now:
+The guided first-run onboarding is implemented (T32) as a page in the main
+window, not a blocking modal. A fresh HOME (no completion marker) opens it at
+launch; completing it writes the private `~/.warp/scribe/onboarding.json`
+marker (`0600`; a missing, malformed or newer-version marker means "not
+completed"). Skipping or dismissing never marks it complete and leaves a
+Continue setup banner/route from History and Settings; Settings → General also
+has **Open setup** to reopen it. Onboarding covers:
+
+- **Welcome and disclosure:** what Warp Scribe does, that microphone audio
+  goes to ElevenLabs and can count against the account's plan/usage, that
+  successful/empty takes delete their WAV while failed takes stay for retry,
+  that old history/recordings are never imported, and that the app never
+  edits `~/.config/hypr` or restarts fcitx5.
+- **API key:** enter a new key in a masked field; **Verify & save** checks it
+  in memory with the free realtime handshake (no audio upload) through the
+  background `PanelServices` seam and only calls `key::store` (`0600`) after a
+  valid result. A rejected key leaves the stored key/file untouched and is
+  never echoed. **Verify current key** verifies the existing environment/file
+  key. An `$ELEVENLABS_API_KEY` key is reported as present and used directly,
+  never copied into the key file; the key value is never displayed after entry.
+- **Import report:** the one-time `omarchy-scribe` import outcome is shown
+  readably (mapped/skipped settings, transformed language, key outcome, old
+  history/audio not imported). See [Migration](#migration) for the
+  `needs_confirmation` limitation.
+- **Addon:** read-only status and **Install addon** for the user-local payload,
+  `.conf` and discovered systemd user drop-in; installation runs only
+  `systemctl --user daemon-reload` when the drop-in changes and never restarts
+  fcitx5. A restart-needed state is shown for the owner to restart fcitx5;
+  unavailable routes show the manual fallback steps.
+- **Right Alt keybinding:** generates the snippet with the installed CLI path,
+  shows its path and layout variant handling, the one load line to add at the
+  end of `~/.config/hypr/hyprland.lua`, and the manual hold/release check. It
+  writes only under `~/.warp/scribe/hyprland/`.
+- **Diagnostics and autostart:** read-only doctor results with hints;
+  `start_at_login` defaults on and its row takes effect live.
+- **Finish/skip:** **Finish setup** requires the key, addon (loaded or
+  restart-needed) and generated snippet; when not ready it explains what is
+  missing and lets you skip. Finishing opens History and never shows the flow
+  at launch again.
+
+The underlying CLI commands remain available:
 
 - Put the key in `$ELEVENLABS_API_KEY` or save it at
   `~/.warp/scribe/api-key` with mode `0600` (the app reads the environment
@@ -201,6 +292,11 @@ default. The underlying commands work now:
   [Configuration](docs/configuration.md#key-precedence-and-storage).
 - Check it with `warp-scribe-cli verify-key` (free realtime handshake, no
   audio) or `warp-scribe-cli doctor --online`.
+- `warp-scribe-cli config path` prints the resolved files; `config check`
+  parses settings and reports key presence/source without printing the key.
+- `warp-scribe-cli settings`/`settings get`/`settings set` read or change
+  settings through the running app (T34); `warp-scribe-cli retry-last` runs the
+  newest failed-take retry.
 - The one-time importer runs on the first start when old data exists and
   writes `~/.warp/scribe/import-omarchy-scribe.json`; see
   [Migration](#migration).
@@ -217,8 +313,9 @@ default. The underlying commands work now:
 ### Right Alt binding
 
 The app generates a standalone native Hyprland Lua snippet at
-`~/.warp/scribe/hyprland/warp-scribe.lua` (onboarding T32; the seed is
-[`examples/hyprland/warp-scribe.lua`](examples/hyprland/warp-scribe.lua)). It
+`~/.warp/scribe/hyprland/warp-scribe.lua` (onboarding's Right Alt keybinding
+card generates it, and Settings → General → Open setup reopens that page; the
+seed is [`examples/hyprland/warp-scribe.lua`](examples/hyprland/warp-scribe.lua)). It
 unbinds the stock `ALT + Alt_R` dictation pair, binds physical Right Alt press
 to `warp-scribe-cli start` and release to `stop` (or the AltGr
 `ISO_Level3_Shift` variant as appropriate), consumes no keys, and handles a
@@ -234,11 +331,13 @@ Warp Scribe never writes or edits `~/.config/hypr/*`, never uses Hyprland IPC
 or `hyprctl`, and never arms a toggle binding at Alt + Space; the CLI `toggle`
 remains available for your own binding. The snippet and the manual check are
 documented in [ADR 0003](docs/adr/0003-right-alt-binding.md) and
-[examples/hyprland/README.md](examples/hyprland/README.md). Current onboarding
-status: the generator (`snippet.rs`) and doctor check exist, but the UI button
-that writes and explains the snippet is T32 (landing); doctor's hint prints the
-load line, and the seed can be copied into place with the installed CLI path
-until then.
+[examples/hyprland/README.md](examples/hyprland/README.md). Onboarding's card
+generates the snippet with the installed CLI path, reports US/AltGr/mixed
+layout handling, shows the one load line and the manual hold/release check,
+and refuses to write through a symlink. Doctor's `keybinding` check warns if
+the generated snippet is missing or incomplete and prints the load line; the
+seed can still be copied into place manually with the installed CLI path.
+Owner-assisted live Right Alt validation remains recorded per T05.
 
 ## Dictation, focus safety and recovery
 
@@ -268,14 +367,17 @@ is never touched.
 
 A failed take keeps its WAV under `~/.warp/scribe/recordings/`; a successful or
 empty take deletes its WAV. Nothing retries automatically: the tray's Retry
-failed take action (or the notification Retry action, or planned
+failed take action (or the notification Retry action, or
 `warp-scribe-cli retry-last`) batch-transcribes the newest failed WAV once,
-writes a private `<take>.txt` marker, delivers once (in v0.1 the T06 route
-copies it to the clipboard), records the recovered text in history/usage once
-with source `retry-last`, and deletes the WAV on success. Markers are `0600`
-and never pruned; a second retry of the same take is a quiet no-op. Pruning
-keeps 7 days / 200 MB and always keeps the newest failed take. The CLI
-`retry-last` exposure is landing with T26/T33; see [CLI reference](docs/cli.md).
+writes an **empty** `0600` `<take>.txt` metadata-only finished marker (the
+file holds no transcript text), delivers once (in v0.1 the T06 route copies it
+to the clipboard), records the recovered text in history when history is
+enabled (once, with source `retry-last`; usage sums the stored entries), and
+deletes the WAV on success. Markers are `0600` and
+never pruned; a second retry of the same take is a quiet no-op. Pruning keeps
+7 days / 200 MB and always keeps the newest failed take. `retry-last` is
+app-required and implemented in T34; see
+[CLI reference](docs/cli.md).
 
 ### History, search and re-paste
 
@@ -286,11 +388,27 @@ days / 1,000 entries, supports newest-first Turkish-lenient search (`İ`, `I`,
 `ı`, `i` compare as `i`), clear, and local usage totals for this month (UTC)
 and all time. A corrupt or unknown-version file is copied to
 `history.json.bak` and a fresh history starts; `history = false` stops new
-writes without deleting the file. The History pane, search/clear/copy/paste
-re-paste hand-off are landing with T25; core history/usage and the host history
-handle are implemented. Re-paste must hide the Warp Scribe window, confirm the
-previous external target and insert once, or copy if it cannot confirm; it
-never pastes into a Warp Scribe window or pastes twice.
+writes without deleting the file. The History view lists stored entries
+newest-first, filters with the Turkish-lenient search (empty query shows all;
+an unmatched search says no entries match), shows the selected entry's full
+selectable transcript and metadata (started/ended, duration, model, language,
+optional outcome/source/error), supports keyboard list navigation, Copy,
+Paste, Delete and a two-step clear with the exact count, and shows the usage
+line; empty history shows a no-dictations-yet state and never audio paths. The
+Paste action hides the main window, lets the previously focused app regain
+focus, waits a settle delay, then calls the core's target/token-verified
+re-paste path once: a committed insert leaves the window hidden with the
+external target focused; a clipboard-copy fallback or error reopens History
+with the safe notice/error; Paste is disabled while a take is running. The
+same behavior is available from the CLI commands `history [--json] [--limit N]`,
+`history search <text>`, `history clear [--yes]`, `usage [--json]`,
+`copy-last [--id <entry>]` and `paste-last [--id <entry>]` (T33/T34).
+`history clear` counts through the running app and only clears with
+`--yes`. `paste-last` is target/token-verified: it inserts once through the
+fcitx5 focus-token addon, or copies once to the clipboard with a safe reason
+when the external target/focus token cannot be confirmed (or the target is
+Warp Scribe itself); it never pastes into a Warp Scribe window, never does
+both, and never prints the transcript.
 
 ### Media, tones and notifications
 
@@ -303,12 +421,18 @@ never pastes into a Warp Scribe window or pastes twice.
   Resume media while players are held. Turn it off with `pause_media = false`;
   leftover tickets are still recovered.
 - `tones = true` plays generated start/stop/error cues cached under
-  `~/.warp/scribe/cues/` (48 kHz mono 16-bit WAV, `0600`). Missing `pw-play`
-  warns once and never aborts dictation.
+  `~/.warp/scribe/cues/` (48 kHz mono 16-bit WAV, `0600`). The session owns
+  the timing: the start cue plays as listening begins (after capture opens,
+  before the provider connects), the stop cue plays on entering Finalising
+  before the drain, and the error cue plays on failure. Missing `pw-play`
+  warns once and never aborts dictation; `tones = false` silences all cues.
 - A failed take raises at most one desktop notification with a Retry action
   when the notification server supports actions (plain bounded fallback
-  otherwise). Bodies are bounded, whitespace-collapsed error sentences — never
-  a transcript, key, track title or window title. Notifications still appear
+  otherwise); the headline is `Dictation failed`. Lost-live, focus-change,
+  clipboard-copy and insertion-failed router notices also go to the generic
+  desktop notifier with the fixed `Dictation notice` headline and no Retry
+  action. Bodies are bounded, whitespace-collapsed safe sentences — never a
+  transcript, key, track title or window title. Notifications still appear
   when `show_popup`/`tones` are off. No Omarchy shell helper is used.
 
 ## CLI quick reference
@@ -325,15 +449,23 @@ Two binaries: `warp-scribe` (GUI/core/tray/overlay) and `warp-scribe-cli`
 | `warp-scribe-cli addon uninstall [--json]` | Remove owned addon files and managed drop-in only. |
 | `warp-scribe-cli doctor [--json] [--online]` | Read-only checks with stable ids/hints; any fail exits 1; `--online` verifies the key without audio. |
 | `warp-scribe-cli verify-key` | Realtime handshake; prints `valid` or the reason; no audio upload; exit 0 only when valid. |
+| `warp-scribe-cli config path` / `config check` | Standalone paths; settings parse warnings and key presence/source (never the value). |
+| `warp-scribe-cli history [--json] [--limit N]` / `history search <text>` | Standalone history list/search, newest first, default limit 20 (`0` = all), Turkish-lenient search. |
+| `warp-scribe-cli history clear [--yes]` | App-required; without `--yes` reports the exact entry count and exits 0; with `--yes` clears through the running app and prints `history cleared`. Unknown args/typos exit 2; missing app exits 1. |
+| `warp-scribe-cli usage [--json]` | Standalone local usage totals this month (UTC) and all time; no network/key. |
+| `warp-scribe-cli copy-last [--id <entry>]` | Standalone copy of the newest/selected history text to the Wayland clipboard (`wl-copy`). |
+| `warp-scribe-cli paste-last [--id <entry>]` | App-required target/token-verified re-paste of the newest/selected history entry: one focus-token commit (`Pasted N characters.`) or one clipboard copy fallback (`Copied to clipboard instead: <reason>.`); never both, never the transcript printed, busy take refused. |
+| `warp-scribe-cli media [status] [--json]` / `media resume` | Standalone passive MPRIS ticket view / release; works with the app stopped. |
+| `warp-scribe-cli transcribe --file <wav> [--mode batch\|realtime] [--json] [--events] [--pace realtime\|none]` | Standalone Scribe file transcription (default realtime); paid network request, never opens the mic/app. |
+| `warp-scribe-cli settings [--json]` / `settings get` / `settings set <key> <value> ...` | App-required full settings snapshot or validated atomic live edit; `keyterms`/`secondary_languages` are comma-separated; mid-take only `keyterms`. Implemented in T34. |
+| `warp-scribe-cli retry-last` | App-required one-shot retry of the newest failed WAV; prints the safe controller summary, never the transcript; implemented in T34. |
 | `warp-scribe-cli --version` / `--help` | Support line before any state / usage. |
 
 Exit codes: `0` success, `1` command/state/verification failure, `2` usage
-error. The remaining planned commands — `config`, `history`, `usage`,
-`copy-last`, `paste-last`, `media`, `retry-last`, `settings`, `transcribe` —
-are landing with T26/T33/T34 and are marked as planned in
-[CLI reference](docs/cli.md) until their tests land. Full flags, status JSON
-shape, doctor check ids and planned contracts are in
-[docs/cli.md](docs/cli.md).
+error. All v0.1 implementation tasks through T34 are landed, including the
+History view/re-paste UI (T25). Full flags, output shapes, status JSON and
+doctor check ids are in [docs/cli.md](docs/cli.md); see
+[Status and coverage](docs/parity.md) for the remaining T39/T40 release gates.
 
 ## Configuration
 
@@ -350,10 +482,31 @@ runs defaults). The key is never stored in settings. `keep_audio` and
 `key_file` do not exist in Warp Scribe; the old key file is imported into the
 new private key store.
 
-The settings UI (T30/T31), `settings`/`config` CLI (T33/T34) and onboarding
-(T32) are landing; until they are present, edit `settings.json` while the app
-is stopped or use the core's validated settings command through the running
-app.
+The Settings UI (T30–T31) is implemented with six sections: **General**
+(start at login, close to tray, show popup, reduce motion, shared suite text
+size/palette, API-key presence and verify-current/verify-and-save flow, Open
+setup, Open import report), **Dictation** (model, language, commit, VAD,
+keyterms, secondary languages, background filter, multilang mode, keepalive,
+reconnect context, max session, with inline validation and the provider
+fallback note), **Injection** (injection mode, live preedit, hold live, commit
+timeout, clipboard policy and paste settle with explicit T06 Option A inert
+labels/notes), **History** (history enable, retention days/entries, Open
+History and the Clear-history link to the History page's exact-count
+confirmation), **Feedback** (tones, pause media, held media players
+identity/mode and Resume media), and **Diagnostics** (Refresh diagnostics
+showing read-only doctor checks/hints and the import report). Edits apply live;
+an invalid value is refused inline before anything is written; during a take
+only keyterms is accepted (forwarded live) and every other change is visibly
+refused with the running settings and file untouched. Shared text size/palette
+remain kit state (nothing palette-related is stored in `settings.json`).
+
+A new key in Settings is verified in memory with the free realtime handshake
+(no audio upload) before `key::store` writes it `0600`; a rejected key leaves
+the existing key untouched, an environment key is reported and used without
+being copied, and the key value is never displayed after entry. The
+`config` (standalone read-only) and `settings` (app-required `get`/`set`) CLI
+commands are implemented (T33/T34) alongside the UI; editing `settings.json`
+while the app is stopped remains supported.
 
 ## Migration from `omarchy-scribe`
 
@@ -374,8 +527,13 @@ old tree, and records every key's outcome in
 nothing and records the parser error (line/column/message, not values); a
 failed/malformed report is retried on the next start once fixed. If new Warp
 Scribe settings already exist, the importer reports `needs_confirmation` and
-writes nothing until explicitly confirmed (the confirmation UI is T32). The old
-app, its addon (`/scribe`, `scribe_commit`) and its service stay installed and
+writes nothing until explicitly confirmed. Onboarding and Settings →
+Diagnostics display the report, but this build has no UI/CLI action that
+performs the confirmed overwrite (the core exposes
+`control::prepare(env, true)` / `ImportOptions::confirmed`); existing new
+settings stay in place. That missing confirmation route is listed in
+[Status and coverage](docs/parity.md) for the parity review. The old app, its
+addon (`/scribe`, `scribe_commit`) and its service stay installed and
 untouched. Old history/audio remain where they were; remove them yourself only
 if you no longer use the old app.
 
@@ -383,12 +541,15 @@ if you no longer use the old app.
 
 Audio is transcribed by ElevenLabs Scribe, not locally: live audio leaves the
 machine over TLS to `api.elevenlabs.io`; retries send the failed WAV over HTTPS
-to Scribe batch; `verify-key`/`doctor --online` perform a free realtime
-handshake with no audio. There is no telemetry, analytics or update check.
-Locally, Warp Scribe stores settings, history (text/metadata only), the private
-WAV spool (failed takes kept; successful/empty live takes deleted; retry
-markers aware), media ticket, generated cues, a 0600 plaintext API key, the
-loopback door endpoint and the generated Hyprland snippet under
+to Scribe batch; `transcribe --file` sends the selected WAV to Scribe batch
+(or streams it through realtime, depending on `--mode`);
+`verify-key`/`doctor --online` perform a free realtime handshake with no
+audio. There is no telemetry, analytics or update check. Locally, Warp Scribe
+stores settings, history (text/metadata only), the private WAV spool (failed
+takes kept; successful/empty live takes deleted; retry `<take>.txt` markers
+are empty `0600` metadata only), media ticket, generated cues, a 0600
+plaintext API key, the onboarding completion marker, the loopback door
+endpoint and the generated Hyprland snippet under
 `~/.warp/scribe`; logs contain state/error sentences only. The key and
 transcript are never printed by doctor/status errors; `status` intentionally
 includes `last_transcript`. Clipboard behavior is text-only; in v0.1 the
@@ -448,7 +609,13 @@ output; `scripts/deploy/deploy.sh --local` installs per-user; `bundle-install.sh
 --uninstall` / `deploy.sh --uninstall` removes recorded paths while preserving
 `~/.warp`. The app release workflow runs the same Rust gate as `.github/workflows/ci.yml`
 plus `scripts/stage-release`, checks the pushed tag against `version.toml`, and
-publishes the tarball + `SHA256SUMS`; there is no Windows job.
+publishes the tarball + `SHA256SUMS`; there is no Windows job. It also has a
+safe `workflow_dispatch` dry-run path (`dry_run` input, default `true`): a
+dispatch on any ref runs the gate/build/stage/checksum verification and
+uploads the tarball + `SHA256SUMS` as a workflow artifact without creating or
+publishing a release. Publishing from a dispatch requires `dry_run=false` on a
+`v<version>` tag ref; a tag push publishes as before. A real public release
+still requires the T39/T40 owner approval.
 
 The app's `app.toml` declares `gui_bin = "warp-scribe"`,
 `linux_extra_build = "scripts/build-addon"`, `icon_prefix = "warpscribe"`,
@@ -469,16 +636,17 @@ packaging contract.
 |---|---|
 | `src/main.rs`, `src/lib.rs` | GPUI app bootstrap and probe-boundary library |
 | `src/{host,core_link,core_host,tray,tray_icon,overlay,hud,theme,assets,logging}.rs` | App-level host, core/session wiring, tray, overlay, theme and logging |
-| `src/ui/` | Main window, About, History/Settings panes (landing) |
+| `src/panel.rs` | `PanelServices` seam (key verification, diagnostics, addon setup, installed CLI path); production wired in `main`, fakes in probes |
+| `src/ui/` | Main window shell, About, History view (`history.rs`: list/search/detail/copy/paste/delete/two-step clear/usage), six Settings panes (`settings.rs`), first-run onboarding (`onboarding.rs`), widgets |
 | `src/bin/warp-scribe-cli.rs` | Console client and CLI commands |
-| `crates/warp-scribe-core/` | Headless core: settings, key, import, paths, audio, spool, provider, session, inject, fcitx/addon install, control/door/instance, history/usage, recovery, media, notify, tones, autostart, snippet, doctor |
+| `crates/warp-scribe-core/` | Headless core: settings, key, import, paths, audio, spool, provider, session, inject, fcitx/addon install, control/door/instance, history/usage, recovery, media, notify, tones, autostart, snippet, onboarding, transcribe, doctor |
 | `addon/` | C++ fcitx5 addon (`warp_scribe_commit`), CMake and CTest/D-Bus tests |
 | `packaging/linux/`, `packaging/windows/` | Desktop entry, `warpscribe` hicolor icons + SVG, Windows `.ico` |
 | `scripts/` | `version.py`, `build-addon` hook, `stage-release` |
-| `build.rs`, `app.toml`, `assets/` | Windows resource embedding; suite build facts (`gui_bin`, `linux_extra_build`, `windows_skip`, icon prefix); embedded app/tray icons and family marks |
+| `build.rs`, `app.toml`, `assets/`, `src/assets.rs` | Windows resource embedding; suite build facts (`gui_bin`, `linux_extra_build`, `windows_skip`, icon prefix); app-local `EmbedAssets` loads embedded app/tray icons and family marks first, with `gpui-kit` `AllAssets` as the fallback so the CLI stays GPUI-free |
 | `examples/hyprland/` | Native Right Alt snippet seed and its stub test |
 | `docs/` | Configuration, CLI, privacy, troubleshooting, parity/status and ADRs |
-| `tests/` | Headless probes for CLI, host/lifecycle, surfaces, version, doctor |
+| `tests/` | Headless probes for CLI, host/lifecycle, surfaces, history (4), settings (8), onboarding (6), panel support fakes, version, doctor |
 
 ## Licence and notices
 

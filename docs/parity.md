@@ -1,41 +1,49 @@
 # Status and coverage
 
-This page is the documentation coverage map for the first pass of T38 and the
-current implementation status on the way to v0.1 Linux. It is deliberately
-explicit about what is implemented and verified now and what is still landing
-with T22–T34. The parity audit itself is T39; the public v0.1 release and suite
-pin are T40.
+This page is the documentation coverage map and current implementation status
+for v0.1 Linux. It is deliberately explicit about what is implemented and
+verified now, what owner-assisted checks remain, and the open gaps. The parity
+audit itself is T39; the public v0.1 release and suite pin are T40.
 
-> **First-pass snapshot:** application version 0.1.25. T22–T34 were still
-> landing while this page was written; re-check the "current state" column at
-> the final documentation read-through before calling the docs final.
+> **Final docs snapshot:** app baseline version **0.1.34**, commit `4656c64`
+> (T25 History view/search/detail/copy/delete/two-step clear/usage and
+> target-verified Paste). **All v0.1 implementation tasks T22–T34 are now
+> landed**: 0.1.30 landed T30–T32 (Settings panes, key verify/store flow,
+> doctor/import display, Feedback held-player/Resume, T06 inert labels,
+> onboarding with `onboarding.json` marker and generated snippet, production
+> `PanelServices`); 0.1.27 landed all of T34 (`settings`/`get`/`set`,
+> `retry-last`, `history clear`, `paste-last`) plus T28 notice/cue/marker
+> fixes; 0.1.26 landed T22–T24 surfaces, T26–T29 core/doctor and T33 CLI.
+> Remaining release work is T39 parity audit/owner acceptance and T40
+> tag/publish/suite pin (plus the T35 remote dry-run/publish dispatch, still
+> owner-approved).
 
 ## Coverage map
 
 | Document / section | Covers | Primary implementation / evidence |
 |---|---|---|
-| [README](../README.md) | What Warp Scribe is, Linux-only status, requirements, install, key/onboarding, Right Alt snippet, injection modes, recovery, history/usage, media/tones/notifications, CLI summary, configuration summary, migration, privacy summary, troubleshooting, development, licence | Plan + T01–T39 cards; `src/`, `crates/warp-scribe-core`, `addon/`, ADRs |
-| [Configuration](configuration.md) | Settings file, all 29 schema fields/defaults/ranges, FIELDS/panel lists, injection modes, key precedence, validation, data-file overview | `crates/warp-scribe-core/src/settings.rs`, `key.rs`, `paths.rs`, `inject.rs` |
-| [CLI reference](cli.md) | Current GUI flags, current CLI commands/flags/exit codes, status JSON, addon commands, doctor check ids, verify-key, planned T33/T34 commands | `src/bin/warp-scribe-cli.rs`, `core/src/doctor.rs`, `addon_install.rs`, `door.rs` |
-| [Privacy](privacy.md) | What leaves the machine, every local path/mode/retention, history/recovery storage, migration read-only behaviour, clipboard, key, addon/door trust, deletion | `paths.rs`, `history.rs`, `recovery.rs`, `media.rs`, `import.rs`, `key.rs`, `addon_install.rs` |
-| [Troubleshooting](troubleshooting.md) | Doctor-first workflow, common failures and fixes, logs/evidence, reset/repair | `doctor.rs`, `snippet.rs`, `autostart.rs`, `host.rs`, `addon_install.rs` |
-| [AGENTS](../AGENTS.md) | Developer/agent architecture, MIT/provenance rules, two bins/headless core, door/CLI, addon names/loader/focus token, no-Hyprland-IPC, data paths, packaging, fake-only tests, commands | Repository rules and current code |
+| [README](../README.md) | What Warp Scribe is, Linux-only status, requirements, install, key/onboarding, Right Alt snippet, injection modes, recovery, History view/search/paste/clear/usage, media/tones/notifications, Settings panes/onboarding summary, CLI summary, configuration summary, migration, privacy summary, troubleshooting, development, licence | Plan + T01–T39 cards; `src/`, `crates/warp-scribe-core`, `addon/`, ADRs |
+| [Configuration](configuration.md) | Settings file, all 27 settings fields (+ `schema_version`)/defaults/ranges, FIELDS/panel lists, Settings UI panes/key verify-store flow/T06 inert labels, injection modes, key precedence, validation, data-file overview | `crates/warp-scribe-core/src/settings.rs`, `key.rs`, `paths.rs`, `inject.rs`, `src/ui/settings.rs`, `src/panel.rs` |
+| [CLI reference](cli.md) | GUI flags, all current CLI commands/flags/exit codes, status JSON, addon, doctor check ids (including `language`), verify-key, config/history/usage/copy-last/paste-last/media/transcribe, settings/retry-last/history clear | `src/bin/warp-scribe-cli.rs`, `core/src/{doctor,addon_install,transcribe,history,usage,media,inject}.rs`, `door.rs` |
+| [Privacy](privacy.md) | What leaves the machine (live, retry, transcribe, verify handshake), local paths/modes/retention, history/recovery, migration read-only, clipboard, notifications, key, addon/door trust, deletion | `paths.rs`, `history.rs`, `recovery.rs`, `media.rs`, `import.rs`, `key.rs`, `addon_install.rs`, `notify.rs` |
+| [Troubleshooting](troubleshooting.md) | Doctor-first workflow, common failures and fixes, notifications/retry/fallback behaviour, logs/evidence, reset/repair | `doctor.rs`, `snippet.rs`, `autostart.rs`, `host.rs`, `addon_install.rs` |
+| [AGENTS](../AGENTS.md) | Architecture, MIT/provenance, two bins/headless core, host/asset boundaries, door/CLI, addon/focus token, no-Hyprland-IPC, tones/notifications, data paths, packaging, fake-only tests, commands | Repository rules and current code |
 | [Addon README](../addon/README.md) | Addon build/test, payload layout, CMake requirements, CI job | `addon/`, ADR 0002 |
-| [ADRs](adr/0001-fcitx5-addon-load.md) | Addon load route (0001), focus token/API (0002), Right Alt snippet (0003), paste/focus gate Option A (0004), GPUI surfaces/lifecycle (0005), brand (0006) | Recorded gate decisions |
+| [ADRs](adr/0001-fcitx5-addon-load.md) | Addon load route (0001), focus token/API (0002), Right Alt snippet (0003), paste/focus Option A (0004), GPUI surfaces/lifecycle (0005), brand (0006) | Recorded gate decisions |
 | [Examples: Hyprland](../examples/hyprland/README.md) | Seed snippet, one load line, stub test | `examples/hyprland/warp-scribe.lua`, ADR 0003 |
 
 ## Current implementation status
 
 Legend: **verified** = implemented and tested in the current checkout (with the
-named evidence); **implemented / live-check pending** = code and headless tests
-exist, owner-assisted desktop check still belongs to the task; **landing** =
-T22–T34 work not complete in the current tree; **pending** = later task.
+named evidence); **landed** = in the 0.1.26/0.1.27/0.1.30/0.1.34 baseline, with
+owner-assisted desktop checks remaining where the task card records them;
+**pending** = later release/audit task (or owner check).
 
 | Area | Task | Current state | Evidence / remaining |
 |---|---|---|---|
-| MIT scaffold, two bins, headless core | T01 | verified | Cargo package `warp-scribe` + `crates/warp-scribe-core`; `cargo build/test --locked`; version script |
+| MIT scaffold, two bins, headless core | T01 | verified | Cargo package `warp-scribe` + `crates/warp-scribe-core`; locked build/test; version script |
 | App CI | T02 | verified | `.github/workflows/ci.yml` Rust gate + addon job |
-| Addon load route and coexistence | T03 | verified route; owner-assisted live install recorded | ADR 0001; `warp-scribe-cli addon status/install`; old `/scribe` untouched |
+| Addon load route and coexistence | T03 | verified route; owner-assisted live install recorded | ADR 0001; `addon status/install`; old `/scribe` untouched |
 | Focus-token contract | T04 | verified automated; full live app matrix still owner-assisted pending | ADR 0002; addon CTest; `inject.rs` token router; `doctor` probe |
 | Native Right Alt snippet | T05 | snippet/stub verified; real-session owner check pending | `examples/hyprland/`, `snippet.rs`, ADR 0003, `lua examples/hyprland/test_warp_scribe.lua` |
 | T06 focus/paste gate | T06 | Option A approved; implemented as clipboard-only | ADR 0004; `PASTE_FALLBACK_ENABLED = false`; `inject.rs`; no synthetic paste |
@@ -50,76 +58,62 @@ T22–T34 work not complete in the current tree; **pending** = later task.
 | Addon client/install | T15 | verified with fakes + live owner check recorded | `fcitx.rs`, `addon_install.rs`, tests |
 | Input router | T16 | verified | `inject.rs`, `tests/inject.rs`, `paste_fallback.rs` tests |
 | Session state machine | T17 | verified | `session.rs`, `tests/session.rs` |
-| History/usage | T18 | verified core | `history.rs`, `usage.rs`, tests; History UI is T25 (landing) |
+| History/usage | T18 | verified core + CLI reads (`history`, `usage`, `copy-last`); History view uses the same stored history/usage (T25 landed 0.1.34) | `history.rs`, `usage.rs`, tests; `tests/cli_parity_a_probe.rs`, `tests/history_probe.rs` |
 | Controller/door | T19 | verified | `control.rs`, `door.rs`, `instance.rs`, tests |
 | CLI lifecycle/addon | T20 | verified | `src/bin/warp-scribe-cli.rs`, `tests/cli_probe.rs`, `cli_client_probe.rs` |
 | Walking-skeleton host | T21 | verified (live spot check); internal build only | `src/main.rs`, `host.rs`, `core_link.rs`, probes |
-| Main window shell + About | T22 | **landing** — current `src/ui/window.rs` is still the T21 placeholder; `src/ui/about.rs` and host section/window-box support exist | Final History/Settings/About navigation and licence dialog need T22 completion + read-through |
-| Tray, autostart, close-to-tray | T23 | implemented in code; owner-assisted live tray/login check pending | `tray.rs`, `autostart.rs`, `host.rs` (close_to_tray, start_at_login); docs describe behaviour |
-| Overlay states/presentation | T24 | implemented in code; owner-assisted live still/animation/focus check pending | `overlay.rs`, `hud.rs`, `host.rs`; `show_popup`/`reduce_motion` wired |
-| History view/re-paste | T25 | **landing** — core history/search/clear and host history handle exist; History pane UI is not in the window yet | Docs mark the UI and target hand-off as pending |
-| Recovery/retry-last | T26 | core + tray retry implemented; CLI `retry-last` still landing (T26/T33) | `recovery.rs`, `control.rs` RetryLast, tray row; tests `tests/recovery.rs` |
-| MPRIS media pause/resume | T27 | core + tray Resume media implemented; CLI `media` still landing (T33) | `media.rs`, `control.rs`, tray row; tests `tests/media.rs` |
-| Tones/notifications | T28 | implemented in controller; live check optional | `tones.rs`, `notify.rs`, tests; no Omarchy helper |
-| Doctor/verify-key | T29 | implemented and tested | `doctor.rs`, `src/bin/warp-scribe-cli.rs`, `tests/doctor.rs`, `tests/doctor_cli_probe.rs` |
-| Settings UI A | T30 | **landing** — no settings panes in the window yet | Core settings API/door ready; docs describe eventual controls |
-| Settings UI B | T31 | **landing** — same | Core settings validation ready |
-| First-run/onboarding | T32 | **landing** — snippet generator exists (`snippet.rs`), no onboarding UI yet; `doctor keybinding` hint points at it | Docs mark generated snippet/onboarding pending; seed example available |
-| CLI parity A (offline) | T33 | **landing** — `config`, `history`, `usage`, `copy-last`, `media`, `transcribe` not yet in CLI | Documented as planned in [CLI reference](cli.md) |
-| CLI parity B (live) | T34 | **landing** — `settings`, `history clear`, `paste-last`, `retry-last` not yet in CLI | Documented as planned |
-| App release pipeline | T35 | verified locally (tag/publish dispatch pending owner) | `.github/workflows/release.yml`, `scripts/stage-release`; local dry-run tarball + `sha256sum -c`; no Windows job |
+| Main window shell + About | T22 | **landed in 0.1.26** — family titlebar/rail, History view landed in 0.1.34, About (MIT identity, version/commit/channel, installed siblings, `Copy version`, licence dialog), Settings panes landed in 0.1.30; window box persistence/capture hooks | `src/ui/window.rs`, `src/ui/history.rs`, `src/ui/about.rs`, `src/ui/settings.rs`, `src/host.rs`, `tests/surfaces_probe.rs`, `tests/settings_probe.rs`, `tests/history_probe.rs` |
+| Tray, autostart, close-to-tray | T23 | **landed in 0.1.26** — full tray menu/tooltip/icons, XDG `--background` autostart, live `close_to_tray`/`start_at_login`; owner-assisted live tray/login check remains per card where unrecorded | `tray.rs`, `autostart.rs`, `host.rs`; docs describe the landed behaviour |
+| Overlay states/presentation | T24 | **landed in 0.1.26** — preparing/listening (partial + 13 bands)/transcribing/done/copied/no-speech/error, timings, reduce motion, `show_popup`; owner-assisted live still/animation/focus pass remains per card | `overlay.rs`, `hud.rs`, `host.rs` |
+| History view/re-paste | T25 | **landed in 0.1.34** — newest-first list, Turkish-lenient search, selectable full-text detail with metadata, Copy, Delete, two-step exact-count clear, usage line, empty states and keyboard list navigation; Paste hides the window without the quit path, settles for external focus, calls the core target/token-verified path once (committed leaves window hidden/external target focused; copied/error reopens History with safe message); Paste disabled during a take; tests `history_probe` (4) | `src/ui/history.rs`, `src/host.rs`, `src/ui/window.rs`, `tests/history_probe.rs`, CLI `tests/cli_parity_a/b_probe.rs`, core `tests/paste_history.rs` |
+| Recovery/retry-last | T26 | core/tray landed; **T34 `retry-last` CLI landed in 0.1.27**; retry marker is an empty `0600` metadata-only `<take>.txt` (no transcript text); recovered text is recorded in history when history is enabled (once, source `retry-last`; usage reflects stored entries); delivery remains clipboard-copy under T06 | `recovery.rs`, `spool.rs`, `control.rs`, `tests/recovery.rs`, `tests/cli_parity_b_probe.rs` |
+| MPRIS media pause/resume | T27 | core/tray + **T33 `media status`/`media resume` CLI landed**; `media status --json` reads the passive ticket | `media.rs`, `control.rs`, `tests/media.rs`, `tests/cli_parity_a_probe.rs` |
+| Tones/notifications | T28 | **landed** — session-owned `TonePlayer` cue timing (start at listening before connect, stop on entering Finalising before drain, error on failure); controller owns production backends; failures `Dictation failed` with Retry where supported; router lost-live/copy notices via `InjectionNotifier` with fixed `Dictation notice` headline, no Retry | `tones.rs`, `notify.rs`, `session.rs`, `control.rs`, `core_link.rs`, tests |
+| Doctor/verify-key | T29 | **landed** — full check set including `language`, redaction, exit/JSON contracts, free realtime handshake | `doctor.rs`, `src/bin/warp-scribe-cli.rs`, `tests/doctor.rs`, `tests/doctor_cli_probe.rs` |
+| Settings UI A | T30 | **landed in 0.1.30** — General (start at login, close to tray, show popup, reduce motion, shared text size/palette, API key presence/verify current/replace verify-and-save, Open setup, Open import report), History (enable/retention, Open History/Clear link), Feedback (tones, pause media, held players identity/mode + Resume), Diagnostics (doctor checks/hints refresh, import report); inline validation and mid-take refusal; tests `settings_probe` | `src/ui/settings.rs`, `src/ui/widgets.rs`, `src/panel.rs`, `src/host.rs`, `tests/settings_probe.rs` (8), `tests/panel_support/mod.rs` |
+| Settings UI B | T31 | **landed in 0.1.30** — Dictation (model/language/commit/VAD/keyterms/secondary/background/multilang/keepalive/reconnect/max session, provider fallback note) and Injection (inject mode, live preedit, hold live, commit timeout, clipboard/paste settle with explicit T06 inert labels/notes); live apply, inline errors, mid-take only keyterms; tests `settings_probe` | `src/ui/settings.rs`, `tests/settings_probe.rs` |
+| First-run/onboarding | T32 | **landed in 0.1.30** — onboarding page: privacy/cost disclosure, masked key verify/save or env/imported key (env wins, not copied), import report, addon status/install (never restarts fcitx5), generated Right Alt snippet with CLI path/layout variants/load line/manual check, diagnostics, autostart, finish/skip; `onboarding.json` marker, Continue setup/Open setup route; non-blocking; `PanelServices` off foreground; tests `onboarding_probe` | `src/ui/onboarding.rs`, `src/ui/window.rs`, `src/host.rs`, `crates/warp-scribe-core/src/onboarding.rs`, `tests/onboarding_probe.rs` (6), `tests/panel_support/mod.rs` |
+| CLI parity A (offline) | T33 | **landed in 0.1.26** — `config path|check`, `history [--json] [--limit]`, `history search`, `usage [--json]`, `copy-last [--id]`, `media status|resume`, `transcribe --file` (batch/realtime), doctor/verify-key | `src/bin/warp-scribe-cli.rs`, `transcribe.rs`, `tests/cli_parity_a_probe.rs` |
+| CLI parity B (live) | T34 | **landed in 0.1.27** — `settings`/`settings get`/`settings set`, `retry-last`, `history clear [--yes]` (count/confirm through the door), and `paste-last [--id]` (token-verified insert with one clipboard-copy fallback) all implemented and tested; History UI/re-paste action landed in 0.1.34 | `src/bin/warp-scribe-cli.rs`, `door.rs`, `control.rs`, `inject.rs`, `tests/cli_parity_b_probe.rs`, `crates/warp-scribe-core/tests/paste_history.rs`, `tests/history_probe.rs` |
+| App release pipeline | T35 | verified locally; safe `workflow_dispatch` dry-run path landed (commit d11c5ca; dry_run default true uploads artifacts and never publishes; publish only tag push or explicit dry_run=false on a v<version> tag ref); remote workflow run/publish pending owner | `.github/workflows/release.yml`, `scripts/stage-release`; local dry run tarball + `sha256sum -c`; no Windows job |
 | Suite build knobs/payload/hook | T36 | verified (suite commit 5215037a, suite 0.2.195) | `app.toml`: `gui_bin`, `linux_extra_build`, `windows_skip = true`; suite `manifest.py`/`build.sh`/`build.ps1`; fixture tests |
 | Suite assembly/install support | T37 | verified (suite commit 5215037a) | `suite-assemble.sh` share merge; `bundle-install.sh` payload install + exact uninstall; scratch-HOME double install/locator check |
-| Documentation and AGENTS | T38 | **first pass (this page)**; final read-through pending T22–T34 | README, AGENTS, docs/configuration, privacy, troubleshooting, cli, parity |
+| App asset source | baseline 0.1.26 | **landed** — app-local `src/assets.rs` `EmbedAssets` loads app assets first with `gpui-kit::assets::AllAssets` fallback; `warpui-kit-platform` `assets` feature removed so the CLI stays GPUI-free | `src/assets.rs`, `Cargo.toml` |
+| Documentation and AGENTS | T38 | **final read-through updated against 0.1.34 / 4656c64**; all implementation docs verified; T39/T40 release work remains | README, AGENTS, docs/configuration, privacy, troubleshooting, cli, parity |
 | Parity audit | T39 | pending | Rebuild old-app inventory; owner acceptance |
 | v0.1 release/pin | T40 | pending (no public tag/pin before T39) | Only after Checkpoint F; remote release dispatch needs owner approval |
 | Windows slice | T41–T45 | out of scope for v0.1; `windows_skip = true` keeps local Windows build green | No Windows asset in the app release; packaging has `.ico`/resource only |
 
 ## Code gaps and points to confirm at T39
 
-These are honest findings from the current tree, not hidden by the docs:
+All v0.1 implementation tasks T22–T34 are landed in 0.1.34 (the remaining
+pending rows in the table are T39/T40 release work and owner-assisted desktop
+checks recorded on their task cards). These are the honest residual points
+from the final tree, not hidden by the docs:
 
-1. **Current UI is behind the plan in this checkout.** `src/ui/window.rs` is
-   still the T21 status placeholder; History/Settings/About panes and first-run
-   onboarding are T22/T25/T30/T31/T32 work in flight. The docs above describe
-   the intended behaviour and mark those surfaces as landing; they must be
-   re-read against the final views.
-2. **CLI command set is partial at first pass.** `warp-scribe-cli` currently
-   dispatches only lifecycle (`start`, `stop`, `toggle`, `status`, `quit`),
-   `addon`, `doctor` and `verify-key`. The planned `config`, `history`, `usage`,
-   `copy-last`, `paste-last`, `media`, `retry-last`, `settings` and `transcribe`
-   commands are T33/T34/T26 work; [CLI reference](cli.md) marks them pending.
-3. **`clipboard = "restore"` and `paste_settle_ms` are currently inert.** The
-   T06 owner-approved route is clipboard-only; `WaylandClipboard::paste` is
-   never called by the router, and `restore` is explicitly noted as inert in
-   `inject.rs`. The settings remain in the schema and are documented as
-   reserved/inert for v0.1. T39 should confirm the UI wording does not promise
-   restore before a paste route exists.
-4. **Retry markers retain recovered transcript text.** `retry-last` writes a
-   private `<take>.txt` sidecar (`0600`) containing the recovered text before
-   delivery and keeps it as the finished/idempotency marker after deleting the
-   WAV; the pruner never deletes `.txt` markers. History also stores the text
-   (deliberate for recovered takes). This does not conflict with deleting
-   successful *live* take audio, but the "no successful audio or sidecar"
-   wording from T12 should be read as live-take success; T39/privacy review
-   should confirm the marker retention is intended (or change it to an empty
-   marker) before release.
-5. **Production retry delivery is clipboard-copy under Option A.** The retry
+1. **`clipboard = "restore"` and `paste_settle_ms` are inert.** The T06
+   owner-approved route is clipboard-only; `WaylandClipboard::paste` is never
+   called by the router, and `restore` is explicitly noted as inert in
+   `inject.rs`. The Settings Injection pane labels these explicitly as
+   guarded-paste-only/currently inert, and the docs match; T39 should confirm
+   the wording remains honest until an approved paste route exists.
+2. **Production retry delivery is clipboard-copy under Option A.** The retry
    path calls the paste seam once, which refuses (`PASTE_FALLBACK_ENABLED =
-   false`), then copies once, so the result is `copied` rather than `pasted`.
-   The T26 card's "inserts at most once" is satisfied as "never more than
-   once"; docs state the real v0.1 outcome. Revisit if an approved paste route
-   lands.
-6. **`doctor` has a defined `LANGUAGE` check id that is not emitted.** The
-   current `ids` module declares `language`, but no check in the current
-   `check_paths` emits it (the old app had a language check). Either a check is
-   coming with a later task or the constant is unused; the docs do not claim a
-   language check. Clean up or implement before T39 parity review.
-7. **`doctor`'s `app` check fails when the app is not running.** This makes a
+   false`), then copies once, so the result is `copied` rather than `pasted`
+   (the safe summary says the text is on the clipboard and in history when
+   history is enabled). That does not conflict with the "at most once"
+   requirement; revisit if an approved paste route lands.
+3. **Retry markers are empty metadata-only files.** `<take>.txt` is empty
+   (`0600`) and never carries transcript text; an old text sidecar from the
+   old app is still respected as a finished marker. The recovered text is
+   recorded in history when history is enabled (once, source `retry-last`;
+   usage reflects the stored entries); docs reflect this.
+4. **`doctor`'s `app` check fails when the app is not running.** This makes a
    standalone doctor run exit 1 with no app; it is documented, and doctor never
    launches the app. T39 should confirm that this severity is the intended
-   contract (old doctor could diagnose a stopped daemon similarly).
-8. **Standalone app release tarball has no installer script.** The app release
+   contract (the old app could diagnose a stopped daemon similarly). The
+   `language` check id is emitted (see [CLI reference](cli.md#doctor)).
+5. **Standalone app release tarball has no installer script.** The app release
    is a suite-compatible bundle (`bin/`, `applications/`, `icons/`, `share/`,
    `LICENSE`/`NOTICE`, `SHA256SUMS`); the suite's `bundle-install.sh` is the
    per-user installer and resolves the desktop `Exec=` placeholder. A user
@@ -128,15 +122,38 @@ These are honest findings from the current tree, not hidden by the docs:
    `<exe-dir>/../share/warp-scribe/fcitx5`); the desktop entry still contains
    `__WARP_SUITE_BIN__` until a suite install or manual edit resolves it. This
    is by design but is documented explicitly here.
+6. **`media status --json` can expose private ticket fields.** Unlike the
+   running-app door status (identity + mode only), the standalone command reads
+   `media-pause.json` directly and prints bus/identity/title/hold-volume. This
+   is documented in [Privacy](privacy.md) and the CLI reference; do not post
+   that output publicly.
+7. **Confirmed import overwrite is not exposed in the UI/CLI.** Onboarding and
+   Settings → Diagnostics display the import report, including
+   `needs_confirmation` when new Warp Scribe settings already exist, and the
+   core supports an explicitly confirmed run (`control::prepare(env, true)` /
+   `ImportOptions::confirmed`). No UI or CLI action currently invokes that
+   confirmed path, so existing new settings cannot be overwritten from the
+   shipped surfaces; docs say so and the gap is left for T39/T40 review.
 
-## Verification trail for this first pass
+## Verification trail for this final pass
 
 - Markdown links in this repository checked with the same relative-link rule
   as the suite's `scripts/meta/check-docs.py` (excluding links outside the
   repo); no live app or user data used.
-- `grep` checks for stale `omarchy-scribe`, `scribe_commit`, old D-Bus names
-  and GPL labels: only intentional migration/old-addon coexistence references
-  remain (see T38 report to the lead).
+- `grep` checks for stale `omarchy-scribe`, `scribe_commit`, old D-Bus names,
+  GPL labels and pending/in-flight T25/T30–T32/T34 notes: only intentional
+  migration/old-addon coexistence references remain.
 - Commands named in [README](../README.md#development) are the repository's
   documented Rust/CMake/version checks; the ignored live smoke test needs
   explicit `WARP_SCRIBE_LIVE_SMOKE=1` and a real key and is never part of CI.
+- The current CLI/help text in `src/bin/warp-scribe-cli.rs` (0.1.34 baseline)
+  is the source for the command/flags tables; T34's `history clear`/`paste-last`
+  behaviour is covered by `tests/cli_parity_b_probe.rs` and core
+  `tests/paste_history.rs`; T25 History view/search/detail/copy/delete/clear and
+  the hide/settle/target-verified paste handshake are covered by
+  `tests/history_probe.rs` (4); T30–T32 settings/onboarding behaviour is
+  covered by `tests/settings_probe.rs` (8) and `tests/onboarding_probe.rs` (6)
+  with the panel fakes in `tests/panel_support/`.
+- The release workflow dry-run path is in `.github/workflows/release.yml`
+  (commit d11c5ca) and validated as YAML/logic locally; the T35 remote
+  dry-run/publish dispatch and T39/T40 release gates remain owner actions.

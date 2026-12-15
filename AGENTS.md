@@ -49,9 +49,13 @@ the provenance rules that are easy to break.
   under `~/.warp/logs`; summary in [docs/privacy.md](docs/privacy.md). History
   stores text + metadata only — never audio paths. Successful/empty live takes
   delete their WAV; failed takes stay in the private `recordings/` spool for
-  retry. The retry path writes a private `<take>.txt` transcript marker that is
-  kept as the finished/idempotency marker; history also stores recovered text
-  once with source `retry-last`.
+  retry. The retry path writes an **empty** `0600` `<take>.txt` metadata-only
+  finished marker (no transcript text; an old text sidecar is still respected
+  as a finished marker) that is kept as the idempotency marker; the recovered
+  text is recorded in history when history is enabled (once, with source
+  `retry-last`; usage sums stored entries). The onboarding completion
+  marker is the private `onboarding.json` (`0600`); missing/corrupt/future
+  means "not completed", and dismissing a step never marks it complete.
 - Settings are flat snake_case JSON (`schema_version: 1`) at
   `settings.json`; unknown keys survive, newer schema is left untouched,
   malformed files are reported without crashing startup, and the API key is
@@ -106,6 +110,60 @@ the provenance rules that are easy to break.
   layer-shell capability means no overlay (never a focusable fallback), and
   pointer pass-through/multi-monitor remain owner-assisted checks where
   recorded. Tray (ksni) runs on its own thread; GPUI never touches D-Bus.
+- Main-window state at the 0.1.34 baseline (commit `4656c64`; all v0.1
+  implementation tasks through T34 are landed; 0.1.30 landed T30–T32, 0.1.27
+  landed T34/T28 fixes, 0.1.26 landed T22–T24/T26–T29/T33): the T22 shell/rail,
+  About screen (`Copy version`, MIT identity/licence dialog, installed-sibling
+  scan), T25 History view (newest-first list, Turkish-lenient search,
+  selectable detail with metadata, Copy, Paste, Delete, two-step exact-count
+  clear, usage line, empty states, keyboard list navigation), T30–T31
+  Settings panes (General, Dictation, Injection, History, Feedback,
+  Diagnostics) and T32 onboarding page (fresh HOME with no `onboarding.json`
+  opens it; Finish requires key + addon loaded/restart-needed + generated
+  snippet and writes the marker; Skip never writes it and leaves the Continue
+  setup route; it never blocks tray/quit and can be reopened from Settings →
+  General → Open setup) are implemented. Only T39 parity audit/T40 release
+  gates (and owner-assisted desktop checks where cards record them) remain.
+- **Settings/onboarding side effects go through `src/panel.rs`'s
+  `PanelServices` seam** off the GPUI foreground thread (background executor +
+  timer poll): key verification via the free realtime handshake (no audio),
+  offline doctor checks, read-only addon status/install and the installed CLI
+  path. Production wires `ProductionServices` in `main`; headless probes
+  inject fakes. A candidate key is verified in memory and only then stored with
+  `key::store` (`0600`); the key value never crosses the seam in a report or
+  panel state, and `ELEVENLABS_API_KEY` is used directly without being copied.
+  The T30–T31 Injection pane explicitly labels `clipboard = restore` and
+  `paste_settle_ms` as T06 guarded-paste-only/currently inert; keep those
+  honest labels and never suggest a paste/restore path exists in v0.1.
+- **Tones and notifications are controller/session-owned.** The session owns
+  the cue timing (`TonePlayer`): the start cue plays as listening begins (after
+  capture opens, before the provider connects), the stop cue on entering
+  Finalising before the drain, and the error cue on failure; `tones=false`
+  silences and a missing/failed `pw-play` is non-fatal. Failure notifications
+  use the fixed `Dictation failed` headline with a Retry action when the
+  notifier supports actions (plain bounded fallback otherwise). Router
+  lost-live/focus-loss/copy/insertion-failed notices go through
+  `notify::InjectionNotifier` as generic desktop notifications with the fixed
+  `Dictation notice` headline and no Retry action. No notification body may
+  contain a transcript, key, track title or window title.
+- **History re-paste** (`Session::paste_history` / `Router::paste_history`) is
+  separate from a dictation: it only runs idle, verifies the active external
+  target twice and uses the fcitx focus token for one commit; any
+  refusal/focus loss/own-window/missing-context falls back to one clipboard
+  copy with a safe reason. It never retries the commit, never sends a synthetic
+  key chord, and never pastes into a Warp Scribe window. The door response
+  carries `paste_outcome` (`committed`/`copied`) and a safe `note`. The landed
+  History view's Paste action hides the main window without taking the
+  close-to-tray/quit path, waits a settle delay (`PASTE_HIDE_SETTLE`) so the
+  previous external app regains focus, then calls the same target-verified
+  core path once off the UI thread; a committed insert leaves the window
+  hidden with the external target focused, while a clipboard-copy fallback or
+  error reopens History with the safe notice/error. Paste is disabled and
+  never hides the window while a take is active; the view never pastes twice.
+- `src/assets.rs` is the app-local asset source (`EmbedAssets`): embedded app
+  assets first, `gpui-kit::assets::AllAssets` as the fallback for family/window
+  icons; the CLI must stay free of GPUI, so do not reintroduce the
+  `warpui-kit-platform` `assets` feature or pull GPUI into the console binary.
 
 ## CLI, door and doctor
 
@@ -116,13 +174,25 @@ the provenance rules that are easy to break.
   explicit protocol version/app identity; wrong token/version/command is
   refused without taking the server down. `ping`/`status` answer from the cached
   snapshot; state-changing commands serialize through the controller.
-- Current CLI commands: `start`, `stop`, `toggle`, `status [--json]`, `quit`,
-  `addon status|install|uninstall`, `doctor [--json] [--online]`, `verify-key`,
-  `--version`, `--help`. Planned T33/T34/T26 commands (`config`, `history`,
-  `usage`, `copy-last`, `paste-last`, `media`, `retry-last`, `settings`,
-  `transcribe`) are not yet in the dispatch at this first-pass docs point; see
-  [docs/cli.md](docs/cli.md) and [docs/parity.md](docs/parity.md). Exit codes:
-  0 success, 1 failure, 2 usage. Never add auto-launch to hold/state commands.
+- Current CLI commands: lifecycle `start`, `stop`, `toggle`, `status [--json]`,
+  `quit`; `addon status|install|uninstall`; `doctor [--json] [--online]`;
+  `verify-key`; standalone `config path|check`, `history [--json] [--limit N]`,
+  `history search <text>`, `usage [--json]`, `copy-last [--id <entry>]`,
+  `media [status] [--json]|resume`, `transcribe --file <wav> [--mode
+  batch|realtime] [--json] [--events] [--pace realtime|none]`; and app-required
+  T34 `settings [--json] | settings get | settings set <key> <value>`,
+  `retry-last`, `history clear [--yes]` and `paste-last [--id <entry>]` (all
+  landed in 0.1.27). `history clear` without `--yes` only reports the exact
+  count (exit 0); `--yes` clears through the app and prints `history cleared`
+  (typos/extra args exit 2, missing app exits 1). `paste-last` is
+  target/token-verified: one focus-token commit (`Pasted N characters.`) or
+  one clipboard-copy fallback (`Copied to clipboard instead: <reason>.`),
+  never both, never synthetic keys, never the transcript printed; busy take,
+  unknown/empty entry and missing app fail with exit 1. The History view/re-paste
+  UI landed in 0.1.34. See [docs/cli.md](docs/cli.md) and
+  [docs/parity.md](docs/parity.md). Exit codes: 0 success, 1 failure, 2 usage.
+  Never add auto-launch to hold/state commands; standalone commands never
+  require or launch the app.
 - `doctor` is read-only: no file edits, no service changes, no app launch, no
   microphone; stable check ids, `{id, level, message, hint}` JSON, any `fail`
   exits 1, warnings do not. `--online` and `verify-key` use the Scribe realtime
@@ -143,6 +213,11 @@ the provenance rules that are easy to break.
   confirmation before overwriting existing new settings, and write a report
   without the key value. Legacy/malformed/failed reports are handled as
   documented in `import.rs` (a malformed/failed config is retried once fixed).
+  Onboarding and Settings → Diagnostics display the import report, but there
+  is currently no UI/CLI action that performs the confirmed overwrite
+  (`needs_confirmation`); the core exposes `control::prepare(env, true)` /
+  `ImportOptions::confirmed`. That missing confirmation route is a known gap
+  for the T39 parity review.
 
 ## Suite packaging and release
 
@@ -165,8 +240,13 @@ the provenance rules that are easy to break.
   `.github/workflows/release.yml`): tag `v<version>` must match `version.toml`,
   runs the same Rust gate as `ci.yml`, builds both bins with `--locked`, stages
   the bundle via the hook, writes the tar.gz and `SHA256SUMS`. There is no
-  Windows job/asset in v0.1. Remote tag/publish/dispatch needs explicit owner
-  approval; a local dry run plus `sha256sum -c` is the safe check.
+  Windows job/asset in v0.1. The workflow also has a safe `workflow_dispatch`
+  input `dry_run` (default `true`): dispatch runs the same gate/build/stage/
+  `SHA256SUMS` verification and uploads the tarball + `SHA256SUMS` artifact
+  without creating a release; publishing from a dispatch requires
+  `dry_run=false` on a `v<version>` tag ref, while a tag push publishes as
+  before. A real public tag/release/pin still needs explicit T39/T40 owner
+  approval; a local dry run plus `sha256sum -c` is the safe local check.
 - Packaging assets: `packaging/linux/warp-scribe.desktop` keeps
   `Exec=__WARP_SUITE_BIN__/warp-scribe`, `Icon=warpscribe`,
   `StartupWMClass=warp-scribe`; icons are `packaging/linux/icons/warpscribe-*.png`

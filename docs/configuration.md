@@ -11,9 +11,10 @@ flat, snake_case JSON object:
 It is written `0600` in a `0700` directory, atomically, and never contains the
 API key (see [Privacy](privacy.md)).
 
-> **Documentation status:** this is the first-pass documentation for the
-> v0.1 Linux release. T22–T34 are still landing; see [Status and coverage](parity.md)
-> for what is implemented in the current checkout and what is pending.
+> **Documentation status:** interim documentation for v0.1 Linux (app baseline
+> 0.1.34, commit `4656c64`). See [Status and coverage](parity.md) for the current implementation
+> status; all v0.1 implementation tasks through T34 (including T25 History
+> view/re-paste and T30–T32 Settings/onboarding) are landed.
 
 ## Shape and defaults
 
@@ -87,7 +88,7 @@ reported. Writes are private and atomic.
 | `reduce_motion` | `false` | boolean | Shared family motion switch: the overlay skips animation and snaps to the current state. |
 | `window_box` | `null` | `{ "x": int, "y": int, "w": int, "h": int }` or `null` | Remembered main-window box. A box below the suite's 640×480 floor is dropped; origins are clamped to ±65536 and sides to 16384. Internal window state, not part of the editable settings list. |
 
-The editable fields (also accepted by the settings API and the planned
+The editable fields (also accepted by the settings API and
 `warp-scribe-cli settings set`) are the 14 old panel fields — `model`,
 `language`, `commit`, `vad_silence_threshold_secs`, `keyterms`,
 `filter_background_audio`, `multilang_mode`, `secondary_languages`,
@@ -123,10 +124,11 @@ how it segments speech:
   pause. If you choose `commit = "vad"`, `vad_silence_threshold_secs` is the
   only commit trigger, so a lower value such as `1.0` commits sooner.
 
-Scribe Realtime is the live path. Scribe batch is used only for the failure
-recovery path (`retry-last`) and the planned `transcribe --file --mode batch`
-command (T33); both choose `scribe_v3` first and fall back to `scribe_v2` when
-the account rejects the model. `verify-key` and `doctor --online` use a
+Scribe Realtime is the live path. Scribe batch is used for the failure
+recovery path (`retry-last`) and `transcribe --file --mode batch` (the default
+of `transcribe` is realtime); both choose `scribe_v3` first and fall back to
+`scribe_v2` when the account rejects the model. `verify-key` and
+`doctor --online` use a
 realtime `session_started` handshake with no audio upload; they are not a
 batch or audio-upload request.
 
@@ -161,7 +163,8 @@ state. Consequently:
   the uncommitted remainder (once); already committed text is not repeated.
 - `retry-last` tries the paste seam once, which refuses under the T06 route,
   then copies the recovered text once; it never pastes twice. The recovered
-  text also enters history/usage with source `retry-last`.
+  text is recorded in history when history is enabled (once, with source
+  `retry-last`; usage reflects the stored entries).
 
 Stable injection/status names are `addon_missing`, `fcitx_down`,
 `focus_lost`, `commit_failed`, `paste_failed`, `clipboard_failed` and
@@ -181,6 +184,17 @@ only `keyterms` is accepted and forwarded to the live session; every other key
 is refused with a sentence and leaves the running configuration and file
 unchanged. A rejected value changes nothing.
 
+The Settings UI (T30–T31) has General, Dictation, Injection, History, Feedback
+and Diagnostics sections covering the fields above plus the shared suite text
+size/palette controls, the API-key verify/store flow, the held-media-player
+list with Resume media, the read-only doctor checks and the import report.
+The History pane links to the full History view (newest-first list,
+Turkish-lenient search, selectable detail with metadata, Copy, target-verified
+Paste, Delete, two-step exact-count clear and usage line).
+The Injection pane carries explicit T06 Option A labels: `clipboard = restore`
+and `paste_settle_ms` are marked guarded-paste-only/currently inert because no
+synthetic paste or restore is attempted in v0.1.
+
 Editing `settings.json` by hand while the app is running is not watched:
 restart Warp Scribe (or change it through the app) to load the file. Malformed
 JSON, an unknown enum value or a newer `schema_version` does not crash startup:
@@ -188,9 +202,13 @@ the app reports a readable warning and runs with defaults while leaving the
 file untouched (a newer schema is never overwritten). Doctor reports the same
 config problem. A malformed file is not repaired automatically.
 
-The CLI commands `settings` / `settings get` / `settings set` and
-`config path` / `config check` are planned with T33/T34 and are not in the
-current CLI; see [CLI reference](cli.md) and [Status and coverage](parity.md).
+`warp-scribe-cli config path|check` is standalone; `settings [--json]`,
+`settings get [--json]` and `settings set <key> <value>... [--json]` require the
+running app (T34) and validate,
+write atomically and apply live; only `keyterms` is accepted mid-take. See
+[CLI reference](cli.md) and [Status and coverage](parity.md). `history clear`
+(count/confirm via `--yes`) and `paste-last [--id]` (target/token-verified
+insert or clipboard-copy fallback) are also app-required T34 commands.
 
 ## Key precedence and storage
 
@@ -210,10 +228,18 @@ written by Warp Scribe. The importer copies a usable old key into the new
 key file only when the environment does not already provide one and explicit
 confirmation is not needed for an existing new key.
 
-There is no key editor in the current first-pass checkout (`settings`/onboarding
-key entry is landing with T30/T32); create the key file yourself with mode
-`0600` or export `ELEVENLABS_API_KEY` until then. Use `warp-scribe-cli
-verify-key` or `doctor --online` to check a key; both upload no audio.
+The Settings → General pane and first-run onboarding (T30–T32) provide the
+key flow: enter a new key in a masked field; **Verify & save** verifies it in
+memory with the free realtime handshake (no audio upload) through the
+background `PanelServices` seam and only then calls `key::store` (`0600`). A
+rejected key leaves the existing key/file untouched and is never echoed;
+**Verify current key** checks the existing environment/file key. An
+`$ELEVENLABS_API_KEY` key is reported as present and used directly, never
+copied into the key file, and the value is never displayed after entry. The
+CLI `settings get`/`set` reports only key presence and does not change the
+key; `warp-scribe-cli verify-key`, `doctor --online` and `config check` remain
+available (the first two upload no audio; `config check` never prints the
+value).
 
 ## Validation and recovery
 
@@ -235,7 +261,8 @@ verify-key` or `doctor --online` to check a key; both upload no audio.
 
 The full local layout, modes and retention are in [Privacy](privacy.md). At a
 glance, `~/.warp/scribe` holds `settings.json`, `history.json`, `api-key`,
-`recordings/` (private WAV spool and retry markers), `media-pause.json`,
+`recordings/` (private WAV spool and empty retry `<take>.txt` markers),
+`media-pause.json`, `onboarding.json`,
 `cues/` (generated tone WAVs), `ipc.port`/`ipc.token`, `instance.lock`,
 `import-omarchy-scribe.json` and `hyprland/warp-scribe.lua`; logs go to
 `~/.warp/logs`. The installed fcitx5 payload lives separately at

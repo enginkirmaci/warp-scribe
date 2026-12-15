@@ -304,6 +304,50 @@ T21 hardening from the same review cycle (covered by the headless probes in
   recorded unavailable; a mapped layer with the default full input region is
   never left behind.
 
+## T22–T24 production surfaces (2026-12-15)
+
+The headless probes in `tests/surfaces_probe.rs` cover the T22–T24 contract:
+the suite titlebar and rail (History default, About, Settings), the MIT About
+row with version/commit/channel and installed siblings, window-box
+save/restore/clamping with unknown settings preserved, the full tray menu and
+phase icons/tooltips, autostart create/remove, close-to-tray true/false, the
+complete overlay state machine and its real 13-band level updates, and the
+settings key/doctor/history APIs used by T25/T30–T32.
+
+An agent-run real-desktop pass ran the production binary on Hyprland
+workspace 97 with a scratch HOME/XDG (no key import, no owner config or
+service changes; the owner's active window and workspace stayed untouched):
+
+- The SNI tray registered with a 32x32 `IconPixmap` rasterized from the T08
+  `scribe-tray-*.svg` assets, the bounded plain-text tooltip
+  `Idle — No transcript yet`, and the full menu (Open, Start, Stop, History,
+  Settings, Retry failed take [disabled], Resume media [disabled], Phase:
+  Idle, Quit). The tray thread and SNI watcher retry when the host is absent;
+  this pass observed the registered state.
+- Tray `Activate` (left-click) opened a real window with `class=warp-scribe`
+  and `title=Warp Scribe` on the agent workspace while the owner's window
+  remained active; the window rendered the real suite shell and About list.
+  Captures: `/tmp/warp-scribe-phase2-captures/history-window-final.jpg` and
+  `/tmp/warp-scribe-phase2-captures/about-license-window-final.jpg` (scratch
+  HOME, empty history; no transcript or key).
+- The autostart entry was written under the scratch XDG config with a quoted
+  executable path, `--background` and `StartupWMClass=warp-scribe`.
+- Tray `Quit` exited cleanly: no process, window, SNI item, `ipc.port` or
+  `ipc.token` remained; the instance lock file was released and autostart
+  remained; the logs contained no key or transcript.
+- The About detail showed Warp Scribe's MIT row and the detected installed
+  siblings (Warp Station 0.1.135, Warp Agent 0.1.106, Warp Notes 0.1.46,
+  Warp Flow 0.1.109, Warp Pomodoro 0.2.41) plus Copy version and the full
+  MIT licence dialog.
+- `warp-scribe-cli` remained free of GPUI symbols after the app-local asset
+  source replaced the kit-backed one (`nm -C` and `strings` count 0); the
+  debug CLI grew to 65 MB from the T26–T28 core features (the earlier 38 MB
+  baseline), not from GPUI.
+
+The live take/overlay still and animation checks with real audio and the
+owner's pointer pass-through/raise-existing-window/display checks remain
+owner-assisted; no headless claim is made for those.
+
 ## Remaining owner-assisted steps
 
 These are the remaining parts of the T07/T21 cards that an agent must not
@@ -322,6 +366,14 @@ perform on the owner's focused app:
 4. Only if X11 must be supported: evaluate the `WindowKind::PopUp`
    override-redirect fallback on a live X11 session; the gate session is
    Wayland-only.
+5. T22: titlebar drag/resize and remembered window-box movement across real
+   displays; review the Settings page on a real window.
+6. T23: tray Start/Stop with a live take; actual login autostart and a
+   duplicate login launch; live SNI host restart; `close_to_tray=false` real
+   close.
+7. T24: live overlay still/animation/focus retention and timings with real
+   audio, plus `show_popup`, reduce-motion, error and no-speech states on the
+   real desktop.
 
 The literal typing/live-dictation pass that was open after T07 is covered by
 the T21 owner-assisted spot-check above (Zenity GTK3 entry and Alacritty
