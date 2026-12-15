@@ -320,9 +320,6 @@ impl SettingsUi {
             "resume_media",
             "verify_current_key",
             "verify_save_key",
-            "history_clear",
-            "history_clear_confirm",
-            "history_clear_cancel",
             "continue_setup",
         ] {
             focus.insert(key, cx.focus_handle());
@@ -1182,53 +1179,6 @@ impl MainWindow {
                     Err(error) => {
                         this.settings_ui.import.report = None;
                         this.settings_ui.import.error = Some(error);
-                    }
-                }
-                cx.notify();
-            },
-        );
-    }
-
-    /// Start the two-step history clear confirmation (armed -> confirm). The
-    /// confirm runs through the core's history path off the foreground thread.
-    pub(super) fn history_clear_arm(&mut self, cx: &mut Context<Self>) {
-        self.history_clear_armed = true;
-        self.history_error = None;
-        self.history_notice = None;
-        cx.notify();
-    }
-
-    pub(super) fn history_clear_cancel(&mut self, cx: &mut Context<Self>) {
-        self.history_clear_armed = false;
-        cx.notify();
-    }
-
-    pub(super) fn history_clear_confirm(&mut self, cx: &mut Context<Self>) {
-        if self.history_clearing {
-            return;
-        }
-        self.history_clear_armed = false;
-        self.history_clearing = true;
-        self.history_error = None;
-        self.history_notice = None;
-        let core = self.host.read(cx).core_backend();
-        cx.notify();
-        spawn_polled(
-            cx,
-            move || core.history_clear(true),
-            |this, result, cx| {
-                this.history_clearing = false;
-                match result {
-                    Ok(count) => {
-                        this.history_error = None;
-                        this.history_notice = Some(format!(
-                            "Cleared {count} history {}.",
-                            if count == 1 { "entry" } else { "entries" }
-                        ));
-                    }
-                    Err(error) => {
-                        this.history_error = Some(error);
-                        this.history_notice = None;
                     }
                 }
                 cx.notify();

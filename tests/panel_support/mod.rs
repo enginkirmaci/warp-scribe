@@ -16,7 +16,7 @@ use gpui::{
     px, size,
 };
 use warp_scribe::core_host::{
-    CoreBackend, CoreCommand, CoreSnapshot, CoreUpdate, HeldPlayer, HostRequest,
+    CoreBackend, CoreCommand, CoreSnapshot, CoreUpdate, HeldPlayer, HistoryPasteReply, HostRequest,
     SettingsApplyResult,
 };
 use warp_scribe::host::{Host, HostConfig, HostEnvironment, HostEvent, Launch, MainSection};
@@ -46,6 +46,8 @@ struct FakeState {
     media_resumes: usize,
     history: Option<Arc<Mutex<History>>>,
     history_clear_calls: Vec<bool>,
+    paste_calls: Vec<Option<String>>,
+    paste_result: Option<Result<HistoryPasteReply, String>>,
 }
 
 impl FakeCore {
@@ -89,6 +91,14 @@ impl FakeCore {
 
     pub fn history_clear_calls(&self) -> Vec<bool> {
         self.inner.lock().unwrap().history_clear_calls.clone()
+    }
+
+    pub fn paste_calls(&self) -> Vec<Option<String>> {
+        self.inner.lock().unwrap().paste_calls.clone()
+    }
+
+    pub fn set_paste_reply(&self, result: Result<HistoryPasteReply, String>) {
+        self.inner.lock().unwrap().paste_result = Some(result);
     }
 
     pub fn set_history(&self, history: Arc<Mutex<History>>) {
@@ -170,6 +180,17 @@ impl CoreBackend for FakeCore {
                 .map_err(|error| format!("could not clear history: {error}"))?;
         }
         Ok(count)
+    }
+
+    fn paste_last(&self, id: Option<&str>) -> Result<HistoryPasteReply, String> {
+        let mut state = self.inner.lock().unwrap();
+        state.paste_calls.push(id.map(str::to_string));
+        state.paste_result.clone().unwrap_or_else(|| {
+            Ok(HistoryPasteReply {
+                outcome: "committed".into(),
+                note: Some("Pasted 1 characters.".into()),
+            })
+        })
     }
 
     fn retry_last(&self) -> bool {
@@ -510,6 +531,29 @@ pub fn click(view: &mut VisualTestContext, selector: &str) {
     redraw(view);
 }
 
+/// Click a control whose action hides/removes the window (History Paste), so
+/// no redraw is attempted against a gone handle.
+pub fn click_no_redraw(view: &mut VisualTestContext, selector: &str) {
+    let selector: &'static str = Box::leak(selector.to_string().into_boxed_str());
+    let bounds = view
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("{selector} missing from the frame"));
+    let center = Point {
+        x: bounds.origin.x + bounds.size.width / 2.,
+        y: bounds.origin.y + bounds.size.height / 2.,
+    };
+    view.simulate_click(center, Modifiers::default());
+    view.run_until_parked();
+}
+
+/// Advance the host pump a number of ticks without a window to redraw.
+pub fn pump_host(cx: &mut TestAppContext, ticks: usize) {
+    for _ in 0..ticks {
+        cx.executor().advance_clock(Duration::from_millis(60));
+        cx.run_until_parked();
+    }
+}
+
 /// Advance the fake clock one pump tick, draw, and run the foreground pump.
 pub fn pump(cx: &mut TestAppContext, view: Option<&mut VisualTestContext>) {
     cx.executor().advance_clock(Duration::from_millis(60));
@@ -573,13 +617,19 @@ pub fn set_window_size(cx: &mut TestAppContext, main: AnyWindowHandle, width: f3
 
 pub fn seed_history(paths: &Paths, texts: &[&str]) -> Arc<Mutex<History>> {
     let (mut history, _warnings) = History::open(&paths.history_file);
+    let now = warp_scribe_core::history::now_ms();
+    let count = texts.len() as u64;
     for (index, text) in texts.iter().enumerate() {
+        // The newest deliberate sample is appended last so newest-first order
+        // is the reverse of `texts`; keep every entry inside the default
+        // 30-day retention window.
+        let age = (count.saturating_sub(1 + index as u64)) * 1_000;
         let entry = Entry::finished(
             "scribe_v3_live",
             "auto",
             *text,
             Duration::from_secs(1),
-            1_700_000_000_000 + index as u64,
+            now.saturating_sub(age),
         );
         history.append(entry).expect("seed history entry");
     }

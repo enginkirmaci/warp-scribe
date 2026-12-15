@@ -44,8 +44,8 @@ use warp_scribe_core::session::Phase;
 use warp_scribe_core::settings::{self, Settings, SettingsSnapshot, WindowBox};
 
 use crate::core_host::{
-    CoreBackend, CoreCommand, CoreSnapshot, CoreUpdate, FinishOutcome, HeldPlayer, HostRequest,
-    InsertOutcome, SettingsApplyResult,
+    CoreBackend, CoreCommand, CoreSnapshot, CoreUpdate, FinishOutcome, HeldPlayer,
+    HistoryPasteReply, HostRequest, InsertOutcome, SettingsApplyResult,
 };
 use crate::hud::BANDS;
 use crate::overlay::{self, OverlayMode, OverlayPolicy, OverlayView};
@@ -56,6 +56,14 @@ use crate::ui::window::MainWindow;
 /// How often the foreground pump drains cross-thread events and polls the
 /// core snapshot.
 const POLL_INTERVAL: Duration = Duration::from_millis(40);
+
+/// How long the main window stays hidden before a history re-paste asks the
+/// core to confirm the external target and insert. The delay gives the window
+/// manager time to return focus to the previously focused external window.
+pub const PASTE_HIDE_SETTLE: Duration = Duration::from_millis(150);
+
+type PasteResult = Result<HistoryPasteReply, String>;
+type PasteSlot = Arc<Mutex<Option<PasteResult>>>;
 
 /// The suite's default main-window box (the family's 1500×960 design size),
 /// used when no remembered box overlaps a display. The minimum is the
@@ -259,6 +267,16 @@ pub struct Host {
     level: f32,
     target_bands: [f32; BANDS],
     displayed_bands: [f32; BANDS],
+    /// T25 history re-paste orchestration: the window hides, the external
+    /// target settles, then the core's target-verified paste runs off the UI
+    /// thread and its safe outcome is kept for the reopened History view.
+    paste_in_flight: bool,
+    paste_id: Option<String>,
+    paste_ready_at: Option<Instant>,
+    paste_slot: Option<PasteSlot>,
+    paste_outcome: Option<String>,
+    paste_notice: Option<String>,
+    paste_error: Option<String>,
     quitting: bool,
 }
 
@@ -323,6 +341,13 @@ impl Host {
             level: 0.0,
             target_bands: [0.0; BANDS],
             displayed_bands: [0.0; BANDS],
+            paste_in_flight: false,
+            paste_id: None,
+            paste_ready_at: None,
+            paste_slot: None,
+            paste_outcome: None,
+            paste_notice: None,
+            paste_error: None,
             quitting: false,
         }
     }
@@ -467,6 +492,9 @@ impl Host {
         }
         let now = cx.background_executor().now();
         if self.advance_overlay(now, cx) {
+            changed = true;
+        }
+        if self.advance_history_paste(now, cx) {
             changed = true;
         }
         if self.track_window_box(cx) {
@@ -1221,10 +1249,149 @@ impl Host {
     }
 
     /// Re-paste the newest (or selected) history entry through the core's
-    /// target-verified paste helper. Blocking; T25 runs it off the foreground
-    /// thread. Returns the safe outcome string (`committed` / `copied`).
-    pub fn paste_last_history(&self, id: Option<&str>) -> Result<String, String> {
+    /// target-verified paste helper. Blocking; callers must run it off the
+    /// foreground thread. Returns the safe outcome and note.
+    pub fn paste_last_history(&self, id: Option<&str>) -> Result<HistoryPasteReply, String> {
         self.core.paste_last(id)
+    }
+
+    /// Hide the main window for a history re-paste without taking the
+    /// close-to-tray quit path. The window-closed callback later sees no main
+    /// handle and ignores it, so the host and tray stay alive even when
+    /// `close_to_tray` is off.
+    fn hide_main_for_paste(&mut self, cx: &mut Context<Self>) {
+        let Some(window) = self.main_window.take() else {
+            return;
+        };
+        if let Ok(Some(boxed)) =
+            window.update(cx, |_, window, _| window_box_of(window.window_bounds()))
+        {
+            self.record_window_box(boxed);
+        }
+        if window
+            .update(cx, |_, window, _| window.remove_window())
+            .is_ok()
+        {
+            tracing::info!("main window hidden for a history paste");
+        }
+        cx.notify();
+    }
+
+    /// Begin a T25 history re-paste: hide the window, wait for the external
+    /// target to settle, then ask the core (off the UI thread) to confirm the
+    /// target and insert at most once. Returns false when a paste is already
+    /// in flight.
+    pub fn paste_history(&mut self, id: Option<String>, cx: &mut Context<Self>) -> bool {
+        if self.quitting || self.paste_in_flight {
+            return false;
+        }
+        self.paste_in_flight = true;
+        self.paste_id = id;
+        self.paste_ready_at = Some(cx.background_executor().now() + PASTE_HIDE_SETTLE);
+        self.paste_slot = None;
+        self.paste_outcome = None;
+        self.paste_notice = None;
+        self.paste_error = None;
+        self.hide_main_for_paste(cx);
+        cx.notify();
+        true
+    }
+
+    /// Advance the T25 paste timer/worker on the pump. Returns whether the
+    /// visible history state changed.
+    fn advance_history_paste(&mut self, now: Instant, cx: &mut Context<Self>) -> bool {
+        if !self.paste_in_flight {
+            return false;
+        }
+        if let Some(slot) = self.paste_slot.take() {
+            let result = slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            match result {
+                Some(result) => return self.finish_history_paste(result, cx),
+                None => {
+                    self.paste_slot = Some(slot);
+                    return false;
+                }
+            }
+        }
+        if self.paste_ready_at.is_some_and(|ready| now >= ready) {
+            self.paste_ready_at = None;
+            let core = Arc::clone(&self.core);
+            let id = self.paste_id.clone();
+            let slot: PasteSlot = Arc::new(Mutex::new(None));
+            let worker_slot = Arc::clone(&slot);
+            cx.background_executor()
+                .spawn(async move {
+                    let result = core.paste_last(id.as_deref());
+                    *worker_slot
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(result);
+                })
+                .detach();
+            self.paste_slot = Some(slot);
+        }
+        false
+    }
+
+    fn finish_history_paste(
+        &mut self,
+        result: Result<HistoryPasteReply, String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.paste_in_flight = false;
+        self.paste_slot = None;
+        self.paste_id = None;
+        self.paste_ready_at = None;
+        match result {
+            Ok(reply) => {
+                let outcome = reply.outcome;
+                let default_note = match outcome.as_str() {
+                    "committed" => "Pasted the history entry.",
+                    "copied" => "Copied to clipboard instead.",
+                    _ => "History paste completed.",
+                };
+                let note = reply
+                    .note
+                    .filter(|note| !note.trim().is_empty())
+                    .unwrap_or_else(|| default_note.to_string());
+                tracing::info!("history paste finished: {outcome}");
+                self.paste_outcome = Some(outcome.clone());
+                self.paste_notice = Some(note);
+                self.paste_error = None;
+                if outcome != "committed" {
+                    // A copy fallback (or an unexpected outcome) needs the UI
+                    // back so the owner sees the safe message; a committed
+                    // insert leaves the external target focused.
+                    self.open_or_raise_main(cx);
+                }
+            }
+            Err(error) => {
+                self.paste_outcome = None;
+                self.paste_notice = None;
+                self.paste_error = Some(error);
+                self.open_or_raise_main(cx);
+            }
+        }
+        cx.notify();
+        true
+    }
+
+    pub fn paste_in_flight(&self) -> bool {
+        self.paste_in_flight
+    }
+
+    pub fn paste_outcome(&self) -> Option<&str> {
+        self.paste_outcome.as_deref()
+    }
+
+    pub fn last_paste_notice(&self) -> Option<&str> {
+        self.paste_notice.as_deref()
+    }
+
+    pub fn last_paste_error(&self) -> Option<&str> {
+        self.paste_error.as_deref()
     }
 
     pub fn set_section(&mut self, section: MainSection, cx: &mut Context<Self>) {

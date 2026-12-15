@@ -36,8 +36,8 @@ use warp_scribe_core::session::{
 use warp_scribe_core::settings::{Settings, SettingsSnapshot};
 
 use crate::core_host::{
-    CoreBackend, CoreCommand, CoreSnapshot, CoreUpdate, FinishOutcome, HeldPlayer, HostRequest,
-    InsertOutcome, LevelFrame, SettingsApplyResult,
+    CoreBackend, CoreCommand, CoreSnapshot, CoreUpdate, FinishOutcome, HeldPlayer,
+    HistoryPasteReply, HostRequest, InsertOutcome, LevelFrame, SettingsApplyResult,
 };
 use crate::hud::{self, LevelMeter};
 
@@ -656,7 +656,7 @@ impl CoreBackend for CoreLink {
         Ok(before)
     }
 
-    fn paste_last(&self, id: Option<&str>) -> Result<String, String> {
+    fn paste_last(&self, id: Option<&str>) -> Result<HistoryPasteReply, String> {
         let response = self
             .handle
             .paste_last(id)
@@ -666,10 +666,10 @@ impl CoreBackend for CoreLink {
                 .error
                 .unwrap_or_else(|| "the core refused to paste the history entry".into()));
         }
-        Ok(response
-            .paste_outcome
-            .or(response.note)
-            .unwrap_or_else(|| "completed".into()))
+        Ok(HistoryPasteReply {
+            outcome: response.paste_outcome.unwrap_or_else(|| "completed".into()),
+            note: response.note,
+        })
     }
 
     fn retry_last(&self) -> bool {

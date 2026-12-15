@@ -226,6 +226,17 @@ pub struct SettingsApplyResult {
     pub snapshot: Option<SettingsSnapshot>,
 }
 
+/// One history re-paste result from the core's target-verified helper.
+/// `outcome` is the stable `committed` / `copied` wire word; `note` is the
+/// core's safe human message (never the transcript or a key). A `copied`
+/// result already means the core copied the entry to the clipboard instead of
+/// inserting it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoryPasteReply {
+    pub outcome: String,
+    pub note: Option<String>,
+}
+
 /// A live update from the core between snapshots: partial text, voice level,
 /// finish outcomes, and settings refreshes/results.
 #[derive(Clone, Debug, PartialEq)]
@@ -290,9 +301,10 @@ pub trait CoreBackend: Send + Sync + 'static {
 
     /// Re-paste the newest history entry, or `id`, through the core's
     /// target-verified paste helper. Blocking; T25 calls it off the foreground
-    /// thread after releasing focus to the external target. The string is the
-    /// safe outcome (`committed` / `copied`); the transcript is never returned.
-    fn paste_last(&self, _id: Option<&str>) -> Result<String, String> {
+    /// thread after hiding the window and letting the external target settle.
+    /// The reply carries the safe outcome (`committed` / `copied`) and note;
+    /// the transcript is never returned.
+    fn paste_last(&self, _id: Option<&str>) -> Result<HistoryPasteReply, String> {
         Err("history paste is unavailable in this backend".to_string())
     }
 

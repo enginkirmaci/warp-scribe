@@ -37,6 +37,7 @@ pub fn keyboard_button(
     let label: SharedString = label.into();
     let activate: Activate = Rc::new(on_activate);
     let click_activate = Rc::clone(&activate);
+    let click_enabled = enabled;
     let button = controls::button(
         id,
         label.clone(),
@@ -44,7 +45,11 @@ pub fn keyboard_button(
         theme::accent(),
         theme::font_control(),
         enabled,
-        move |_event, window, cx| click_activate(window, cx),
+        move |_event, window, cx| {
+            if click_enabled {
+                click_activate(window, cx);
+            }
+        },
     );
     let wrapper_id = ElementId::Name(format!("{id}-focus").into());
     let a11y_label = label.clone();
