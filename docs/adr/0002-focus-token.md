@@ -136,9 +136,13 @@ Output:
 [100%] Built target test_focus_tokens
 ```
 
-The built library is `libwarp_scribe_commit.so`; the conf is
-`addon/warp_scribe_commit.conf`. `scripts/build-addon` stages the same files
-(and `LICENSE`/`NOTICE`) under a bundle root's `share/warp-scribe/`.
+The built library is `libwarp_scribe_commit.so`. The source
+`addon/warp_scribe_commit.conf` is a version template; CMake configures it to
+the build-dir file `.build/addon/warp_scribe_commit.conf` (the copy the tests,
+`cmake --install` and `scripts/build-addon` use). `scripts/build-addon` stages
+the library and the configured conf (and `LICENSE`/`NOTICE`) under a bundle
+root's `share/warp-scribe/`; the version comes from `../version.toml` or
+`-DWARP_SCRIBE_VERSION`.
 
 ### Fake/token unit test and isolated D-Bus contract test
 
@@ -146,13 +150,25 @@ The built library is `libwarp_scribe_commit.so`; the conf is
 ctest --test-dir .build/addon --output-on-failure
 ```
 
-Result:
+Historical T04-time result (before T14 added `addon_conf_version` and the
+`Version` checks; kept as the T04 gate evidence):
 
 ```text
 1/2 Test #1: addon_focus_tokens ...............   Passed    0.00 sec
 2/2 Test #2: addon_dbus_fake_service ..........   Passed    5.67 sec
 
 100% tests passed out of 2
+```
+
+Current T14 result (three CTest entries; app version derived from
+`version.toml`):
+
+```text
+1/3 Test #1: addon_focus_tokens ...............   Passed    0.00 sec
+2/3 Test #2: addon_conf_version ...............   Passed    0.00 sec
+3/3 Test #3: addon_dbus_fake_service ..........   Passed    5.66 sec
+
+100% tests passed out of 3
 ```
 
 `addon_focus_tokens` uses a fake context object (no fcitx5 process) and checks:
@@ -167,12 +183,14 @@ destruction/recreation.
 scratch `HOME`/`XDG`/`XDG_RUNTIME_DIR`. It creates fake input contexts via
 fcitx5's `DBusFrontend` (`CreateInputContext`, `FocusIn`, `FocusOut`,
 `SetCapability`, `DestroyIC`) and observes the client-side D-Bus signals
-`UpdateFormattedPreedit`, `CommitString` and `NotifyFocusOut`. It passes
-**79 checks**, including:
+`UpdateFormattedPreedit`, `CommitString` and `NotifyFocusOut`. The current
+(T14) test passes **82 checks**; the T04-time run reported 79 before the
+`Version`/conf assertions were added. It checks:
 
-- `/warp_scribe` exports `GetFocusToken`, `SetPreeditFor`, `CommitStringFor`,
-  `CommitString` and `SetPreedit`; `/scribe` still exports
+- `/warp_scribe` exports `Version`, `GetFocusToken`, `SetPreeditFor`,
+  `CommitStringFor`, `CommitString` and `SetPreedit`; `/scribe` still exports
   `io.github.omarchy.Scribe1`.
+- `Version` equals the app-derived `Version` in the configured build-dir conf.
 - No focus: `GetFocusToken()` is empty; all checked calls with `""` or `"1"`
   return false and emit no client signal.
 - Current token: preedit is shown on the focused context, replaces only that

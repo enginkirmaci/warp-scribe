@@ -283,7 +283,10 @@ pub struct Router<A, W, P, N> {
     committed: String,
     pending: String,
     needs_space: bool,
-    remainder_copied: bool,
+    /// Byte length of `pending` last copied to the clipboard. `pending` only
+    /// grows; if more text is appended after `live_lost` copied a remainder,
+    /// stop/abort copy the full pending text again so no appended text is lost.
+    copied_pending_len: usize,
     preedit_cleared: bool,
 }
 
@@ -307,7 +310,7 @@ where
             committed: String::new(),
             pending: String::new(),
             needs_space: false,
-            remainder_copied: false,
+            copied_pending_len: 0,
             preedit_cleared: false,
         }
     }
@@ -438,11 +441,13 @@ where
             State::Live => {
                 if !self.same_external_target().await {
                     self.pending.push_str(&payload);
+                    self.needs_space = true;
                     self.live_lost(Status::FocusLost, "focus changed").await?;
                     return Ok(());
                 }
                 let Some(token) = self.token.clone() else {
                     self.pending.push_str(&payload);
+                    self.needs_space = true;
                     self.live_lost(Status::FocusLost, "no focused text input")
                         .await?;
                     return Ok(());
@@ -454,6 +459,7 @@ where
                     }
                     Err(error) => {
                         self.pending.push_str(&payload);
+                        self.needs_space = true;
                         let status = status_from_addon(&error);
                         let detail = error.to_string();
                         self.live_lost(status, &detail).await?;
@@ -511,9 +517,10 @@ where
             State::LiveUnavailable => {
                 if self.pending.is_empty() {
                     StopOutcome::Nothing
-                } else if self.remainder_copied {
-                    StopOutcome::Copied
                 } else {
+                    // Re-copy if text was appended after the last copy made
+                    // when live failed; copy_remainder is a no-op when the
+                    // whole pending text is already on the clipboard.
                     self.copy_remainder().await?;
                     StopOutcome::Copied
                 }
@@ -537,7 +544,7 @@ where
         if self.state == State::Live {
             self.clear_preedit().await;
         }
-        if !self.pending.is_empty() && !self.remainder_copied {
+        if !self.pending.is_empty() {
             self.copy_remainder().await?;
         }
         self.reset();
@@ -566,12 +573,12 @@ where
     }
 
     async fn copy_remainder(&mut self) -> Result<(), InjectError> {
-        if self.remainder_copied {
+        if self.pending.is_empty() || self.copied_pending_len >= self.pending.len() {
             return Ok(());
         }
         let text = self.pending.clone();
         copy_to_clipboard(&self.paste, &text).await?;
-        self.remainder_copied = true;
+        self.copied_pending_len = self.pending.len();
         Ok(())
     }
 
@@ -611,7 +618,7 @@ where
         self.committed.clear();
         self.pending.clear();
         self.needs_space = false;
-        self.remainder_copied = false;
+        self.copied_pending_len = 0;
         self.preedit_cleared = false;
     }
 }

@@ -209,7 +209,7 @@ Launch pattern (no Hyprland config, system directory or fcitx5 change; scratch
 hyprctl dispatch 'hl.dsp.exec_cmd("[workspace 97 silent; suppress_event activate activatefocus; no_initial_focus on; render_unfocused on] env HOME=/tmp/warp-scribe-probe-home /home/engin/.cache/warp-suite/target/debug/warp-scribe --background")'
 ```
 
-The owner's focused window was the Zen browser on workspace 2 during every
+The owner's focused window on workspace 2 was left alone during every
 non-overlay step; `hyprctl -j activewindow` stayed on its address.
 
 1. **Tray on the real SNI host.** The Quickshell watcher listed
@@ -228,7 +228,7 @@ non-overlay step; `hyprctl -j activewindow` stayed on its address.
    for a left click) opened a window with `class=warp-scribe`,
    `title=Warp Scribe`, mapped on workspace 97 (hidden from the owner's
    workspace, `no_initial_focus`), address `0x556d8d223180`; the active
-   window stayed Zen.
+   window stayed on the owner's focused window.
 3. **Close-to-tray.** Closing that window with `hypruse hypr close_window`
    removed only the client: the process stayed alive, the SNI item stayed
    registered, `ipc.port`/`ipc.token` stayed in place, and the log recorded
@@ -254,7 +254,7 @@ non-overlay step; `hyprctl -j activewindow` stayed on its address.
    namespace `warp-scribe-overlay`, `x=2320 y=2024 w=480 h=96`:
    `x = (5120 - 480)/2` (horizontally centred) and
    `y = 2160 - 96 - 40` (bottom margin 40). `hyprctl -j activewindow` stayed
-   on Zen before, during and after every sample; the layer disappeared at
+   on the owner's focused window before, during and after every sample; the layer disappeared at
    auto-hide and the log recorded `overlay shown ... (focus false, keyboard
    interactivity none)` and `overlay hidden (window removed)`. The same
    result followed the tray menu Show overlay / Hide overlay rows. A capture

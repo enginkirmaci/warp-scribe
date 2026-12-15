@@ -33,7 +33,14 @@ Snippet: [`examples/hyprland/warp-scribe.lua`](../../examples/hyprland/warp-scri
   starts, while AltGr+2 still types its layout character. The stock
   `ISO_Level3_Shift` pair is unbound in this branch too. Detection uses
   `hl.get_devices()` + `xkbcli compile-keymap` on the configured layouts (the
-  same XKB answer the layout itself gives); no IPC.
+  same XKB answer the layout itself gives); no IPC. The branch is chosen from
+  the **leading** layout (the layout Hyprland resolves keysym binds against),
+  not from "any layout": if any non-leading layout is AltGr, the mixed branch
+  keeps the physical `code:108` binding with `long_press = true,
+  non_consuming = true, ignore_mods = true` and removes the stock
+  `ISO_Level3_Shift` pair, so a `us,tr` US-leading layout still has a working
+  Right Alt and quick AltGr combinations in `tr` still type (Checkpoint A
+  review fix; covered by mixed-layout stub tests).
 - A hold marker in
   `$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/warp-scribe-held-<key>`
   is written on press and removed on release. Loading the snippet (Hyprland
@@ -118,33 +125,47 @@ local function split_commas(value)
     return out
 end
 
-local function right_alt_is_altgr()
-    if type(hl.get_devices) ~= "function" then
-        return false
-    end
-    local commands, seen = {}, {}
+local function configured_layouts()
+    local all, seen = {}, {}
+    local leading, fallback
     for _, device in ipairs(hl.get_devices()) do
         if device.type == "keyboard" and device.layout and device.layout ~= "" then
             local layouts = split_commas(device.layout)
             local variants = split_commas(device.variant)
             for i, layout in ipairs(layouts) do
                 local variant = variants[i] or ""
-                local key = layout .. "\0" .. variant
-                if not seen[key]
-                    and not (layout == "us" and variant == "")
-                    and layout:match("^[%w_]+$")
-                    and variant:match("^[%w_-]*$") then
-                    seen[key] = true
-                    commands[#commands + 1] = "xkbcli compile-keymap --layout " .. layout
-                        .. " --variant '" .. variant .. "' </dev/null 2>/dev/null"
+                if layout ~= "" then
+                    local key = layout .. "\0" .. variant
+                    if not seen[key] then
+                        seen[key] = true
+                        all[#all + 1] = { layout, variant }
+                    end
+                end
+            end
+            local first_layout = layouts[1] or ""
+            local first_variant = variants[1] or ""
+            if first_layout ~= "" then
+                if device.main and not leading then
+                    leading = { first_layout, first_variant }
+                elseif not fallback then
+                    fallback = { first_layout, first_variant }
                 end
             end
         end
     end
-    if #commands == 0 then
+    return leading or fallback, all
+end
+
+local function layout_is_altgr(layout, variant)
+    if layout == "us" and variant == "" then
         return false
     end
-    local pipe = io.popen(table.concat(commands, "; "), "r")
+    if not (layout:match("^[%w_]+$") and variant:match("^[%w_-]*$")) then
+        return false
+    end
+    local pipe = io.popen(
+        "xkbcli compile-keymap --layout " .. layout .. " --variant '" .. variant
+            .. "' </dev/null 2>/dev/null", "r")
     local keymaps = pipe and pipe:read("*a") or ""
     if pipe then
         pipe:close()
@@ -152,10 +173,46 @@ local function right_alt_is_altgr()
     return keymaps:find("key <RALT>%s*{[^}]*ISO_Level3_Shift") ~= nil
 end
 
+local function right_alt_mode()
+    if type(hl.get_devices) ~= "function" then
+        return "us"
+    end
+    local leading, all = configured_layouts()
+    if not leading then
+        return "us"
+    end
+    local cache = {}
+    local function check(layout, variant)
+        local key = layout .. "\0" .. variant
+        if cache[key] == nil then
+            cache[key] = layout_is_altgr(layout, variant)
+        end
+        return cache[key]
+    end
+    local leading_altgr = check(leading[1], leading[2])
+    local any_altgr = leading_altgr
+    for _, entry in ipairs(all) do
+        if check(entry[1], entry[2]) then
+            any_altgr = true
+        end
+    end
+    if leading_altgr then
+        return "altgr"
+    end
+    if any_altgr then
+        return "mixed"
+    end
+    return "us"
+end
+
 local force_altgr = nil
-local altgr = force_altgr
-if altgr == nil then
-    altgr = right_alt_is_altgr()
+local alt_mode
+if force_altgr == true then
+    alt_mode = "altgr"
+elseif force_altgr == false then
+    alt_mode = "us"
+else
+    alt_mode = right_alt_mode()
 end
 
 local function runtime_dir()
@@ -222,11 +279,17 @@ end
 hl.unbind("ALT + Alt_R")
 hl.unbind("code:108")
 
-if altgr then
+if alt_mode == "altgr" then
     hl.unbind("ISO_Level3_Shift")
     bind_hold("ISO_Level3_Shift",
         "Start Warp Scribe (AltGr hold)",
         "Stop Warp Scribe (AltGr hold)",
+        { ignore_mods = true, long_press = true, non_consuming = true })
+elseif alt_mode == "mixed" then
+    hl.unbind("ISO_Level3_Shift")
+    bind_hold("code:108",
+        "Start Warp Scribe (Right Alt hold)",
+        "Stop Warp Scribe (Right Alt hold)",
         { ignore_mods = true, long_press = true, non_consuming = true })
 else
     bind_hold("code:108",
@@ -251,7 +314,7 @@ lua examples/hyprland/test_warp_scribe.lua
 Observed:
 
 ```text
-warp-scribe Hyprland snippet stub test: all 34 checks passed
+warp-scribe Hyprland snippet stub test: all 54 checks passed
 ```
 
 `test_warp_scribe.lua` loads the real snippet in a sandbox with a stub `hl`
@@ -272,7 +335,12 @@ API and virtual filesystem (never the live session). It checks:
   `ISO_Level3_Shift`, binds `ISO_Level3_Shift` with `long_press` +
   `non_consuming` + `ignore_mods` on press and release/transparent/
   ignore_mods/non_consuming on release, and one start/stop pair through the
-  marker.
+  marker;
+- mixed layouts: `us,tr` (US-leading) keeps the physical `code:108` binding
+  with `long_press` + `non_consuming` + `ignore_mods` and unbinds the stock
+  AltGr pair; `tr,us` (AltGr-leading) uses `ISO_Level3_Shift`; `us,tr` whose
+  `tr` keymap still maps Right Alt to `Alt_R` keeps the fast US press; and a
+  `main` keyboard's leading layout wins over a non-main keyboard's layout.
 
 ## Owner-assisted live check — PENDING
 

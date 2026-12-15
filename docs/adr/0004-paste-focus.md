@@ -153,10 +153,12 @@ The 15 automated tests cover:
 - foreign-toplevel state byte arrays decode `activated` (2) and ignore
   malformed trailing bytes.
 
-The full core suite (10 lib tests + audio_spool 17, history 12, import 21,
-paste_fallback 15/2 ignored, provider_batch 18, provider_live_smoke 1 ignored,
-provider_realtime 25, settings 32, usage 5) passed, and clippy passed with
-`-D warnings`.
+At T06 time the then-current core suite (10 lib tests + audio_spool 17,
+history 12, import 21, paste_fallback 15/2 ignored, provider_batch 18,
+provider_live_smoke 1 ignored, provider_realtime 25, settings 32, usage 5)
+passed, and clippy passed with `-D warnings`. That list is T06-time evidence
+only: later cards added further targets (for example inject, fcitx,
+addon_install and the session state machine) with their own evidence runs.
 
 The two ignored tests are opt-in live checks only:
 

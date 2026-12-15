@@ -37,9 +37,11 @@ The rootless route is:
   focus-token methods).
 - The app payload is `$XDG_DATA_HOME/warp-scribe/fcitx5/` (normally
   `~/.local/share/warp-scribe/fcitx5/`): the library plus
-  `warp_scribe_commit.conf`; `scripts/build-addon <bundle-root>` stages the
-  same files under `<bundle-root>/share/warp-scribe/fcitx5/` and copies
-  `LICENSE`/`NOTICE` to `<bundle-root>/share/warp-scribe/`.
+  `warp_scribe_commit.conf` (configured from the template into
+  `.build/addon/warp_scribe_commit.conf`); `scripts/build-addon
+  <bundle-root>` stages the same files under
+  `<bundle-root>/share/warp-scribe/fcitx5/` and copies `LICENSE`/`NOTICE` to
+  `<bundle-root>/share/warp-scribe/`.
 - The app's user install (a later card) copies the payload's
   `warp_scribe_commit.conf` to `$XDG_DATA_HOME/fcitx5/addon/` and leaves the
   library in `$XDG_DATA_HOME/warp-scribe/fcitx5/`. That payload directory is
@@ -112,17 +114,54 @@ and the same payload/conf layout as above. The old addon remains visible
 because `/usr/share/fcitx5/addon` and `/usr/lib/fcitx5` stay on the search
 paths. The evidence commands:
 
+Exact commands for the isolated run (safe scratch `T`, no owner writes):
+
 ```sh
 cmake -S addon -B .build/addon -DCMAKE_BUILD_TYPE=Release
 cmake --build .build/addon
 # [100%] Built target warp_scribe_commit  (libwarp_scribe_commit.so)
 
-# scratch XDG:
-#   $T/data/warp-scribe/fcitx5/libwarp_scribe_commit.so
-#   $T/data/fcitx5/addon/warp_scribe_commit.conf
-# private bus: dbus-daemon --config-file=$T/bus.conf (no service dirs)
-# fcitx5 --keep --disable notificationitem,classicui,kimpanel,wayland,... \
-#   with FCITX_ADDON_DIRS=$T/data/warp-scribe/fcitx5:/usr/lib/fcitx5
+T=$(mktemp -d /tmp/ws-t03.XXXXXX); chmod 700 "$T"
+mkdir -p "$T/home" "$T/run" "$T/config" "$T/data/fcitx5/addon" \
+         "$T/data/warp-scribe/fcitx5" "$T/cache" "$T/state"
+chmod 700 "$T/run"
+install -m 0644 .build/addon/libwarp_scribe_commit.so "$T/data/warp-scribe/fcitx5/"
+install -m 0644 .build/addon/warp_scribe_commit.conf "$T/data/fcitx5/addon/"
+cat > "$T/bus.conf" <<EOF
+<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <listen>unix:path=$T/bus</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+EOF
+dbus-daemon --config-file="$T/bus.conf" --fork --print-address --print-pid > "$T/dbus.out"
+export DBUS_SESSION_BUS_ADDRESS="$(sed -n '1p' "$T/dbus.out")"
+export HOME="$T/home" XDG_CONFIG_HOME="$T/config" XDG_DATA_HOME="$T/data" \
+       XDG_CACHE_HOME="$T/cache" XDG_STATE_HOME="$T/state" \
+       XDG_RUNTIME_DIR="$T/run" XDG_DATA_DIRS=/usr/local/share:/usr/share \
+       PATH=/usr/bin:/bin
+unset WAYLAND_DISPLAY DISPLAY XDG_SESSION_TYPE XDG_CURRENT_DESKTOP
+export FCITX_ADDON_DIRS="$XDG_DATA_HOME/warp-scribe/fcitx5:/usr/lib/fcitx5"
+/usr/bin/fcitx5 --keep --disable notificationitem,classicui,kimpanel,wayland,waylandim,xcb,xim,fcitx4frontend,ibusfrontend,mozc,pinyin,chewing,hangul,table,unicode,emoji,quickphrase,fullwidth,spell,chttrans,cloudpinyin,pinyinhelper,punctuation,clipboard,notifications,virtualkeyboard > "$T/fcitx.log" 2>&1 &
+FCITX_PID=$!
+# wait until GetAddonsV2 answers, then:
+gdbus introspect --address "$DBUS_SESSION_BUS_ADDRESS" \
+  --dest org.fcitx.Fcitx5 --object-path /warp_scribe
+gdbus introspect --address "$DBUS_SESSION_BUS_ADDRESS" \
+  --dest org.fcitx.Fcitx5 --object-path /scribe
+gdbus call --address "$DBUS_SESSION_BUS_ADDRESS" --dest org.fcitx.Fcitx5 \
+  --object-path /controller --method org.fcitx.Fcitx.Controller1.GetAddonsV2
+# Restart steps 2-4: kill $FCITX_PID and rerun fcitx5 with the same env,
+# then without FCITX_ADDON_DIRS (step 3), then with FCITX_ADDON_DIRS set to
+# only "$XDG_DATA_HOME/warp-scribe/fcitx5" (step 4).
+kill "$FCITX_PID"; kill "$(sed -n '2p' "$T/dbus.out")"
 ```
 
 Observed on the private bus (fcitx5 bus-name owner PID matched the isolated
@@ -131,11 +170,11 @@ fcitx5 PID in every positive step):
 | Step | Environment | Observation |
 |---|---|---|
 | 1 | `FCITX_ADDON_DIRS=$T/data/warp-scribe/fcitx5:/usr/lib/fcitx5` | log: `Loaded addon keyboard`, `Loaded addon dbus`, `Loaded addon warp_scribe_commit`, `Loaded addon dbusfrontend`, `Loaded addon scribe_commit`; `Service name change: org.fcitx.Fcitx5` |
-| 1 | same | `gdbus introspect ... /warp_scribe` lists `interface io.github.enginkirmaci.WarpScribe1` with `CommitString`/`SetPreedit`; `/scribe` still lists `io.github.omarchy.Scribe1` |
+| 1 | same | `gdbus introspect ... /warp_scribe` lists `interface io.github.enginkirmaci.WarpScribe1` with `CommitString`/`SetPreedit` (T03-time minimal interface; T04 added the token methods and T14 added `Version`); `/scribe` still lists `io.github.omarchy.Scribe1` |
 | 1 | same | `GetAddonsV2`: **32** addons (baseline without the user payload: 31); `warp_scribe_commit` and `scribe_commit` both present, `dbus`, `keyboard`, `dbusfrontend`, `waylandim` and all other system addons retained |
 | 1 | same | `WarpScribe1.CommitString("") -> (false,)`, `Scribe1.CommitString("") -> (false,)` with no focused context |
 | 2 | restart same environment | log again shows `Loaded addon warp_scribe_commit` and `Loaded addon scribe_commit`; both objects introspect |
-| 3 | no `FCITX_ADDON_DIRS` | user `.conf` is found (`Could not locate library libwarp_scribe_commit.so for addon warp_scribe_commit`); `/warp_scribe` is `UnknownObject`; old `/scribe` still answers; addon count 31 |
+| 3 | no `FCITX_ADDON_DIRS` (conf still present, env removed) | user `.conf` is found (`Could not locate library libwarp_scribe_commit.so for addon warp_scribe_commit`); `/warp_scribe` is `UnknownObject`; old `/scribe` still answers; addon count 31 |
 | 4 | `FCITX_ADDON_DIRS` = user payload dir only (no `/usr/lib/fcitx5`) | `Could not locate library libdbus.so for addon dbus`, `Could not locate library libimselector.so`; fcitx5 never acquires `org.fcitx.Fcitx5` (`ServiceUnknown` with no activation); `/warp_scribe` and `/scribe` are unreachable |
 
 The addon build has no root/user-system writes. A `-newer` marker check over
@@ -219,11 +258,17 @@ systemctl --user daemon-reload
 ```
 
 (Use the actual discovered unit name and remove only the Warp Scribe
-drop-in; if other drop-ins exist, keep the directory.) Next fcitx5 start:
-`/warp_scribe` is gone, the addon id is absent, and `/scribe` plus all system
-addons remain. In the isolated environment, removing the env/conf and
-restarting reproduced exactly that (step 3); restoring with
-`FCITX_ADDON_DIRS` including `/usr/lib/fcitx5` brought both back (step 2).
+drop-in; if other drop-ins exist, keep the directory.)
+
+Proof wording: isolated step 3 removed only `FCITX_ADDON_DIRS` (the user
+`.conf` was still present) and showed the observable rollback end state for
+the loader: `/warp_scribe` is `UnknownObject`, the addon id is not listed
+(addon count 31), while `/scribe` and all system addons remain. A full
+rollback additionally removes the user `.conf` and payload, so the addon
+metadata is gone too; the runtime result is the same as step 3. Step 2 showed
+that restarting fcitx5 with `FCITX_ADDON_DIRS` including `/usr/lib/fcitx5`
+reloads both the new and old addons; restoring the env/conf after a negative
+step reproduces step 1/2. The test did not restart the owner's live service.
 
 ## Administrator fallback (only with explicit owner approval)
 

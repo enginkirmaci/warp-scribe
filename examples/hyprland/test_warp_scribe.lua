@@ -221,9 +221,111 @@ local function test_altgr_variant()
     check(h.files[marker] == nil, "AltGr release removes the marker")
 end
 
+local function test_mixed_layout_leading_us()
+    -- "us,tr" with US leading: Hyprland resolves binds against the leading
+    -- layout, so the snippet must keep the physical code:108 binding instead
+    -- of dropping it for ISO_Level3_Shift. The press still carries
+    -- long_press/non_consuming so AltGr combinations in the tr layout type.
+    local h = new_harness({
+        cli = "/opt/warp scribe/warp-scribe-cli",
+        devices = {
+            { type = "keyboard", layout = "us,tr", variant = "" },
+        },
+        keymap_output = "key <RALT> { [ ISO_Level3_Shift ] };",
+    })
+    check(#h.popen == 1 and h.popen[1]:find("xkbcli compile-keymap --layout tr", 1, true) ~= nil,
+        "mixed us,tr asks xkbcli about the non-leading tr layout")
+    check(deep_equal(h.unbinds, { "ALT + Alt_R", "code:108", "ISO_Level3_Shift" }),
+        "mixed us,tr removes stock pair, code:108 and stock AltGr bind")
+    check(#h.binds == 2, "mixed us,tr registers exactly two binds")
+    local press, release = find_bind(h, 1), find_bind(h, 2)
+    check(press.key == "code:108" and release.key == "code:108",
+        "mixed us,tr with US leading keeps the code:108 binding")
+    check(press.opts.ignore_mods == true and press.opts.long_press == true
+        and press.opts.non_consuming == true,
+        "mixed press is long_press/non_consuming so tr AltGr combos still type")
+    check(release.opts.release == true and release.opts.transparent == true
+        and release.opts.ignore_mods == true and release.opts.non_consuming == true
+        and release.opts.long_press == nil,
+        "mixed release has release/transparent/ignore_mods/non_consuming and no long_press")
+
+    local marker = "/run/user/1000/hypr/instance/warp-scribe-held-code_108"
+    press.callback()
+    check(#h.execs == 1 and h.execs[1] == "'/opt/warp scribe/warp-scribe-cli' start",
+        "mixed us,tr press starts once")
+    check(h.files[marker] ~= nil, "mixed us,tr press writes the hold marker")
+    release.callback()
+    check(#h.execs == 2 and h.execs[2] == "'/opt/warp scribe/warp-scribe-cli' stop",
+        "mixed us,tr release stops once")
+    check(h.files[marker] == nil, "mixed us,tr release removes the marker")
+end
+
+local function test_mixed_layout_leading_altgr()
+    -- "tr,us" with AltGr leading: the AltGr branch is correct, and the
+    -- leading layout is what decides it.
+    local h = new_harness({
+        cli = "/opt/warp scribe/warp-scribe-cli",
+        devices = {
+            { type = "keyboard", layout = "tr,us", variant = "" },
+        },
+        keymap_output = "key <RALT> { [ ISO_Level3_Shift ] };",
+    })
+    check(#h.popen == 1 and h.popen[1]:find("xkbcli compile-keymap --layout tr", 1, true) ~= nil,
+        "mixed tr,us asks xkbcli about the leading tr layout")
+    check(deep_equal(h.unbinds, { "ALT + Alt_R", "code:108", "ISO_Level3_Shift" }),
+        "mixed tr,us unbinds stock pair, code:108 and stock AltGr bind")
+    local press, release = find_bind(h, 1), find_bind(h, 2)
+    check(press.key == "ISO_Level3_Shift" and release.key == "ISO_Level3_Shift",
+        "mixed tr,us with AltGr leading binds ISO_Level3_Shift")
+    check(press.opts.long_press == true and press.opts.non_consuming == true,
+        "mixed tr,us AltGr press stays long_press/non_consuming")
+end
+
+local function test_mixed_layout_without_altgr_uses_us_branch()
+    -- A second non-US layout that still maps Right Alt to Alt_R must not
+    -- select the mixed or AltGr branch.
+    local h = new_harness({
+        cli = "/opt/warp scribe/warp-scribe-cli",
+        devices = {
+            { type = "keyboard", layout = "us,tr", variant = "" },
+        },
+        keymap_output = "key <RALT> { [ Alt_R ] };",
+    })
+    check(#h.popen == 1 and h.popen[1]:find("--layout tr", 1, true) ~= nil,
+        "us,tr without AltGr still asks xkbcli about tr")
+    check(deep_equal(h.unbinds, { "ALT + Alt_R", "code:108" }),
+        "us,tr without AltGr unbinds only the stock pair and code:108")
+    local press = find_bind(h, 1)
+    check(press.key == "code:108" and press.opts.long_press ~= true
+        and press.opts.non_consuming ~= true,
+        "us,tr without AltGr keeps the fast consuming US press")
+end
+
+local function test_multiple_keyboards_prefer_main_leading_layout()
+    local h = new_harness({
+        cli = "/opt/warp scribe/warp-scribe-cli",
+        devices = {
+            { type = "keyboard", layout = "us,tr", variant = "" },
+            { type = "keyboard", layout = "tr,us", variant = "", main = true },
+        },
+        keymap_output = "key <RALT> { [ ISO_Level3_Shift ] };",
+    })
+    check(#h.popen == 1 and h.popen[1]:find("--layout tr", 1, true) ~= nil,
+        "main keyboard leading layout decides xkbcli lookup")
+    check(deep_equal(h.unbinds, { "ALT + Alt_R", "code:108", "ISO_Level3_Shift" }),
+        "main keyboard with AltGr leading uses the AltGr branch")
+    local press = find_bind(h, 1)
+    check(press.key == "ISO_Level3_Shift",
+        "main keyboard tr,us binds ISO_Level3_Shift")
+end
+
 test_us_variant()
 test_reload_mid_hold()
 test_altgr_variant()
+test_mixed_layout_leading_us()
+test_mixed_layout_leading_altgr()
+test_mixed_layout_without_altgr_uses_us_branch()
+test_multiple_keyboards_prefer_main_leading_layout()
 
 if failures > 0 then
     io.stderr:write(failures .. " failure(s) out of " .. checks .. " checks\n")

@@ -35,37 +35,58 @@ local function split_commas(value)
     return out
 end
 
--- Whether Right Alt types characters as AltGr on any keyboard layout
--- currently configured in Hyprland. XKB says so through xkbcli; the device
--- list comes from the native Lua API, not IPC. Only layout names that XKB
--- could know reach the command line.
-local function right_alt_is_altgr()
-    if type(hl.get_devices) ~= "function" then
-        return false
-    end
-    local commands, seen = {}, {}
+-- Layout detection. Hyprland resolves a keysym bind against the leading
+-- layout, while Omarchy's stock helper binds ISO_Level3_Shift whenever any
+-- configured layout maps Right Alt to AltGr. Collect every configured
+-- keyboard layout, but choose the branch from the leading layout:
+--   "altgr": the leading layout maps Right Alt to ISO_Level3_Shift;
+--   "mixed": the leading layout is not AltGr, another layout is;
+--   "us":    no configured layout maps Right Alt to AltGr.
+-- The mixed branch keeps the physical code:108 binding with long_press and
+-- non_consuming so the leading layout still gets Right Alt and a quick AltGr
+-- combination in another layout still types. XKB answers through xkbcli; the
+-- device list is native Lua (no IPC).
+local function configured_layouts()
+    local all, seen = {}, {}
+    local leading, fallback
     for _, device in ipairs(hl.get_devices()) do
         if device.type == "keyboard" and device.layout and device.layout ~= "" then
             local layouts = split_commas(device.layout)
             local variants = split_commas(device.variant)
             for i, layout in ipairs(layouts) do
                 local variant = variants[i] or ""
-                local key = layout .. "\0" .. variant
-                if not seen[key]
-                    and not (layout == "us" and variant == "")
-                    and layout:match("^[%w_]+$")
-                    and variant:match("^[%w_-]*$") then
-                    seen[key] = true
-                    commands[#commands + 1] = "xkbcli compile-keymap --layout " .. layout
-                        .. " --variant '" .. variant .. "' </dev/null 2>/dev/null"
+                if layout ~= "" then
+                    local key = layout .. "\0" .. variant
+                    if not seen[key] then
+                        seen[key] = true
+                        all[#all + 1] = { layout, variant }
+                    end
+                end
+            end
+            local first_layout = layouts[1] or ""
+            local first_variant = variants[1] or ""
+            if first_layout ~= "" then
+                if device.main and not leading then
+                    leading = { first_layout, first_variant }
+                elseif not fallback then
+                    fallback = { first_layout, first_variant }
                 end
             end
         end
     end
-    if #commands == 0 then
+    return leading or fallback, all
+end
+
+local function layout_is_altgr(layout, variant)
+    if layout == "us" and variant == "" then
         return false
     end
-    local pipe = io.popen(table.concat(commands, "; "), "r")
+    if not (layout:match("^[%w_]+$") and variant:match("^[%w_-]*$")) then
+        return false
+    end
+    local pipe = io.popen(
+        "xkbcli compile-keymap --layout " .. layout .. " --variant '" .. variant
+            .. "' </dev/null 2>/dev/null", "r")
     local keymaps = pipe and pipe:read("*a") or ""
     if pipe then
         pipe:close()
@@ -73,11 +94,47 @@ local function right_alt_is_altgr()
     return keymaps:find("key <RALT>%s*{[^}]*ISO_Level3_Shift") ~= nil
 end
 
--- Set this to true/false to force a variant (for testing); nil detects it.
+local function right_alt_mode()
+    if type(hl.get_devices) ~= "function" then
+        return "us"
+    end
+    local leading, all = configured_layouts()
+    if not leading then
+        return "us"
+    end
+    local cache = {}
+    local function check(layout, variant)
+        local key = layout .. "\0" .. variant
+        if cache[key] == nil then
+            cache[key] = layout_is_altgr(layout, variant)
+        end
+        return cache[key]
+    end
+    local leading_altgr = check(leading[1], leading[2])
+    local any_altgr = leading_altgr
+    for _, entry in ipairs(all) do
+        if check(entry[1], entry[2]) then
+            any_altgr = true
+        end
+    end
+    if leading_altgr then
+        return "altgr"
+    end
+    if any_altgr then
+        return "mixed"
+    end
+    return "us"
+end
+
+-- Set force_altgr to true/false to force the AltGr/US branch; nil detects it.
 local force_altgr = nil
-local altgr = force_altgr
-if altgr == nil then
-    altgr = right_alt_is_altgr()
+local alt_mode
+if force_altgr == true then
+    alt_mode = "altgr"
+elseif force_altgr == false then
+    alt_mode = "us"
+else
+    alt_mode = right_alt_mode()
 end
 
 local function runtime_dir()
@@ -160,7 +217,7 @@ hl.unbind("code:108")
 -- some keyboards; see Omarchy issue #21787). A keycode bind on the physical
 -- Right Alt key (XKB keycode 108 / evdev code 100) matches reliably on the US
 -- layout and still works when other modifiers are held.
-if altgr then
+if alt_mode == "altgr" then
     -- AltGr layouts: Right Alt types characters. The stock AltGr dictation
     -- pair is also removed; pressing and holding Right Alt alone past the
     -- repeat delay starts, and the press is non-consuming so AltGr+2 still
@@ -169,6 +226,17 @@ if altgr then
     bind_hold("ISO_Level3_Shift",
         "Start Warp Scribe (AltGr hold)",
         "Stop Warp Scribe (AltGr hold)",
+        { ignore_mods = true, long_press = true, non_consuming = true })
+elseif alt_mode == "mixed" then
+    -- Leading layout is not AltGr, but another configured layout is. Bind the
+    -- physical Right Alt key (Hyprland matches keysym binds against the
+    -- leading layout) with long_press + non_consuming so AltGr combinations
+    -- in the other layout still type. Remove the stock ISO_Level3_Shift pair
+    -- that Omarchy bound because one of the layouts was AltGr.
+    hl.unbind("ISO_Level3_Shift")
+    bind_hold("code:108",
+        "Start Warp Scribe (Right Alt hold)",
+        "Stop Warp Scribe (Right Alt hold)",
         { ignore_mods = true, long_press = true, non_consuming = true })
 else
     bind_hold("code:108",

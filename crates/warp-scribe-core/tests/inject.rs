@@ -273,6 +273,16 @@ impl Notifier for FakeNotify {
     }
 }
 
+/// Implements only the required `copy` method so `paste` uses the trait's
+/// default refusal (the T06 clipboard-only route).
+struct CopyOnlyPasteSink;
+
+impl PasteSink for CopyOnlyPasteSink {
+    async fn copy(&self, _text: &str) -> Result<(), InjectError> {
+        Ok(())
+    }
+}
+
 fn settings(mode: InjectMode) -> InjectSettings {
     InjectSettings {
         mode,
@@ -859,6 +869,104 @@ async fn stop_after_a_lost_live_session_does_not_copy_twice() {
 }
 
 #[tokio::test]
+async fn post_loss_commits_are_included_in_the_final_copy_on_stop() {
+    let addon = FakeAddon::new(Some("t1"));
+    let window = external_window();
+    let paste = Arc::new(FakePaste::default());
+    let notify = Arc::new(FakeNotify::default());
+    let mut router = Router::new(
+        addon.clone(),
+        window.clone(),
+        paste.clone(),
+        notify.clone(),
+        settings(InjectMode::Live),
+    );
+
+    router.start(DictationVerb::Toggle).await.unwrap();
+    router.commit("committed").await.unwrap();
+    // Focus moves away: this commit is the first uncommitted remainder, and
+    // live_lost immediately copies it.
+    window.set("win-2", "firefox");
+    router.commit("lost").await.unwrap();
+    assert_eq!(paste.copied(), vec![" lost"]);
+
+    // Two more commits arrive after live loss; they are appended to pending.
+    router.commit("after-one").await.unwrap();
+    router.commit("after-two").await.unwrap();
+    assert_eq!(
+        router.pending(),
+        " lost after-one after-two",
+        "all post-loss text stays pending"
+    );
+
+    // Stop must copy the complete pending text, not only the first remainder.
+    assert_eq!(router.stop().await.unwrap(), StopOutcome::Copied);
+    assert_eq!(
+        paste.copied(),
+        vec![" lost", " lost after-one after-two"],
+        "the final clipboard copy includes post-loss commits"
+    );
+    assert!(paste.pasted().is_empty());
+    assert_eq!(
+        addon.calls(),
+        vec![
+            "focus_token".to_string(),
+            "commit:t1:committed".to_string(),
+            "preedit:t1:".to_string(),
+        ],
+        "no post-loss text is committed to the addon and nothing is pasted"
+    );
+    assert!(
+        notify.messages()[0].contains("focus_lost")
+            && !notify.messages()[0].contains("after-one")
+            && !notify.messages()[0].contains("after-two")
+    );
+    // A second stop does not copy again.
+    assert_eq!(router.stop().await.unwrap(), StopOutcome::Nothing);
+    assert_eq!(paste.copied(), vec![" lost", " lost after-one after-two"]);
+}
+
+#[tokio::test]
+async fn post_loss_commit_is_included_in_the_final_copy_on_abort() {
+    let addon = FakeAddon::new(Some("t1"));
+    let window = external_window();
+    let paste = Arc::new(FakePaste::default());
+    let notify = Arc::new(FakeNotify::default());
+    let mut router = Router::new(
+        addon.clone(),
+        window.clone(),
+        paste.clone(),
+        notify.clone(),
+        settings(InjectMode::Live),
+    );
+
+    router.start(DictationVerb::Toggle).await.unwrap();
+    window.set("win-2", "firefox");
+    router.commit("lost").await.unwrap();
+    assert_eq!(paste.copied(), vec!["lost"]);
+    router.commit("after").await.unwrap();
+
+    router.abort().await.unwrap();
+    assert_eq!(
+        paste.copied(),
+        vec!["lost", "lost after"],
+        "abort copies the pending text appended after live loss"
+    );
+    assert!(paste.pasted().is_empty());
+    assert_eq!(
+        addon.calls(),
+        vec!["focus_token".to_string(), "preedit:t1:".to_string()]
+    );
+    assert!(
+        notify
+            .messages()
+            .iter()
+            .all(|message| !message.contains("after"))
+    );
+    assert_eq!(router.stop().await.unwrap(), StopOutcome::Nothing);
+}
+
+#[tokio::test]
 async fn focus_loss_notification_never_contains_the_transcript() {
     let addon = FakeAddon::new(Some("t1"));
     let window = external_window();
@@ -1030,6 +1138,26 @@ fn default_route_is_clipboard_only_and_paste_is_never_enabled() {
         .unwrap_err();
     assert_eq!(error.status(), Status::PasteFailed);
     assert_eq!(error.status().as_str(), "paste_failed");
+}
+
+#[tokio::test]
+async fn default_paste_sink_paste_refuses_with_paste_failed() {
+    // The trait's default `paste` must refuse without any synthetic key path.
+    let sink = CopyOnlyPasteSink;
+    let error = sink.paste("must not be pasted").await.unwrap_err();
+    assert!(
+        matches!(error, InjectError::Paste(_)),
+        "default paste must return PasteError: {error:?}"
+    );
+    assert_eq!(error.status(), Status::PasteFailed);
+    assert_eq!(error.status().as_str(), "paste_failed");
+    assert!(error.to_string().contains("clipboard-only"));
+
+    // WaylandClipboard inherits the same default refusal.
+    let clipboard = WaylandClipboard::new(ClipboardMode::Keep, Duration::ZERO);
+    let error = clipboard.paste("also refused").await.unwrap_err();
+    assert!(matches!(error, InjectError::Paste(_)));
+    assert_eq!(error.status(), Status::PasteFailed);
 }
 
 #[test]
