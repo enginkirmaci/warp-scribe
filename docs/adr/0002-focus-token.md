@@ -18,6 +18,7 @@ The new addon keeps the old addon's unguarded methods for compatibility
 
 | Method | Signature | Meaning |
 |---|---|---|
+| `Version` | `() -> s` | Addon version; configured from the app version (`../version.toml`, or an explicit `-DWARP_SCRIBE_VERSION` override), not a hard-coded old version. Added in T14 as the availability/identity probe. |
 | `GetFocusToken` | `() -> s` | Opaque token for the focused input context; empty string when no context has focus. |
 | `SetPreeditFor` | `(s token, s text) -> b` | If and only if `token` is the current focus-session token: set/replace **Warp Scribe's own** preedit on that context. Empty text clears it. |
 | `CommitStringFor` | `(s token, s text) -> b` | If and only if `token` is current: clear Warp Scribe's preedit on that context, then insert `text` once. Empty text clears/no-ops and returns true. |
@@ -51,6 +52,8 @@ headers, so the rules are unit-tested against a fake context.
 - Token strings are opaque capability handles for this local API, not a
   secret. They contain no pointer values or client data; only a sequence
   number.
+- `Version` and `GetFocusToken` are safe probes: neither mutates client state;
+  an empty token means no focused input context.
 
 ### Preedit and commit rules
 
@@ -90,6 +93,27 @@ methods. The old `/scribe` object is untouched and still answers
 - `addon/tests/test_focus_tokens.cpp` — fake-context unit test.
 - `addon/tests/test_addon_dbus.py` — isolated D-Bus contract test.
 - `addon/tests/CMakeLists.txt` — CTest registration.
+
+## T14 production addendum
+
+- `addon/CMakeLists.txt` derives `project(... VERSION ...)` and
+  `WARP_SCRIBE_ADDON_VERSION` from `../version.toml` (or an explicit
+  `-DWARP_SCRIBE_VERSION=x.y.z` override) and configures
+  `warp_scribe_commit.conf` from the template in the build directory; no
+  hard-coded addon version remains. `check_conf_version.cmake` verifies the
+  configured conf matches the app version and still names
+  `libwarp_scribe_commit`.
+- Default `cmake --install` stages the app payload layout
+  `share/warp-scribe/{fcitx5/libwarp_scribe_commit.so,fcitx5/warp_scribe_commit.conf,LICENSE,NOTICE}`;
+  the system fcitx5 directories are used only with the explicit
+  `WARP_SCRIBE_ADDON_SYSTEM_INSTALL=ON` administrator fallback.
+- `scripts/build-addon <bundle-root>` builds the addon target and stages the
+  same payload under `<bundle-root>/share/warp-scribe/`. `app.toml`'s
+  `linux_extra_build` declaration is lead-owned (not edited by this agent).
+- Rebuilt with fcitx5 5.1.24 headers; `ctest` passes 3/3
+  (`addon_focus_tokens`, `addon_conf_version`, `addon_dbus_fake_service`,
+  the last now also checking `Version` equals the app-derived conf version).
+  `ldd` shows only Fcitx5Core/Utils/Config — no GPUI or Rust link.
 
 ## Automated evidence
 

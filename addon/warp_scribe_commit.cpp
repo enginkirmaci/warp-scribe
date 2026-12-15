@@ -37,6 +37,10 @@ FCITX_DEFINE_LOG_CATEGORY(warpScribeCommitLog, "warp_scribe_commit");
 constexpr char kObjectPath[] = "/warp_scribe";
 constexpr char kInterface[] = "io.github.enginkirmaci.WarpScribe1";
 
+#ifndef WARP_SCRIBE_ADDON_VERSION
+#define WARP_SCRIBE_ADDON_VERSION "0.0.0-dev"
+#endif
+
 } // namespace
 
 class WarpScribeCommitModule;
@@ -46,6 +50,7 @@ public:
     explicit WarpScribeCommitService(WarpScribeCommitModule *module)
         : module_(module) {}
 
+    std::string version();
     std::string getFocusToken();
     bool setPreeditFor(const std::string &token, const std::string &text);
     bool commitStringFor(const std::string &token, const std::string &text);
@@ -55,6 +60,7 @@ public:
 private:
     WarpScribeCommitModule *module_;
 
+    FCITX_OBJECT_VTABLE_METHOD(version, "Version", "", "s");
     FCITX_OBJECT_VTABLE_METHOD(getFocusToken, "GetFocusToken", "", "s");
     FCITX_OBJECT_VTABLE_METHOD(setPreeditFor, "SetPreeditFor", "ss", "b");
     FCITX_OBJECT_VTABLE_METHOD(commitStringFor, "CommitStringFor", "ss", "b");
@@ -66,6 +72,7 @@ class WarpScribeCommitModule : public AddonInstance {
 public:
     explicit WarpScribeCommitModule(Instance *instance);
 
+    std::string version();
     std::string getFocusToken();
     bool setPreeditFor(const std::string &token, const std::string &text);
     bool commitStringFor(const std::string &token, const std::string &text);
@@ -126,12 +133,17 @@ WarpScribeCommitModule::WarpScribeCommitModule(Instance *instance)
             });
 
     WARP_SCRIBE_COMMIT_DEBUG() << "exported " << kInterface << " at "
-                              << kObjectPath;
+                              << kObjectPath << " version "
+                              << WARP_SCRIBE_ADDON_VERSION;
 }
 
 InputContext *WarpScribeCommitModule::focusedInputContext() const {
     InputContext *ic = instance_->mostRecentInputContext();
     return (ic && ic->hasFocus()) ? ic : nullptr;
+}
+
+std::string WarpScribeCommitModule::version() {
+    return WARP_SCRIBE_ADDON_VERSION;
 }
 
 std::string WarpScribeCommitModule::getFocusToken() {
@@ -271,6 +283,10 @@ void WarpScribeCommitModule::clearPreedit() {
     ic->updatePreedit();
     ic->updateUserInterface(UserInterfaceComponent::InputPanel);
     preeditIc_.unwatch();
+}
+
+std::string WarpScribeCommitService::version() {
+    return module_->version();
 }
 
 std::string WarpScribeCommitService::getFocusToken() {

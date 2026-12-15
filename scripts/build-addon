@@ -18,12 +18,25 @@ app_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 build_dir=${WARP_SCRIBE_ADDON_BUILD_DIR:-"$app_dir/.build/addon"}
 payload="$bundle_root/share/warp-scribe"
 
+# The addon version is derived from the app version at configure time; refuse
+# to stage a payload whose configured metadata is missing.
+version_file="$app_dir/version.toml"
+if [ ! -r "$version_file" ]; then
+    echo "scripts/build-addon: cannot read $version_file" >&2
+    exit 1
+fi
+
 cmake -S "$app_dir/addon" -B "$build_dir" -DCMAKE_BUILD_TYPE=Release
-cmake --build "$build_dir" --parallel
+cmake --build "$build_dir" --parallel --target warp_scribe_commit
+
+if [ ! -f "$build_dir/warp_scribe_commit.conf" ]; then
+    echo "scripts/build-addon: configured addon conf missing from $build_dir" >&2
+    exit 1
+fi
 
 install -d "$payload/fcitx5"
 install -m 0644 "$build_dir/libwarp_scribe_commit.so" "$payload/fcitx5/libwarp_scribe_commit.so"
-install -m 0644 "$app_dir/addon/warp_scribe_commit.conf" "$payload/fcitx5/warp_scribe_commit.conf"
+install -m 0644 "$build_dir/warp_scribe_commit.conf" "$payload/fcitx5/warp_scribe_commit.conf"
 install -m 0644 "$app_dir/LICENSE" "$payload/LICENSE"
 install -m 0644 "$app_dir/NOTICE" "$payload/NOTICE"
 

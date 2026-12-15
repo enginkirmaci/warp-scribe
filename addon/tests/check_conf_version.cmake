@@ -1,0 +1,20 @@
+# Verify the configured addon metadata carries the app version (not a
+# hard-coded/stale version or an unsubstituted template placeholder).
+
+if(NOT DEFINED CONF OR NOT EXISTS "${CONF}")
+    message(FATAL_ERROR "configured addon conf not found: ${CONF}")
+endif()
+if(NOT DEFINED EXPECTED OR EXPECTED STREQUAL "")
+    message(FATAL_ERROR "expected addon version is empty")
+endif()
+file(READ "${CONF}" conf_text)
+if(conf_text MATCHES "@WARP_SCRIBE_VERSION@")
+    message(FATAL_ERROR "addon conf still contains the version placeholder")
+endif()
+if(NOT conf_text MATCHES "Version=${EXPECTED}\n")
+    message(FATAL_ERROR "addon conf Version does not match app version ${EXPECTED}")
+endif()
+if(NOT conf_text MATCHES "Library=libwarp_scribe_commit\n")
+    message(FATAL_ERROR "addon conf Library name is not libwarp_scribe_commit")
+endif()
+message(STATUS "addon conf version matches app version ${EXPECTED}")

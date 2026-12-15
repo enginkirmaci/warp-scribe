@@ -13,6 +13,7 @@
 # Exit codes: 0 pass, 1 failure, 77 prerequisites missing (CTest SKIP).
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -45,6 +46,24 @@ def main():
         skip("fcitx5 or dbus-daemon not installed")
     fcitx5 = os.path.abspath(fcitx5)
     dbus_daemon = os.path.abspath(dbus_daemon)
+
+    # The compiled-in system addon directory differs between distributions
+    # (/usr/lib/fcitx5 on Arch, /usr/lib/<triplet>/fcitx5 on Debian). Keep it
+    # in the loader path while replacing nothing else.
+    system_addon_dir = None
+    candidates = [
+        os.environ.get("WARP_SCRIBE_SYSTEM_ADDON_DIR"),
+        "/usr/lib/fcitx5",
+        "/usr/lib/x86_64-linux-gnu/fcitx5",
+        "/usr/lib/aarch64-linux-gnu/fcitx5",
+        "/usr/lib64/fcitx5",
+    ]
+    for candidate in candidates:
+        if candidate and os.path.isfile(os.path.join(candidate, "libdbus.so")):
+            system_addon_dir = candidate
+            break
+    if system_addon_dir is None:
+        skip("system fcitx5 addon directory with libdbus.so not found")
 
     tmp = tempfile.mkdtemp(prefix="ws-addon-test.")
     os.chmod(tmp, 0o700)
@@ -93,7 +112,7 @@ def main():
             "XDG_RUNTIME_DIR": os.path.join(tmp, "run"),
             "XDG_DATA_DIRS": "/usr/local/share:/usr/share",
             "DBUS_SESSION_BUS_ADDRESS": address,
-            "FCITX_ADDON_DIRS": os.path.join(tmp, "data/warp-scribe/fcitx5") + ":/usr/lib/fcitx5",
+            "FCITX_ADDON_DIRS": os.path.join(tmp, "data/warp-scribe/fcitx5") + ":" + system_addon_dir,
             "PATH": "/usr/bin:/bin",
         }
         log_path = os.path.join(tmp, "fcitx.log")
@@ -221,10 +240,18 @@ def main():
         # Interface discovery: new and old addons are both exported.
         new_xml = str(call("/warp_scribe", "org.freedesktop.DBus.Introspectable", "Introspect"))
         old_xml = str(call("/scribe", "org.freedesktop.DBus.Introspectable", "Introspect"))
-        for method in ("GetFocusToken", "SetPreeditFor", "CommitStringFor", "CommitString", "SetPreedit"):
+        for method in ("Version", "GetFocusToken", "SetPreeditFor", "CommitStringFor",
+                       "CommitString", "SetPreedit"):
             check(method in new_xml, f"/warp_scribe exports {method}")
         check("io.github.enginkirmaci.WarpScribe1" in new_xml, "new interface name is unique")
         check("io.github.omarchy.Scribe1" in old_xml, "old addon interface still answers")
+        with open(conf, encoding="utf-8") as handle:
+            version_match = re.search(r"^Version=(\S+)$", handle.read(), re.MULTILINE)
+        check(version_match is not None, "addon conf has a Version metadata entry")
+        expected_version = version_match.group(1) if version_match else ""
+        reported_version = str(addon("Version"))
+        check(reported_version != "" and reported_version == expected_version,
+              "D-Bus Version matches the app-derived conf version")
 
         # No focused input context: empty token, checked methods return false and
         # produce no client signal.
