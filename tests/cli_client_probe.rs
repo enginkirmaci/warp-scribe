@@ -318,12 +318,25 @@ fn lifecycle_commands_work_and_quit_goes_through_the_core_graceful_path() {
     assert!(!running.paths.ipc_token_file.exists());
     // The lock file stays as a diagnostic, but the operating-system lock is
     // released by the graceful quit and can be acquired again.
-    assert!(
-        warp_scribe_core::instance::InstanceLock::acquire(&running.paths.instance_lock_file)
+    // Other tests in this binary spawn short-lived child processes; a fork
+    // that lands while the lock file is open can briefly inherit its
+    // close-on-exec descriptor. Retry for a moment rather than racing that
+    // unrelated child, while still failing if the lock is genuinely stuck.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match warp_scribe_core::instance::InstanceLock::acquire(&running.paths.instance_lock_file)
             .expect("lock check")
-            .is_some(),
-        "quit must release the instance lock"
-    );
+        {
+            Some(lock) => {
+                drop(lock);
+                break;
+            }
+            None if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            None => panic!("quit must release the instance lock"),
+        }
+    }
 
     // With the endpoint gone the same hold command no longer launches or
     // touches anything.
