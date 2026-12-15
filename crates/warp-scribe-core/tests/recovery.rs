@@ -428,7 +428,7 @@ async fn failed_insertion_keeps_wav_and_marker_and_never_pastes_twice() {
     assert_eq!(result.text, SENTINEL);
     let message = result.error.as_deref().unwrap();
     assert!(
-        message.contains("the text is saved in history"),
+        message.contains("the transcript is recorded in history when history is enabled"),
         "{message}"
     );
     assert!(!message.contains(SENTINEL), "{message}");

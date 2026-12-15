@@ -1455,7 +1455,7 @@ async fn retry_last_keeps_the_take_when_recovered_delivery_fails() {
             .error
             .as_deref()
             .unwrap()
-            .contains("the text is saved in history")
+            .contains("the transcript is recorded in history when history is enabled")
     );
     let second = session.retry_last().await;
     assert_eq!(second.action, RetryAction::NoTake);

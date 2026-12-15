@@ -195,12 +195,13 @@ impl RetryResult {
                 format!("Retried {name}: no speech was detected; the take was removed.")
             }
             RetryAction::Pasted => format!(
-                "Retried {name}: pasted {} characters; the text is in history (finished marker {transcript}).",
+                "Retried {name}: pasted {} characters; the text is recorded in history when \
+                 history is enabled (finished marker {transcript}).",
                 self.text.chars().count()
             ),
             RetryAction::Copied => format!(
                 "Retried {name}: insertion was unavailable, so the text is on the clipboard and \
-                 in history (finished marker {transcript})."
+                 is recorded in history when history is enabled (finished marker {transcript})."
             ),
             RetryAction::Failed => format!(
                 "Cannot retry {name}: {}",
@@ -347,7 +348,8 @@ pub async fn retry_last_with_backend<B: RetryBackend>(
         Err(delivery_error) => (
             RetryAction::Failed,
             Some(format!(
-                "cannot paste the transcript: {delivery_error}; the text is saved in history"
+                "cannot paste the transcript: {delivery_error}; the transcript is recorded in \
+                 history when history is enabled"
             )),
         ),
     };

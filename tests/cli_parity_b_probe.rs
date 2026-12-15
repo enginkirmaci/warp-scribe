@@ -660,7 +660,7 @@ fn retry_last_quiet_no_take_success_needs_no_key_and_never_prints_a_transcript()
     let text = stdout(&output);
     assert!(
         text.contains(
-            "Retried failed-take.wav: pasted 39 characters; the text is in history (finished marker /tmp/failed-take.txt)."
+            "Retried failed-take.wav: pasted 39 characters; the text is recorded in history when history is enabled (finished marker /tmp/failed-take.txt)."
         ),
         "{text}"
     );
@@ -687,7 +687,7 @@ fn retry_last_quiet_no_take_success_needs_no_key_and_never_prints_a_transcript()
     assert!(text.contains("insertion was unavailable"), "{text}");
     assert!(
         text.contains(
-            "the text is on the clipboard and in history (finished marker /tmp/failed-take.txt)"
+            "the text is on the clipboard and is recorded in history when history is enabled (finished marker /tmp/failed-take.txt)"
         ),
         "{text}"
     );

@@ -940,7 +940,8 @@ fn failed_retry_with_text_records_history_and_usage_exactly_once() {
         take: Some(take.clone()),
         transcript: Some(take.with_extension("txt")),
         error: Some(
-            "cannot paste the transcript: no focus; the text is saved in history".to_string(),
+            "cannot paste the transcript: no focus; the transcript is recorded in history when history is enabled"
+                .to_string(),
         ),
         model: Some("scribe_v3".to_string()),
         duration: Duration::from_millis(700),
@@ -952,7 +953,7 @@ fn failed_retry_with_text_records_history_and_usage_exactly_once() {
             .error
             .as_deref()
             .unwrap()
-            .contains("the text is saved in history")
+            .contains("the transcript is recorded in history when history is enabled")
     );
     assert!(
         !failed
