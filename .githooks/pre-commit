@@ -1,0 +1,25 @@
+#!/bin/sh
+# Bump the app's PATCH version and stage the manifests and lockfile, so every
+# commit carries the version it ships. scripts/version.py owns the edit;
+# WARP_VERSION_SKIP=1 opts out for amends, rebases and emergencies.
+
+set -eu
+
+if [ "${WARP_VERSION_SKIP:-0}" = "1" ]; then
+    exit 0
+fi
+
+root=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
+
+py=""
+if command -v python3 >/dev/null 2>&1; then
+    py=python3
+elif command -v python >/dev/null 2>&1; then
+    py=python
+fi
+if [ -z "$py" ]; then
+    echo "version: python3 is required to bump the app version" >&2
+    exit 1
+fi
+
+exec "$py" "$root/scripts/version.py" pre-commit

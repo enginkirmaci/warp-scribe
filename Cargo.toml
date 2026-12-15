@@ -1,0 +1,63 @@
+# warp-scribe — tray-first dictation app over the headless core crate.
+#
+# Both binaries come from cargo's defaults: src/main.rs builds `warp-scribe`
+# (the GPUI host) and src/bin/warp-scribe-cli.rs builds `warp-scribe-cli`
+# (the console client). The CLI depends on warp-scribe-core, not on the GPUI
+# application library.
+
+[package]
+name = "warp-scribe"
+version = "0.1.1"
+edition = "2024"
+description = "Warp Scribe — live dictation at the cursor with ElevenLabs Scribe"
+license = "MIT"
+repository = "https://github.com/enginkirmaci/warp-scribe"
+publish = false
+default-run = "warp-scribe"
+
+[dependencies]
+warp-scribe-core = { path = "crates/warp-scribe-core" }
+
+# kit line: pinned by tag, patched to kits/ by warp-suite's local build
+warpui-kit-core = { git = "https://github.com/enginkirmaci/warp-suite", tag = "kits-v0.2.189", package = "warpui-kit-core" }
+warpui-kit-platform = { git = "https://github.com/enginkirmaci/warp-suite", tag = "kits-v0.2.189", package = "warpui-kit-platform" }
+
+# the gpui stack, pinned here because the app builds standalone
+gpui = { package = "gpui-pre", version = "=0.3.11" }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.11", features = ["wayland", "x11"] }
+gpui-kit = "0.9"
+
+# tray and application plumbing
+ksni = "0.3"
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "time", "sync", "macros"] }
+tracing = "0.1"
+tracing-appender = "0.2"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+# debug-embed: embed assets at compile time in debug builds too, so the app
+# does not depend on the process working directory to find its icons
+rust-embed = { version = "8", features = ["debug-embed"] }
+
+[dev-dependencies]
+# headless UI probes (tests/); feature-unifies with the normal gpui-kit dep
+# only under `cargo test`
+gpui-kit = { version = "0.9", features = ["test-support"] }
+tempfile = "3"
+
+[build-dependencies]
+warpui-kit-build = { git = "https://github.com/enginkirmaci/warp-suite", tag = "kits-v0.2.189", package = "warpui-kit-build" }
+
+# Dev/test profile: line tables only, matching warp-suite's root profile so the
+# linked build shares artifacts instead of compiling the graph twice.
+[profile.dev]
+debug = "line-tables-only"
+
+# Release profile shared with the suite: thin LTO, one codegen unit, no
+# symbol table.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

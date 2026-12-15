@@ -1,0 +1,45 @@
+# warp-scribe-core — the headless dictation core. No GPUI, no window types.
+
+[package]
+name = "warp-scribe-core"
+version = "0.1.1"
+edition = "2024"
+description = "Headless dictation core for Warp Scribe — settings, capture, provider and input routing"
+license = "MIT"
+repository = "https://github.com/enginkirmaci/warp-scribe"
+publish = false
+
+[dependencies]
+# kit plumbing only; the io/config halves have no gpui dependency
+warpui-kit-platform = { git = "https://github.com/enginkirmaci/warp-suite", tag = "kits-v0.2.189", package = "warpui-kit-platform", default-features = false }
+
+# third-party
+anyhow = "1"
+async-channel = "2"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+futures-util = "0.3"
+libc = "0.2"
+reqwest = { version = "0.13", default-features = false, features = ["json", "multipart", "rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+toml = "0.8"
+toml_edit = "0.22"
+tracing = "0.1"
+url = "2"
+zbus = { version = "5", default-features = false, features = ["p2p", "tokio"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+wayland-client = "0.31"
+wayland-protocols-wlr = "0.3"
+xkbcommon = "0.8"
+
+[dev-dependencies]
+tempfile = "3"
+
+[build-dependencies]
+warpui-kit-build = { git = "https://github.com/enginkirmaci/warp-suite", tag = "kits-v0.2.189", package = "warpui-kit-build" }

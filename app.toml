@@ -1,0 +1,14 @@
+# Build and packaging facts read by the app's own build and release tooling.
+[app]
+package = "warp-scribe"
+gui_bin = "warp-scribe"
+icon_prefix = "warpscribe"
+scalable_svg = "packaging/linux/icons/warpscribe.svg"
+notes = """
+Tray-first dictation app for Linux with a headless core and a console client.
+It owns ~/.warp/scribe (settings, history, API key, spool, IPC endpoint) and
+uses ElevenLabs Scribe for live and batch transcription. Live text insertion
+goes through its own fcitx5 addon (warp_scribe_commit); the Right Alt binding
+is a user-loaded standalone Hyprland Lua snippet, never an edit of the owner's
+config by the app.
+"""

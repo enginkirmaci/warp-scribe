@@ -1,0 +1,33 @@
+//! warp-scribe-core — the headless dictation core.
+//!
+//! This crate owns settings and the key store, the Scribe provider, audio
+//! capture and the private spool, input routing and the local controller. It
+//! must never depend on GPUI or on the application library; the GUI host and
+//! the console client both build on this boundary.
+
+/// The family support line:
+/// `Warp Scribe 0.1.0 (1b7d006) · dev`.
+///
+/// The console client uses this function directly, so `warp-scribe-cli
+/// --version` answers without touching the application library.
+pub fn version_line() -> String {
+    format!(
+        "Warp Scribe {} ({}) · {}",
+        env!("CARGO_PKG_VERSION"),
+        env!("WARP_SUITE_COMMIT"),
+        env!("WARP_SUITE_CHANNEL")
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_line_follows_the_family_contract() {
+        let line = version_line();
+        assert!(line.starts_with("Warp Scribe "), "{line}");
+        assert!(line.contains(" ("), "{line}");
+        assert!(line.contains(") · "), "{line}");
+    }
+}

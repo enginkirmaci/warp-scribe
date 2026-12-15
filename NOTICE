@@ -1,0 +1,7 @@
+warp-scribe is distributed under the MIT License in LICENSE.
+
+It ports behaviour and portions of code, where applicable, from
+omarchy-scribe (https://github.com/enginkirmaci/omarchy-scribe), which is
+Copyright (c) 2026 Scribe contributors and is licensed under the MIT License.
+That copyright notice and the MIT permission notice in LICENSE are retained
+for those portions.
