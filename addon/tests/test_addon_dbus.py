@@ -64,6 +64,10 @@ def main():
             break
     if system_addon_dir is None:
         skip("system fcitx5 addon directory with libdbus.so not found")
+    old_addon_installed = (
+        os.path.isfile(os.path.join(system_addon_dir, "libscribe_commit.so"))
+        and os.path.isfile("/usr/share/fcitx5/addon/scribe_commit.conf")
+    )
 
     tmp = tempfile.mkdtemp(prefix="ws-addon-test.")
     os.chmod(tmp, 0o700)
@@ -237,14 +241,18 @@ def main():
             checks.append(what)
             print("PASS:", what)
 
-        # Interface discovery: new and old addons are both exported.
+        # Interface discovery: the new addon is exported; on a host where the
+        # old omarchy-scribe addon is installed, it must still answer too.
         new_xml = str(call("/warp_scribe", "org.freedesktop.DBus.Introspectable", "Introspect"))
-        old_xml = str(call("/scribe", "org.freedesktop.DBus.Introspectable", "Introspect"))
         for method in ("Version", "GetFocusToken", "SetPreeditFor", "CommitStringFor",
                        "CommitString", "SetPreedit"):
             check(method in new_xml, f"/warp_scribe exports {method}")
         check("io.github.enginkirmaci.WarpScribe1" in new_xml, "new interface name is unique")
-        check("io.github.omarchy.Scribe1" in old_xml, "old addon interface still answers")
+        if old_addon_installed:
+            old_xml = str(call("/scribe", "org.freedesktop.DBus.Introspectable", "Introspect"))
+            check("io.github.omarchy.Scribe1" in old_xml, "old addon interface still answers")
+        else:
+            print("SKIP: old /scribe addon is not installed on this host")
         with open(conf, encoding="utf-8") as handle:
             version_match = re.search(r"^Version=(\S+)$", handle.read(), re.MULTILINE)
         check(version_match is not None, "addon conf has a Version metadata entry")
@@ -425,21 +433,34 @@ def main():
               "CommitStringFor(token) is false after context destruction")
         check(pop_events() == [], "destroyed context token touches no client")
 
-        # Old addon still works alongside the new one on the same context.
-        focus_in(ic1)
-        token1c = str(addon("GetFocusToken"))
-        clear_events()
-        check(bool(old_addon("CommitString", "s", ["eski eklenti"])) is True,
-              "old /scribe CommitString still answers true with focus")
-        out = pop_events()
-        check(commits(out, ic1) == ["eski eklenti"], "old addon still commits to the focused context")
-        check(commits(out, ic2) == [] and commits(out, ic3) == [],
-              "old addon commit stays on the focused context")
-        clear_events()
-        check(bool(addon("CommitStringFor", "ss", [token1c, "yeni eklenti"])) is True,
-              "new addon still works after an old-addon call")
-        out = pop_events()
-        check(commits(out, ic1) == ["yeni eklenti"], "new addon commit lands once on the focused context")
+        # Old addon still works alongside the new one on the same context when
+        # that addon is installed on the host.
+        if old_addon_installed:
+            focus_in(ic1)
+            token1c = str(addon("GetFocusToken"))
+            clear_events()
+            check(bool(old_addon("CommitString", "s", ["eski eklenti"])) is True,
+                  "old /scribe CommitString still answers true with focus")
+            out = pop_events()
+            check(commits(out, ic1) == ["eski eklenti"],
+                  "old addon still commits to the focused context")
+            check(commits(out, ic2) == [] and commits(out, ic3) == [],
+                  "old addon commit stays on the focused context")
+            clear_events()
+            check(bool(addon("CommitStringFor", "ss", [token1c, "yeni eklenti"])) is True,
+                  "new addon still works after an old-addon call")
+            out = pop_events()
+            check(commits(out, ic1) == ["yeni eklenti"],
+                  "new addon commit lands once on the focused context")
+        else:
+            focus_in(ic1)
+            token1c = str(addon("GetFocusToken"))
+            clear_events()
+            check(bool(addon("CommitStringFor", "ss", [token1c, "yeni eklenti"])) is True,
+                  "new addon commit still works without an old addon")
+            out = pop_events()
+            check(commits(out, ic1) == ["yeni eklenti"],
+                  "new addon commit lands once on the focused context")
 
         # Fcitx inactive (controller state, not a focused-input-context state):
         # the addon still commits to the focused context, like the old addon.
