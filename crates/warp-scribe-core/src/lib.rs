@@ -5,6 +5,15 @@
 //! must never depend on GPUI or on the application library; the GUI host and
 //! the console client both build on this boundary.
 
+pub mod audio;
+pub mod import;
+pub mod key;
+pub mod paste_fallback;
+pub mod paths;
+pub mod provider;
+pub mod settings;
+pub mod spool;
+
 /// The family support line:
 /// `Warp Scribe 0.1.0 (1b7d006) · dev`.
 ///
