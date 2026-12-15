@@ -68,7 +68,7 @@ fn main() {
         Err(ControlError::AlreadyRunning) => {
             // Lost the startup race to another instance: a normal launch may
             // still forward its open; a background launch returns quietly.
-            if !launch.background && warp_scribe_core::door::forward_open(&paths.config_dir) {
+            if !launch.background && warp_scribe_core::door::forward_open_wait(&paths.config_dir) {
                 return;
             }
             if launch.background {
@@ -93,7 +93,7 @@ fn main() {
         Err(ControlError::AlreadyRunning) => {
             // Lost the startup race to another instance: a normal launch may
             // still forward its open; a background launch returns quietly.
-            if !launch.background && warp_scribe_core::door::forward_open(&paths.config_dir) {
+            if !launch.background && warp_scribe_core::door::forward_open_wait(&paths.config_dir) {
                 return;
             }
             if launch.background {

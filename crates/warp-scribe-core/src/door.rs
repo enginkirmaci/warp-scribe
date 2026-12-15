@@ -693,6 +693,20 @@ pub fn forward_open(dir: &Path) -> bool {
     forward(dir, Command::Open)
 }
 
+/// Forward `open` with the normal client timeout, for the second-launch
+/// retry after an `AlreadyRunning` race: the live controller may be busy in a
+/// slow `start`/`stop` for several seconds and cannot answer within the short
+/// stale-endpoint probe budget.
+pub fn forward_open_wait(dir: &Path) -> bool {
+    let Ok(client) = DoorClient::from_dir(dir) else {
+        return false;
+    };
+    client
+        .with_timeout(CLIENT_TIMEOUT)
+        .request(Command::Open, None)
+        .is_ok_and(|response| response.ok)
+}
+
 /// A convenience for a repeated `--background` launch: forward `ping`.
 pub fn forward_ping(dir: &Path) -> bool {
     forward(dir, Command::Ping)
