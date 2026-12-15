@@ -1,0 +1,871 @@
+//! Headless T30/T31 settings probes: real MainWindow via the lib boundary,
+//! scratch HOME, fake core and fake panel services. No live network, API,
+//! microphone, fcitx5/DBus, compositor or owner key is touched.
+
+mod panel_support;
+
+use std::sync::Arc;
+
+use panel_support::{
+    FakeCore, FakeServices, ProbeOptions, bounds_inside_viewport, click, field_focus,
+    focus_and_type, get_field_value, main_window, open_panel_window, pump, pump_until, redraw,
+    root_entity, scratch_environment, scratch_environment_with, seed_history, snapshot_of,
+    start_probe, visual,
+};
+use warp_scribe::host::MainSection;
+use warp_scribe_core::doctor::{Check, Report};
+use warp_scribe_core::onboarding;
+use warp_scribe_core::provider::KeyCheck;
+use warp_scribe_core::session::Phase;
+use warp_scribe_core::settings::Settings;
+
+const FAKE_GOOD_KEY: &str = "probe_fake_good_key_12345";
+const FAKE_BAD_KEY: &str = "probe_fake_bad_key_99999";
+const FAKE_ENV_KEY: &str = "probe_fake_env_key_77777";
+
+fn settings_probe(
+    cx: &mut gpui::TestAppContext,
+    settings: Settings,
+) -> (
+    panel_support::Probe,
+    tempfile::TempDir,
+    warp_scribe::host::HostEnvironment,
+) {
+    let home = tempfile::tempdir().unwrap();
+    let environment = scratch_environment(home.path(), "/opt/warp-scribe/bin/warp-scribe");
+    onboarding::mark_complete(&environment.paths).unwrap();
+    let core = FakeCore::new();
+    core.set_settings_snapshot(snapshot_of(&settings));
+    let probe = start_probe(
+        cx,
+        core,
+        FakeServices::default(),
+        ProbeOptions {
+            initial_section: MainSection::Settings,
+            environment: Some(environment.clone()),
+            ..Default::default()
+        },
+    );
+    (probe, home, environment)
+}
+
+fn background_settings_probe(
+    cx: &mut gpui::TestAppContext,
+    settings: Settings,
+) -> (
+    panel_support::Probe,
+    tempfile::TempDir,
+    warp_scribe::host::HostEnvironment,
+) {
+    let home = tempfile::tempdir().unwrap();
+    let environment = scratch_environment(home.path(), "/opt/warp-scribe/bin/warp-scribe");
+    onboarding::mark_complete(&environment.paths).unwrap();
+    let core = FakeCore::new();
+    core.set_settings_snapshot(snapshot_of(&settings));
+    let probe = start_probe(
+        cx,
+        core,
+        FakeServices::default(),
+        ProbeOptions {
+            launch: warp_scribe::host::Launch { background: true },
+            initial_section: MainSection::Settings,
+            environment: Some(environment.clone()),
+        },
+    );
+    (probe, home, environment)
+}
+
+#[gpui_kit::gpui::test]
+fn settings_general_switches_and_shared_controls_apply_live(cx: &mut gpui::TestAppContext) {
+    let (probe, _home, environment) = settings_probe(cx, Settings::default());
+    let main = main_window(&probe, cx).expect("main window");
+    let view = visual(main, cx);
+    let root = root_entity(view, main);
+    assert_eq!(
+        view.read(|cx| root.read(cx).settings_section_key()),
+        "general"
+    );
+    assert!(view.debug_bounds("scribe-settings-page").is_some());
+    assert!(view.debug_bounds("settings-row-start_at_login").is_some());
+    assert!(view.debug_bounds("settings-row-text_size").is_some());
+    assert!(view.debug_bounds("settings-row-palette").is_some());
+
+    // The autostart entry exists for the default true; toggling the switch
+    // queues the setting and the accepted snapshot applies it live.
+    let entry = environment
+        .paths
+        .home
+        .join(".config/autostart/warp-scribe.desktop");
+    assert!(entry.is_file(), "default start_at_login writes the entry");
+    click(view, "switch-Start at login");
+    assert_eq!(
+        probe.core.settings_changes().last().cloned(),
+        Some(std::collections::BTreeMap::from([(
+            "start_at_login".to_string(),
+            "false".to_string()
+        )]))
+    );
+    let off = Settings {
+        start_at_login: false,
+        ..Settings::default()
+    };
+    probe.core.accept_settings(&off);
+    pump(cx, Some(view));
+    view.run_until_parked();
+    redraw(view);
+    assert!(
+        !entry.exists(),
+        "accepted start_at_login=false removes the entry"
+    );
+    view.update(|_, cx| {
+        assert!(
+            !probe
+                .host
+                .read_with(cx, |host, _| host.settings().start_at_login)
+        );
+    });
+
+    // Close to tray, show popup and reduce motion each queue their own key.
+    click(view, "switch-Close to tray");
+    assert_eq!(
+        probe
+            .core
+            .settings_changes()
+            .last()
+            .and_then(|changes| changes.get("close_to_tray"))
+            .map(String::as_str),
+        Some("false")
+    );
+    click(view, "switch-Show popup");
+    assert_eq!(
+        probe
+            .core
+            .settings_changes()
+            .last()
+            .and_then(|changes| changes.get("show_popup"))
+            .map(String::as_str),
+        Some("false")
+    );
+    click(view, "switch-Reduce motion");
+    assert_eq!(
+        probe
+            .core
+            .settings_changes()
+            .last()
+            .and_then(|changes| changes.get("reduce_motion"))
+            .map(String::as_str),
+        Some("true")
+    );
+    let toggled = Settings {
+        close_to_tray: false,
+        show_popup: false,
+        reduce_motion: true,
+        ..Settings::default()
+    };
+    probe.core.accept_settings(&toggled);
+    pump(cx, Some(view));
+    redraw(view);
+    view.update(|_, cx| {
+        let host = probe.host.read(cx);
+        assert!(!host.settings().close_to_tray);
+        assert!(!host.settings().show_popup);
+        assert!(host.settings().reduce_motion);
+    });
+    // The rejected core error renders and clears on the next success.
+    probe
+        .core
+        .reject_settings("close_to_tray must be a boolean");
+    pump(cx, Some(view));
+    redraw(view);
+    assert!(view.debug_bounds("settings-host-error").is_some());
+}
+
+#[gpui_kit::gpui::test]
+fn settings_dictation_validation_round_trip_and_live_apply(cx: &mut gpui::TestAppContext) {
+    let seeded = Settings {
+        keyterms: vec!["alpha".into(), "beta".into()],
+        secondary_languages: vec!["en".into(), "de".into()],
+        ..Settings::default()
+    };
+    let (probe, _home, _environment) = background_settings_probe(cx, seeded.clone());
+    let main = open_panel_window(cx, &probe, 1200., 1500.);
+    let view = visual(main, cx);
+    let root = root_entity(view, main);
+
+    click(view, "settings-section-dictation");
+    assert_eq!(
+        view.read(|cx| root.read(cx).settings_section_key()),
+        "dictation"
+    );
+    assert!(view.debug_bounds("settings-provider-note").is_some());
+    assert_eq!(
+        get_field_value(view, &root, "keyterms").as_deref(),
+        Some("alpha, beta"),
+        "comma list round-trips from the settings document"
+    );
+    assert_eq!(
+        get_field_value(view, &root, "secondary_languages").as_deref(),
+        Some("en, de")
+    );
+
+    // Invalid model is refused inline before any write; a valid model queues it.
+    let model = field_focus(view, &root, "model");
+    focus_and_type(view, &model, "bad/model", true);
+    assert!(probe.core.settings_changes().is_empty());
+    assert!(view.read(|cx| root.read(cx).settings_error_text("model").is_some()));
+    assert!(view.debug_bounds("settings-error-model").is_some());
+    assert_eq!(
+        probe
+            .host
+            .read_with(cx, |host, _| host.settings().model.clone()),
+        "scribe_v3_live"
+    );
+
+    focus_and_type(view, &model, "scribe_v2_realtime", true);
+    assert_eq!(
+        probe.core.settings_changes().last().cloned(),
+        Some(std::collections::BTreeMap::from([(
+            "model".to_string(),
+            "scribe_v2_realtime".to_string()
+        )]))
+    );
+    let mut updated = seeded.clone();
+    updated.model = "scribe_v2_realtime".into();
+    probe.core.accept_settings(&updated);
+    pump(cx, Some(view));
+    redraw(view);
+    assert_eq!(
+        get_field_value(view, &root, "model").as_deref(),
+        Some("scribe_v2_realtime")
+    );
+    assert!(view.read(|cx| root.read(cx).settings_error_text("model").is_none()));
+
+    // Language range and VAD number validation.
+    let changes_before = probe.core.settings_changes().len();
+    let language = field_focus(view, &root, "language");
+    focus_and_type(view, &language, "english", true);
+    assert_eq!(probe.core.settings_changes().len(), changes_before);
+    assert!(view.debug_bounds("settings-error-language").is_some());
+    let vad = field_focus(view, &root, "vad_silence_threshold_secs");
+    focus_and_type(view, &vad, "9.0", true);
+    assert_eq!(probe.core.settings_changes().len(), changes_before);
+    assert!(
+        view.debug_bounds("settings-error-vad_silence_threshold_secs")
+            .is_some()
+    );
+    focus_and_type(view, &vad, "1.25", true);
+    assert_eq!(
+        probe
+            .core
+            .settings_changes()
+            .last()
+            .and_then(|changes| changes.get("vad_silence_threshold_secs"))
+            .map(String::as_str),
+        Some("1.25")
+    );
+
+    // Keyterms list round-trips, and a too-long term is refused inline.
+    let keyterms = field_focus(view, &root, "keyterms");
+    focus_and_type(view, &keyterms, "one,two,three", true);
+    assert_eq!(
+        probe
+            .core
+            .settings_changes()
+            .last()
+            .and_then(|changes| changes.get("keyterms"))
+            .map(String::as_str),
+        Some("one,two,three")
+    );
+    let mut with_terms = updated.clone();
+    with_terms.keyterms = vec!["one".into(), "two".into(), "three".into()];
+    probe.core.accept_settings(&with_terms);
+    pump(cx, Some(view));
+    redraw(view);
+    assert_eq!(
+        get_field_value(view, &root, "keyterms").as_deref(),
+        Some("one, two, three")
+    );
+    let changes_before = probe.core.settings_changes().len();
+    let long_term = "x".repeat(51);
+    focus_and_type(view, &keyterms, &long_term, true);
+    assert_eq!(probe.core.settings_changes().len(), changes_before);
+    assert!(view.debug_bounds("settings-error-keyterms").is_some());
+
+    // Secondary languages validate codes and send canonical comma form.
+    let secondary = field_focus(view, &root, "secondary_languages");
+    focus_and_type(view, &secondary, "english", true);
+    assert!(
+        view.debug_bounds("settings-error-secondary_languages")
+            .is_some()
+    );
+    focus_and_type(view, &secondary, "fr, tr", true);
+    assert_eq!(
+        probe
+            .core
+            .settings_changes()
+            .last()
+            .and_then(|changes| changes.get("secondary_languages"))
+            .map(String::as_str),
+        Some("fr,tr")
+    );
+
+    // Numeric ranges and other switches/segmented controls.
+    let keepalive = field_focus(view, &root, "keepalive_interval_ms");
+    focus_and_type(view, &keepalive, "100", true);
+    assert!(
+        view.debug_bounds("settings-error-keepalive_interval_ms")
+            .is_some()
+    );
+    click(view, "switch-Filter background audio");
+    assert_eq!(
+        probe
+            .core
+            .settings_changes()
+            .last()
+            .and_then(|changes| changes.get("filter_background_audio"))
+            .map(String::as_str),
+        Some("true")
+    );
+    click(view, "settings-commit-vad");
+    assert_eq!(
+        probe
+            .core
+            .settings_changes()
+            .last()
+            .and_then(|changes| changes.get("commit"))
+            .map(String::as_str),
+        Some("vad")
+    );
+    click(view, "switch-Multilang mode");
+    assert_eq!(
+        probe
+            .core
+            .settings_changes()
+            .last()
+            .and_then(|changes| changes.get("multilang_mode"))
+            .map(String::as_str),
+        Some("true")
+    );
+    click(view, "switch-Reconnect context");
+    assert_eq!(
+        probe
+            .core
+            .settings_changes()
+            .last()
+            .and_then(|changes| changes.get("reconnect_context"))
+            .map(String::as_str),
+        Some("false")
+    );
+}
+
+#[gpui_kit::gpui::test]
+fn settings_key_flow_verifies_in_memory_before_storing_and_never_reveals(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (probe, _home, environment) = settings_probe(cx, Settings::default());
+    let main = main_window(&probe, cx).expect("main window");
+    let view = visual(main, cx);
+    let root = root_entity(view, main);
+
+    assert!(view.read(|cx| root.read(cx).settings_key_input_masked(cx)));
+    assert!(!view.read(|cx| root.read(cx).settings_key_state().0));
+    let key_focus = field_focus(view, &root, "api_key");
+    focus_and_type(view, &key_focus, FAKE_GOOD_KEY, false);
+    click(view, "settings-verify-save-key");
+    pump_until(cx, view, |_| environment.paths.key_file.is_file());
+    redraw(view);
+
+    assert_eq!(
+        probe.services.verify_calls(),
+        vec![Some(FAKE_GOOD_KEY.to_string())]
+    );
+    assert_eq!(
+        std::fs::read_to_string(&environment.paths.key_file).unwrap(),
+        format!("{FAKE_GOOD_KEY}\n")
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&environment.paths.key_file)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    let (present, source, notice, error, busy) = view.read(|cx| root.read(cx).settings_key_state());
+    assert!(present && !busy);
+    assert!(error.is_none());
+    assert!(
+        source
+            .as_deref()
+            .is_some_and(|line| line.contains("api-key"))
+    );
+    assert!(
+        notice
+            .as_deref()
+            .is_some_and(|line| line.contains("verified"))
+    );
+    for line in [source.as_deref(), notice.as_deref(), error.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        assert!(
+            !line.contains(FAKE_GOOD_KEY),
+            "the key must never be displayed"
+        );
+    }
+    assert_eq!(
+        get_field_value(view, &root, "api_key").as_deref(),
+        Some(""),
+        "the masked input is cleared after saving"
+    );
+    assert!(view.debug_bounds("settings-key-notice").is_some());
+
+    // A refused verification must not touch the stored key and must show the
+    // core's safe reason inline.
+    probe.services.set_verify(KeyCheck::Refused {
+        reason: "the API key was rejected by ElevenLabs".into(),
+    });
+    focus_and_type(view, &key_focus, FAKE_BAD_KEY, false);
+    click(view, "settings-verify-save-key");
+    pump_until(cx, view, |view| {
+        view.read(|cx| root.read(cx).settings_key_state().3.is_some())
+    });
+    redraw(view);
+    assert_eq!(
+        std::fs::read_to_string(&environment.paths.key_file).unwrap(),
+        format!("{FAKE_GOOD_KEY}\n"),
+        "a refused key is never stored"
+    );
+    let (present, _source, notice, error, busy) =
+        view.read(|cx| root.read(cx).settings_key_state());
+    assert!(present && !busy);
+    assert!(notice.is_none());
+    let error = error.expect("refusal reason");
+    assert!(error.contains("rejected by ElevenLabs"));
+    assert!(!error.contains(FAKE_BAD_KEY));
+    assert!(view.debug_bounds("settings-key-error").is_some());
+    assert!(probe.services.verify_calls().last().cloned() == Some(Some(FAKE_BAD_KEY.to_string())));
+}
+
+#[gpui_kit::gpui::test]
+fn settings_reports_an_env_key_without_copying_it(cx: &mut gpui::TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let environment = scratch_environment_with(
+        home.path(),
+        "/opt/warp-scribe/bin/warp-scribe",
+        &[("ELEVENLABS_API_KEY", FAKE_ENV_KEY)],
+    );
+    onboarding::mark_complete(&environment.paths).unwrap();
+    let core = FakeCore::new();
+    core.set_settings_snapshot(warp_scribe_core::settings::SettingsSnapshot::new(
+        &Settings::default(),
+        &environment.paths.settings_file,
+        true,
+    ));
+    let probe = start_probe(
+        cx,
+        core,
+        FakeServices::default(),
+        ProbeOptions {
+            initial_section: MainSection::Settings,
+            environment: Some(environment.clone()),
+            ..Default::default()
+        },
+    );
+    let main = main_window(&probe, cx).expect("main window");
+    let view = visual(main, cx);
+    let root = root_entity(view, main);
+    let (present, source, _notice, _error, _busy) =
+        view.read(|cx| root.read(cx).settings_key_state());
+    assert!(present, "the env key is reported as present");
+    assert!(
+        source
+            .as_deref()
+            .is_some_and(|line| line.contains("environment"))
+    );
+    assert!(
+        !environment.paths.key_file.exists(),
+        "reporting an env key never copies it into the key file"
+    );
+    click(view, "settings-verify-current-key");
+    pump_until(cx, view, |view| {
+        view.read(|cx| root.read(cx).settings_key_state().2.is_some())
+    });
+    redraw(view);
+    assert_eq!(probe.services.verify_calls(), vec![None]);
+    assert!(!environment.paths.key_file.exists());
+    let (_present, _source, notice, error, _busy) =
+        view.read(|cx| root.read(cx).settings_key_state());
+    assert!(error.is_none());
+    let notice = notice.expect("verified notice");
+    assert!(notice.contains("verified"));
+    assert!(!notice.contains(FAKE_ENV_KEY));
+}
+
+#[gpui_kit::gpui::test]
+fn settings_mid_take_only_keyterms_is_accepted(cx: &mut gpui::TestAppContext) {
+    let (probe, _home, _environment) = settings_probe(cx, Settings::default());
+    probe.core.set_phase(Phase::Recording);
+    let main = main_window(&probe, cx).expect("main window");
+    let view = visual(main, cx);
+    let root = root_entity(view, main);
+    pump(cx, Some(view));
+    redraw(view);
+
+    click(view, "switch-Show popup");
+    assert!(
+        probe.core.settings_changes().is_empty(),
+        "a non-keyterms change during a take never reaches the core"
+    );
+    assert!(view.debug_bounds("settings-refusal").is_some());
+    let refusal = view
+        .read(|cx| root.read(cx).settings_refusal_text())
+        .expect("refusal");
+    assert!(refusal.contains("only keyterms"));
+    assert!(
+        probe
+            .host
+            .read_with(cx, |host, _| host.settings().show_popup)
+    );
+
+    click(view, "settings-section-dictation");
+    let keyterms = field_focus(view, &root, "keyterms");
+    focus_and_type(view, &keyterms, "Kubernetes,Scribe", true);
+    assert_eq!(
+        probe
+            .core
+            .settings_changes()
+            .last()
+            .and_then(|changes| changes.get("keyterms"))
+            .map(String::as_str),
+        Some("Kubernetes,Scribe"),
+        "keyterms is accepted live mid-take"
+    );
+    let before = probe.core.settings_changes().len();
+    let model = field_focus(view, &root, "model");
+    focus_and_type(view, &model, "scribe_v2_realtime", true);
+    assert_eq!(
+        probe.core.settings_changes().len(),
+        before,
+        "the model is refused while a take runs"
+    );
+    assert!(
+        view.read(|cx| root.read(cx).settings_refusal_text())
+            .is_some()
+    );
+    assert!(view.read(|cx| root.read(cx).settings_error_text("model").is_some()));
+    assert!(view.debug_bounds("settings-refusal").is_some());
+}
+
+#[gpui_kit::gpui::test]
+fn settings_history_link_clears_and_feedback_tracks_held_players(cx: &mut gpui::TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let environment = scratch_environment(home.path(), "/opt/warp-scribe/bin/warp-scribe");
+    onboarding::mark_complete(&environment.paths).unwrap();
+    let history = seed_history(&environment.paths, &["first sample", "second sample"]);
+    let core = FakeCore::new();
+    core.set_history(Arc::clone(&history));
+    core.set_held_players(vec![
+        warp_scribe::core_host::HeldPlayer {
+            identity: "Spotify".into(),
+            mode: "paused".into(),
+        },
+        warp_scribe::core_host::HeldPlayer {
+            identity: "Firefox".into(),
+            mode: "muted".into(),
+        },
+    ]);
+    let probe = start_probe(
+        cx,
+        core,
+        FakeServices::default(),
+        ProbeOptions {
+            initial_section: MainSection::Settings,
+            environment: Some(environment.clone()),
+            ..Default::default()
+        },
+    );
+    let main = main_window(&probe, cx).expect("main window");
+    let view = visual(main, cx);
+    let root = root_entity(view, main);
+
+    click(view, "settings-section-history");
+    assert!(view.debug_bounds("settings-row-history").is_some());
+    assert!(
+        view.debug_bounds("settings-row-history_retention_days")
+            .is_some()
+    );
+    assert!(
+        view.debug_bounds("settings-row-history_retention_entries")
+            .is_some()
+    );
+    click(view, "switch-History");
+    assert_eq!(
+        probe
+            .core
+            .settings_changes()
+            .last()
+            .and_then(|changes| changes.get("history"))
+            .map(String::as_str),
+        Some("false")
+    );
+    click(view, "settings-open-history");
+    assert_eq!(
+        view.read(|cx| root.read(cx).settings_section_key()),
+        "history"
+    );
+    assert!(view.debug_bounds("scribe-history-page").is_some());
+    assert!(view.debug_bounds("history-count").is_some());
+    assert!(view.debug_bounds("history-clear").is_some());
+    click(view, "history-clear");
+    assert!(view.debug_bounds("history-clear-confirm").is_some());
+    assert!(view.debug_bounds("history-clear-cancel").is_some());
+    click(view, "history-clear-confirm");
+    pump_until(cx, view, |_| history.lock().unwrap().is_empty());
+    redraw(view);
+    assert_eq!(probe.core.history_clear_calls(), vec![true]);
+    assert!(view.debug_bounds("history-notice").is_some());
+    let raw: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&environment.paths.history_file).unwrap())
+            .unwrap();
+    assert_eq!(raw["entries"].as_array().unwrap().len(), 0);
+
+    // Feedback lists held players, Resume reaches the core, and the state
+    // updates after the host receives the released snapshot.
+    click(view, "rail-settings");
+    click(view, "settings-section-feedback");
+    assert_eq!(
+        view.read(|cx| root.read(cx).settings_section_key()),
+        "feedback"
+    );
+    assert!(view.debug_bounds("feedback-held-0").is_some());
+    assert!(view.debug_bounds("feedback-held-1").is_some());
+    assert!(view.debug_bounds("feedback-nothing-held").is_none());
+    let mut snapshot = probe.core.current_snapshot();
+    snapshot.held_players = Vec::new();
+    probe.core.set_snapshot(snapshot);
+    pump(cx, Some(view));
+    redraw(view);
+    assert!(view.debug_bounds("feedback-nothing-held").is_some());
+    assert!(view.debug_bounds("feedback-held-0").is_none());
+    // Release happened after the snapshot update; set held again and click.
+    probe
+        .core
+        .set_held_players(vec![warp_scribe::core_host::HeldPlayer {
+            identity: "Spotify".into(),
+            mode: "paused".into(),
+        }]);
+    pump(cx, Some(view));
+    redraw(view);
+    click(view, "feedback-resume");
+    assert_eq!(probe.core.media_resumes(), 1);
+    click(view, "switch-Tones");
+    assert_eq!(
+        probe
+            .core
+            .settings_changes()
+            .last()
+            .and_then(|changes| changes.get("tones"))
+            .map(String::as_str),
+        Some("false")
+    );
+    click(view, "switch-Pause media");
+    assert_eq!(
+        probe
+            .core
+            .settings_changes()
+            .last()
+            .and_then(|changes| changes.get("pause_media"))
+            .map(String::as_str),
+        Some("false")
+    );
+}
+
+#[gpui_kit::gpui::test]
+fn settings_diagnostics_and_import_report_render_and_refresh(cx: &mut gpui::TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let environment = scratch_environment(home.path(), "/opt/warp-scribe/bin/warp-scribe");
+    let imported = panel_support::seed_old_data(&environment.paths, &environment.env);
+    assert!(imported.imported());
+    let (settings, _warnings) = Settings::load(&environment.paths.settings_file).unwrap();
+    onboarding::mark_complete(&environment.paths).unwrap();
+    let core = FakeCore::new();
+    core.set_settings_snapshot(snapshot_of(&settings));
+    let services = FakeServices::default();
+    services.set_doctor(Report::new(vec![
+        Check::ok("config", "settings.json is valid", "edit in the app"),
+        Check::fail(
+            "addon",
+            "fcitx5 addon is not loaded",
+            "install the addon and restart fcitx5 yourself",
+        ),
+    ]));
+    let probe = start_probe(
+        cx,
+        core,
+        services,
+        ProbeOptions {
+            initial_section: MainSection::Settings,
+            environment: Some(environment.clone()),
+            ..Default::default()
+        },
+    );
+    let main = main_window(&probe, cx).expect("main window");
+    let view = visual(main, cx);
+    let root = root_entity(view, main);
+
+    click(view, "settings-section-diagnostics");
+    pump_until(cx, view, |view| {
+        view.read(|cx| {
+            let window = root.read(cx);
+            window.settings_import_loaded() && window.settings_doctor_report().is_some()
+        })
+    });
+    redraw(view);
+    assert!(view.debug_bounds("settings-doctor-summary").is_some());
+    assert!(view.debug_bounds("settings-doctor-check-config").is_some());
+    assert!(view.debug_bounds("settings-doctor-check-addon").is_some());
+    assert!(view.debug_bounds("settings-doctor-level-addon").is_some());
+    let report = view
+        .update(|_, cx| root.read(cx).settings_doctor_report())
+        .expect("doctor report");
+    assert_eq!(
+        report.get("config").unwrap().level,
+        warp_scribe_core::doctor::Level::Ok
+    );
+    assert_eq!(
+        report.get("addon").unwrap().level,
+        warp_scribe_core::doctor::Level::Fail
+    );
+
+    assert!(view.debug_bounds("settings-import-report").is_some());
+    let lines = view.update(|_, cx| root.read(cx).settings_import_lines());
+    let joined = lines.join("\n");
+    let folded = joined.to_lowercase();
+    assert!(
+        folded.contains("old history"),
+        "history skip note rendered: {joined}"
+    );
+    assert!(
+        folded.contains("old recordings"),
+        "audio skip note rendered: {joined}"
+    );
+    assert!(
+        folded.contains("was not imported"),
+        "skip note rendered: {joined}"
+    );
+    assert!(
+        joined.contains("Language: old `auto` → `tr`"),
+        "transformed language rendered: {joined}"
+    );
+    assert!(joined.contains("keep_audio") || joined.contains("`keep_audio`"));
+    assert!(joined.contains("`key_file`"));
+
+    // Refresh picks up a new doctor report without restarting.
+    probe.services.set_doctor(Report::new(vec![
+        Check::ok("config", "settings.json is valid", "edit in the app"),
+        Check::ok("runtime", "runtime is healthy", "none"),
+    ]));
+    click(view, "settings-doctor-refresh");
+    pump_until(cx, view, |view| {
+        view.update(|_, cx| {
+            root.read(cx)
+                .settings_doctor_report()
+                .is_some_and(|report| report.get("runtime").is_some())
+        })
+    });
+    redraw(view);
+    assert!(view.debug_bounds("settings-doctor-check-runtime").is_some());
+
+    // A malformed report shows a readable error, not raw file contents.
+    std::fs::write(&environment.paths.import_report_file, "{not json").unwrap();
+    click(view, "settings-import-refresh");
+    pump_until(cx, view, |view| {
+        view.update(|_, cx| root.read(cx).settings_import_lines().is_empty())
+    });
+    redraw(view);
+    assert!(view.debug_bounds("settings-import-error").is_some());
+}
+
+#[gpui_kit::gpui::test]
+fn settings_is_usable_at_the_minimum_window_and_keyboard_navigable(cx: &mut gpui::TestAppContext) {
+    let (probe, _home, _environment) = background_settings_probe(cx, Settings::default());
+    let main = open_panel_window(cx, &probe, 640., 480.);
+    let view = visual(main, cx);
+    let root = root_entity(view, main);
+    redraw(view);
+    assert!(view.debug_bounds("scribe-settings-page").is_some());
+    let size = view.update(|window, _| window.viewport_size());
+    assert_eq!(size.width, gpui::px(640.));
+    assert_eq!(size.height, gpui::px(480.));
+    assert!(bounds_inside_viewport(
+        view,
+        "settings-row-start_at_login",
+        640.,
+        480.
+    ));
+    // The page scrolls vertically at the minimum size; every row still fits
+    // horizontally inside the 640 px window (no clipped controls).
+    let text_size = view
+        .debug_bounds("settings-row-text_size")
+        .expect("text size row draws");
+    assert!(text_size.right() <= gpui::px(640.));
+    assert!(view.debug_bounds("scribe-settings-scroll").is_some());
+
+    // Keyboard: a section row is focusable and Enter selects it.
+    let section_focus = view
+        .update(|_, cx| root.read(cx).settings_action_focus("section:dictation"))
+        .expect("section focus");
+    view.update(|window, cx| window.focus(&section_focus, cx));
+    view.simulate_keystrokes("enter");
+    view.run_until_parked();
+    redraw(view);
+    assert_eq!(
+        view.read(|cx| root.read(cx).settings_section_key()),
+        "dictation"
+    );
+    let model_row = view
+        .debug_bounds("settings-row-model")
+        .expect("model row draws in the scrollable detail");
+    assert!(model_row.left() >= gpui::px(0.));
+    assert!(
+        model_row.right() <= gpui::px(640.),
+        "the model row fits horizontally at the minimum window width"
+    );
+    assert!(view.debug_bounds("settings-field-model").is_some());
+
+    // Keyboard: Left/Right on the segmented commit control changes the value.
+    let commit_focus = view
+        .update(|_, cx| root.read(cx).settings_action_focus("segment:commit"))
+        .expect("commit focus");
+    view.update(|window, cx| window.focus(&commit_focus, cx));
+    view.simulate_keystrokes("right");
+    view.run_until_parked();
+    redraw(view);
+    assert_eq!(
+        probe
+            .core
+            .settings_changes()
+            .last()
+            .and_then(|changes| changes.get("commit"))
+            .map(String::as_str),
+        Some("vad")
+    );
+
+    // Keyboard: Enter on the focusable action button opens setup.
+    click(view, "settings-section-general");
+    let open_focus = view
+        .update(|_, cx| root.read(cx).settings_action_focus("open_onboarding"))
+        .expect("open onboarding focus");
+    view.update(|window, cx| window.focus(&open_focus, cx));
+    view.simulate_keystrokes("enter");
+    view.run_until_parked();
+    redraw(view);
+    assert_eq!(
+        probe.host.read_with(cx, |host, _| host.section()),
+        MainSection::Onboarding
+    );
+    assert!(view.debug_bounds("scribe-onboarding-page").is_some());
+}

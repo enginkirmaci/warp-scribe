@@ -146,6 +146,13 @@ fn main() {
                 initial_license_open,
             };
             let host = cx.new(|cx| Host::new(config, cx));
-            host.update(cx, |host, cx| host.start(cx));
+            host.update(cx, |host, cx| {
+                // The panel operations (key verification, doctor, addon setup)
+                // are production-only; headless probes inject their own fakes.
+                host.set_panel_services(std::sync::Arc::new(
+                    warp_scribe::panel::ProductionServices,
+                ));
+                host.start(cx);
+            });
         });
 }

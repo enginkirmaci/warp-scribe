@@ -846,8 +846,8 @@ fn about_lists_installed_siblings_copies_version_and_opens_the_mit_license(
     sibling.commit = "abc1234".into();
     sibling.channel = "dev".into();
     let host = probe.host.clone();
-    let handle = cx.open_window(size(px(1400.), px(960.)), move |_window, cx| {
-        MainWindow::with_about(host, vec![current, sibling], false, cx)
+    let handle = cx.open_window(size(px(1400.), px(960.)), move |window, cx| {
+        MainWindow::with_about(host, vec![current, sibling], false, window, cx)
     });
     let view = VisualTestContext::from_window(handle.into(), cx).into_mut();
     view.run_until_parked();

@@ -18,6 +18,7 @@ pub mod host;
 pub mod hud;
 pub mod logging;
 pub mod overlay;
+pub mod panel;
 pub mod theme;
 pub mod tray;
 pub mod tray_icon;

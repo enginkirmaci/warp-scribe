@@ -279,6 +279,23 @@ pub trait CoreBackend: Send + Sync + 'static {
         None
     }
 
+    /// Count or clear the shared history document through the controller.
+    /// Blocking; callers off the GPUI foreground thread. `confirm = false`
+    /// returns the exact entry count without changing anything; `true` clears
+    /// and returns the count that was removed (through the core's serialized
+    /// history path). T30's History clear link uses this seam; T25 reuses it.
+    fn history_clear(&self, _confirm: bool) -> Result<usize, String> {
+        Err("history clearing is unavailable in this backend".to_string())
+    }
+
+    /// Re-paste the newest history entry, or `id`, through the core's
+    /// target-verified paste helper. Blocking; T25 calls it off the foreground
+    /// thread after releasing focus to the external target. The string is the
+    /// safe outcome (`committed` / `copied`); the transcript is never returned.
+    fn paste_last(&self, _id: Option<&str>) -> Result<String, String> {
+        Err("history paste is unavailable in this backend".to_string())
+    }
+
     /// Queue the T26 retry-last action. Returns false when the backend could
     /// not accept the request (for example, a shutting-down core).
     fn retry_last(&self) -> bool {

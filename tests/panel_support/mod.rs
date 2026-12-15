@@ -1,0 +1,663 @@
+//! Shared fakes and helpers for the T30–T32 settings/onboarding probes.
+//! Every test runs with scratch HOME/XDG roots and injected panel services:
+//! no live network, API, microphone, fcitx5/DBus, media player, compositor or
+//! owner key is touched.
+
+#![allow(dead_code)]
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use gpui::{
+    AnyWindowHandle, AppContext as _, Entity, Modifiers, Point, TestAppContext, VisualTestContext,
+    px, size,
+};
+use warp_scribe::core_host::{
+    CoreBackend, CoreCommand, CoreSnapshot, CoreUpdate, HeldPlayer, HostRequest,
+    SettingsApplyResult,
+};
+use warp_scribe::host::{Host, HostConfig, HostEnvironment, HostEvent, Launch, MainSection};
+use warp_scribe::overlay::OverlayPolicy;
+use warp_scribe::panel::{AddonInstallView, AddonStatusView, PanelServices};
+use warp_scribe::ui::window::MainWindow;
+use warp_scribe_core::doctor::{Check, Report};
+use warp_scribe_core::history::{Entry, History};
+use warp_scribe_core::import::{self, ImportOptions, ImportOutcome};
+use warp_scribe_core::paths::{Env, Paths};
+use warp_scribe_core::provider::KeyCheck;
+use warp_scribe_core::settings::{Settings, SettingsSnapshot};
+
+/// Scriptable core behind `CoreBackend`.
+#[derive(Clone)]
+pub struct FakeCore {
+    inner: Arc<Mutex<FakeState>>,
+}
+
+#[derive(Default)]
+struct FakeState {
+    snapshot: CoreSnapshot,
+    updates: Vec<CoreUpdate>,
+    commands: Vec<CoreCommand>,
+    settings: Option<SettingsSnapshot>,
+    settings_changes: Vec<BTreeMap<String, String>>,
+    media_resumes: usize,
+    history: Option<Arc<Mutex<History>>>,
+    history_clear_calls: Vec<bool>,
+}
+
+impl FakeCore {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(FakeState {
+                snapshot: CoreSnapshot::default(),
+                settings: Some(default_snapshot()),
+                ..Default::default()
+            })),
+        }
+    }
+
+    pub fn set_snapshot(&self, snapshot: CoreSnapshot) {
+        self.inner.lock().unwrap().snapshot = snapshot;
+    }
+
+    pub fn current_snapshot(&self) -> CoreSnapshot {
+        self.inner.lock().unwrap().snapshot.clone()
+    }
+
+    pub fn set_phase(&self, phase: warp_scribe_core::session::Phase) {
+        self.inner.lock().unwrap().snapshot.phase = phase;
+    }
+
+    pub fn set_held_players(&self, players: Vec<HeldPlayer>) {
+        self.inner.lock().unwrap().snapshot.held_players = players;
+    }
+
+    pub fn push_update(&self, update: CoreUpdate) {
+        self.inner.lock().unwrap().updates.push(update);
+    }
+
+    pub fn settings_changes(&self) -> Vec<BTreeMap<String, String>> {
+        self.inner.lock().unwrap().settings_changes.clone()
+    }
+
+    pub fn media_resumes(&self) -> usize {
+        self.inner.lock().unwrap().media_resumes
+    }
+
+    pub fn history_clear_calls(&self) -> Vec<bool> {
+        self.inner.lock().unwrap().history_clear_calls.clone()
+    }
+
+    pub fn set_history(&self, history: Arc<Mutex<History>>) {
+        self.inner.lock().unwrap().history = Some(history);
+    }
+
+    pub fn set_settings_snapshot(&self, snapshot: SettingsSnapshot) {
+        self.inner.lock().unwrap().settings = Some(snapshot);
+    }
+
+    /// Accept the last queued changes with a refreshed snapshot and deliver it
+    /// through the host pump exactly like the production core does.
+    pub fn accept_settings(&self, settings: &Settings) {
+        let snapshot = snapshot_of(settings);
+        self.inner.lock().unwrap().settings = Some(snapshot.clone());
+        self.push_update(CoreUpdate::SettingsApplied(SettingsApplyResult {
+            ok: true,
+            error: None,
+            note: Some("saved and applied".into()),
+            snapshot: Some(snapshot),
+        }));
+    }
+
+    pub fn reject_settings(&self, error: &str) {
+        self.push_update(CoreUpdate::SettingsApplied(SettingsApplyResult {
+            ok: false,
+            error: Some(error.to_string()),
+            note: None,
+            snapshot: None,
+        }));
+    }
+}
+
+impl CoreBackend for FakeCore {
+    fn snapshot(&self) -> CoreSnapshot {
+        self.inner.lock().unwrap().snapshot.clone()
+    }
+
+    fn command(&self, command: CoreCommand) {
+        self.inner.lock().unwrap().commands.push(command);
+    }
+
+    fn take_host_requests(&self) -> Vec<HostRequest> {
+        Vec::new()
+    }
+
+    fn take_updates(&self) -> Vec<CoreUpdate> {
+        std::mem::take(&mut self.inner.lock().unwrap().updates)
+    }
+
+    fn shutdown(&self) {}
+
+    fn settings_snapshot(&self) -> Option<SettingsSnapshot> {
+        self.inner.lock().unwrap().settings.clone()
+    }
+
+    fn set_settings(&self, changes: BTreeMap<String, String>) {
+        self.inner.lock().unwrap().settings_changes.push(changes);
+    }
+
+    fn history(&self) -> Option<Arc<Mutex<History>>> {
+        self.inner.lock().unwrap().history.clone()
+    }
+
+    fn history_clear(&self, confirm: bool) -> Result<usize, String> {
+        let history = {
+            let mut state = self.inner.lock().unwrap();
+            state.history_clear_calls.push(confirm);
+            state.history.clone()
+        };
+        let Some(history) = history else {
+            return Err("history is unavailable in this fake".into());
+        };
+        let mut history = history.lock().unwrap();
+        let count = history.len();
+        if confirm {
+            history
+                .clear()
+                .map_err(|error| format!("could not clear history: {error}"))?;
+        }
+        Ok(count)
+    }
+
+    fn retry_last(&self) -> bool {
+        true
+    }
+
+    fn resume_media(&self) -> bool {
+        self.inner.lock().unwrap().media_resumes += 1;
+        true
+    }
+}
+
+pub fn default_snapshot() -> SettingsSnapshot {
+    SettingsSnapshot::new(
+        &Settings::default(),
+        Path::new("/tmp/probe-settings.json"),
+        false,
+    )
+}
+
+pub fn snapshot_of(settings: &Settings) -> SettingsSnapshot {
+    SettingsSnapshot::new(settings, Path::new("/tmp/probe-settings.json"), false)
+}
+
+/// Injectable panel services: recorded calls, canned answers.
+#[derive(Clone)]
+pub struct FakeServices {
+    inner: Arc<Mutex<ServicesState>>,
+}
+
+struct ServicesState {
+    verify_calls: Vec<Option<String>>,
+    verify_result: KeyCheck,
+    doctor_report: Report,
+    addon_status: Result<AddonStatusView, String>,
+    addon_install: Result<AddonInstallView, String>,
+    addon_status_calls: usize,
+    addon_install_calls: usize,
+    cli_path: Option<PathBuf>,
+}
+
+impl Default for FakeServices {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(ServicesState {
+                verify_calls: Vec::new(),
+                verify_result: KeyCheck::Valid {
+                    model: "scribe_v3_live".into(),
+                },
+                doctor_report: fake_doctor_report(),
+                addon_status: Ok(fake_addon_status(false, false, false)),
+                addon_install: Ok(fake_install_outcome(true, false, false)),
+                addon_status_calls: 0,
+                addon_install_calls: 0,
+                cli_path: None,
+            })),
+        }
+    }
+}
+
+impl FakeServices {
+    pub fn set_verify(&self, result: KeyCheck) {
+        self.inner.lock().unwrap().verify_result = result;
+    }
+
+    pub fn verify_calls(&self) -> Vec<Option<String>> {
+        self.inner.lock().unwrap().verify_calls.clone()
+    }
+
+    pub fn set_doctor(&self, report: Report) {
+        self.inner.lock().unwrap().doctor_report = report;
+    }
+
+    pub fn set_addon_status(&self, result: Result<AddonStatusView, String>) {
+        self.inner.lock().unwrap().addon_status = result;
+    }
+
+    pub fn set_addon_install(&self, result: Result<AddonInstallView, String>) {
+        self.inner.lock().unwrap().addon_install = result;
+    }
+
+    pub fn addon_status_calls(&self) -> usize {
+        self.inner.lock().unwrap().addon_status_calls
+    }
+
+    pub fn addon_install_calls(&self) -> usize {
+        self.inner.lock().unwrap().addon_install_calls
+    }
+
+    pub fn set_cli_path(&self, path: PathBuf) {
+        self.inner.lock().unwrap().cli_path = Some(path);
+    }
+}
+
+impl PanelServices for FakeServices {
+    fn verify_key(&self, _paths: &Paths, _env: &Env, candidate: Option<&str>) -> KeyCheck {
+        let mut state = self.inner.lock().unwrap();
+        state.verify_calls.push(candidate.map(str::to_string));
+        state.verify_result.clone()
+    }
+
+    fn doctor(&self, _env: &Env) -> Report {
+        self.inner.lock().unwrap().doctor_report.clone()
+    }
+
+    fn addon_status(&self, _env: &Env) -> Result<AddonStatusView, String> {
+        let mut state = self.inner.lock().unwrap();
+        state.addon_status_calls += 1;
+        state.addon_status.clone()
+    }
+
+    fn addon_install(&self, _env: &Env) -> Result<AddonInstallView, String> {
+        let mut state = self.inner.lock().unwrap();
+        state.addon_install_calls += 1;
+        state.addon_install.clone()
+    }
+
+    fn cli_path(&self, executable: &Path) -> PathBuf {
+        if let Some(path) = &self.inner.lock().unwrap().cli_path {
+            return path.clone();
+        }
+        warp_scribe::panel::default_cli_path(executable)
+    }
+}
+
+pub fn fake_doctor_report() -> Report {
+    Report::new(vec![
+        Check::ok(
+            "config",
+            "settings.json is valid",
+            "edit settings in the app",
+        ),
+        Check::warn(
+            "key_mode",
+            "API key is present",
+            "verify it with Verify current key",
+        ),
+        Check::fail(
+            "addon",
+            "fcitx5 addon is not loaded",
+            "install the addon and restart fcitx5 yourself",
+        ),
+    ])
+}
+
+pub fn fake_addon_status(installed: bool, loaded: bool, restart_needed: bool) -> AddonStatusView {
+    AddonStatusView {
+        installed,
+        library_installed: installed,
+        conf_installed: installed,
+        loader_configured: installed,
+        loaded,
+        restart_needed,
+        fcitx5_running: true,
+        fcitx5_pid: Some(4242),
+        unit: Some("fcitx5.service".into()),
+        route: "systemd user unit fcitx5.service".into(),
+        drop_in_path: Some(PathBuf::from(
+            "/scratch/systemd/user/fcitx5.service.d/x.conf",
+        )),
+        payload_dir: PathBuf::from("/scratch/.local/share/warp-scribe/fcitx5"),
+        library_path: PathBuf::from(
+            "/scratch/.local/share/warp-scribe/fcitx5/libwarp_scribe_commit.so",
+        ),
+        addon_conf_path: PathBuf::from("/scratch/.config/fcitx5/addon/warp_scribe_commit.conf"),
+        notes: if restart_needed {
+            vec!["restart fcitx5 to load the newly installed addon".into()]
+        } else {
+            Vec::new()
+        },
+        manual_steps: Vec::new(),
+    }
+}
+
+pub fn fake_install_outcome(changed: bool, loaded: bool, restart_needed: bool) -> AddonInstallView {
+    AddonInstallView {
+        changed,
+        daemon_reloaded: changed,
+        daemon_reload_error: None,
+        fallback: Vec::new(),
+        status: fake_addon_status(true, loaded, restart_needed),
+    }
+}
+
+pub fn scratch_environment(home: &Path, executable: &str) -> HostEnvironment {
+    scratch_environment_with(home, executable, &[])
+}
+
+pub fn scratch_environment_with(
+    home: &Path,
+    executable: &str,
+    extra: &[(&str, &str)],
+) -> HostEnvironment {
+    let mut pairs = vec![("HOME", home.to_string_lossy().into_owned())];
+    for (key, value) in extra {
+        pairs.push((*key, (*value).to_string()));
+    }
+    let env = Env::new(pairs);
+    let paths = Paths::discover(&env).expect("scratch paths");
+    HostEnvironment {
+        env,
+        paths,
+        executable: PathBuf::from(executable),
+    }
+}
+
+pub struct Probe {
+    pub host: Entity<Host>,
+    pub events: mpsc::Sender<HostEvent>,
+    pub core: FakeCore,
+    pub services: FakeServices,
+}
+
+pub struct ProbeOptions {
+    pub launch: Launch,
+    pub initial_section: MainSection,
+    pub environment: Option<HostEnvironment>,
+}
+
+impl Default for ProbeOptions {
+    fn default() -> Self {
+        Self {
+            launch: Launch::default(),
+            initial_section: MainSection::Settings,
+            environment: None,
+        }
+    }
+}
+
+pub fn start_probe(
+    cx: &mut TestAppContext,
+    core: FakeCore,
+    services: FakeServices,
+    options: ProbeOptions,
+) -> Probe {
+    cx.update(gpui_kit::init);
+    cx.update(warp_scribe::theme::apply_kit_theme);
+    let (events_tx, events_rx) = mpsc::channel();
+    let config = HostConfig {
+        launch: options.launch,
+        overlay_policy: OverlayPolicy::WaylandLayerShell,
+        core: Box::new(core.clone()),
+        events_tx: events_tx.clone(),
+        events_rx,
+        start_tray: false,
+        environment: options.environment,
+        initial_section: options.initial_section,
+        initial_license_open: false,
+    };
+    let host = cx.update(|cx| cx.new(|cx| Host::new(config, cx)));
+    let services_for_host = services.clone();
+    host.update(cx, |host, cx| {
+        host.set_panel_services(Arc::new(services_for_host));
+        host.start(cx);
+    });
+    cx.run_until_parked();
+    Probe {
+        host,
+        events: events_tx,
+        core,
+        services,
+    }
+}
+
+pub fn main_window(probe: &Probe, cx: &TestAppContext) -> Option<AnyWindowHandle> {
+    probe.host.read_with(cx, |host, _| host.main_window())
+}
+
+/// Open the real MainWindow at an explicit headless window size (used for the
+/// minimum-window layout and tall-settings probes). Start the probe with a
+/// background launch so the host itself opens no window.
+pub fn open_panel_window(
+    cx: &mut TestAppContext,
+    probe: &Probe,
+    width: f32,
+    height: f32,
+) -> AnyWindowHandle {
+    let host = probe.host.clone();
+    let (window, _view) = cx.update(|cx| {
+        let bounds = gpui::Bounds::new(gpui::point(px(0.), px(0.)), size(px(width), px(height)));
+        gpui_kit::open_window(
+            gpui::WindowOptions {
+                window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                app_id: Some("warp-scribe".into()),
+                ..Default::default()
+            },
+            cx,
+            move |window, cx| {
+                let host = host.clone();
+                cx.new(move |cx| MainWindow::new(host, window, cx))
+            },
+        )
+        .expect("open panel test window")
+    });
+    cx.run_until_parked();
+    window
+}
+
+pub fn visual(main: AnyWindowHandle, cx: &mut TestAppContext) -> &'static mut VisualTestContext {
+    let view = VisualTestContext::from_window(main, cx).into_mut();
+    view.run_until_parked();
+    view.update(|window, cx| drop(window.draw(cx)));
+    view
+}
+
+pub fn root_entity(view: &mut VisualTestContext, main: AnyWindowHandle) -> Entity<MainWindow> {
+    let any = view
+        .update_window(main, |root, _, _| root)
+        .expect("root view");
+    if let Ok(root) = any.clone().downcast::<gpui_kit::base::Root>() {
+        let inner = view.update(|_, cx| root.read(cx).view().clone());
+        return match inner.downcast::<MainWindow>() {
+            Ok(entity) => entity,
+            Err(_) => panic!("MainWindow root"),
+        };
+    }
+    match any.downcast::<MainWindow>() {
+        Ok(entity) => entity,
+        Err(_) => panic!("MainWindow root"),
+    }
+}
+
+pub fn redraw(view: &mut VisualTestContext) {
+    view.update(|window, cx| drop(window.draw(cx)));
+}
+
+pub fn click(view: &mut VisualTestContext, selector: &str) {
+    let selector: &'static str = Box::leak(selector.to_string().into_boxed_str());
+    let bounds = view
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("{selector} missing from the frame"));
+    let center = Point {
+        x: bounds.origin.x + bounds.size.width / 2.,
+        y: bounds.origin.y + bounds.size.height / 2.,
+    };
+    view.simulate_click(center, Modifiers::default());
+    view.run_until_parked();
+    redraw(view);
+}
+
+/// Advance the fake clock one pump tick, draw, and run the foreground pump.
+pub fn pump(cx: &mut TestAppContext, view: Option<&mut VisualTestContext>) {
+    cx.executor().advance_clock(Duration::from_millis(60));
+    cx.run_until_parked();
+    if let Some(view) = view {
+        redraw(view);
+    }
+    cx.executor().advance_clock(Duration::from_millis(60));
+    cx.run_until_parked();
+}
+
+/// Pump until `condition` holds, bounded so a stuck job fails clearly.
+pub fn pump_until(
+    cx: &mut TestAppContext,
+    view: &mut VisualTestContext,
+    mut condition: impl FnMut(&mut VisualTestContext) -> bool,
+) {
+    for _ in 0..30 {
+        cx.executor().advance_clock(Duration::from_millis(60));
+        cx.run_until_parked();
+        redraw(view);
+        if condition(view) {
+            return;
+        }
+    }
+    panic!("condition was not reached after pumping the timer loop");
+}
+
+pub fn focus_and_type(
+    view: &mut VisualTestContext,
+    handle: &gpui::FocusHandle,
+    text: &str,
+    enter: bool,
+) {
+    view.update(|window, cx| window.focus(handle, cx));
+    view.simulate_keystrokes("ctrl-a");
+    view.simulate_input(text);
+    if enter {
+        view.simulate_keystrokes("enter");
+    }
+    view.run_until_parked();
+    redraw(view);
+}
+
+/// Focus a stored action-button handle and activate it with Enter. Works for
+/// controls scrolled below the viewport, where a coordinate click would miss.
+pub fn press_action(view: &mut VisualTestContext, focus: gpui::FocusHandle) {
+    view.update(|window, cx| window.focus(&focus, cx));
+    view.simulate_keystrokes("enter");
+    view.run_until_parked();
+    redraw(view);
+}
+
+pub fn set_window_size(cx: &mut TestAppContext, main: AnyWindowHandle, width: f32, height: f32) {
+    cx.update_window(main, |_, window, _| {
+        window.resize(size(px(width), px(height)));
+    })
+    .expect("resize main window");
+    cx.run_until_parked();
+}
+
+pub fn seed_history(paths: &Paths, texts: &[&str]) -> Arc<Mutex<History>> {
+    let (mut history, _warnings) = History::open(&paths.history_file);
+    for (index, text) in texts.iter().enumerate() {
+        let entry = Entry::finished(
+            "scribe_v3_live",
+            "auto",
+            *text,
+            Duration::from_secs(1),
+            1_700_000_000_000 + index as u64,
+        );
+        history.append(entry).expect("seed history entry");
+    }
+    Arc::new(Mutex::new(history))
+}
+
+pub fn get_field_value(
+    view: &mut VisualTestContext,
+    root: &Entity<MainWindow>,
+    key: &str,
+) -> Option<String> {
+    view.update(|_, cx| root.read(cx).settings_field_value(key, cx))
+}
+
+pub fn field_focus(
+    view: &mut VisualTestContext,
+    root: &Entity<MainWindow>,
+    key: &str,
+) -> gpui::FocusHandle {
+    view.update(|_, cx| root.read(cx).settings_field_focus(key, cx))
+        .unwrap_or_else(|| panic!("settings field focus {key} missing"))
+}
+
+pub fn onboarding_field_focus(
+    view: &mut VisualTestContext,
+    root: &Entity<MainWindow>,
+) -> gpui::FocusHandle {
+    view.update(|_, cx| root.read(cx).onboarding_field_focus("api_key", cx))
+        .expect("onboarding key field focus")
+}
+
+pub fn onboarding_field_value(
+    view: &mut VisualTestContext,
+    root: &Entity<MainWindow>,
+) -> Option<String> {
+    view.update(|_, cx| root.read(cx).onboarding_field_value("api_key", cx))
+}
+
+pub fn bounds_inside_viewport(
+    view: &mut VisualTestContext,
+    selector: &'static str,
+    width: f32,
+    height: f32,
+) -> bool {
+    let Some(bounds) = view.debug_bounds(selector) else {
+        return false;
+    };
+    bounds.left() >= px(-1.)
+        && bounds.top() >= px(-1.)
+        && bounds.right() <= px(width) + px(1.)
+        && bounds.bottom() <= px(height) + px(1.)
+}
+
+/// Create an old omarchy-scribe config tree (read-only fixture) and run the
+/// real one-time importer into the scratch HOME. The old tree is left
+/// untouched; the report lands at `paths.import_report_file`.
+pub fn seed_old_data(paths: &Paths, env: &Env) -> ImportOutcome {
+    if let Some(parent) = paths.old.config_file.parent() {
+        std::fs::create_dir_all(parent).expect("old config dir");
+    }
+    std::fs::write(
+        &paths.old.config_file,
+        "model = \"scribe_v2_realtime\"\n\
+         language = \"auto\"\n\
+         osd = true\n\
+         keep_audio = true\n\
+         key_file = \"/tmp/old-key-not-present\"\n\
+         history_retention_days = 14\n",
+    )
+    .expect("old config fixture");
+    if let Some(parent) = paths.old.language_file.parent() {
+        std::fs::create_dir_all(parent).expect("old language dir");
+    }
+    std::fs::write(&paths.old.language_file, "tr\n").expect("old desktop language");
+    if let Some(parent) = paths.old.history_file.parent() {
+        std::fs::create_dir_all(parent).expect("old history dir");
+    }
+    std::fs::write(&paths.old.history_file, "old history body\n").expect("old history fixture");
+    std::fs::create_dir_all(&paths.old.recordings_dir).expect("old recordings dir");
+    import::run(paths, env, &ImportOptions::first_run())
+}

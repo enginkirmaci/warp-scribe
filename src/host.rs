@@ -38,6 +38,7 @@ use gpui::{
 };
 use warp_scribe_core::autostart;
 use warp_scribe_core::history::History;
+use warp_scribe_core::onboarding;
 use warp_scribe_core::paths::{Env, Paths};
 use warp_scribe_core::session::Phase;
 use warp_scribe_core::settings::{self, Settings, SettingsSnapshot, WindowBox};
@@ -48,6 +49,7 @@ use crate::core_host::{
 };
 use crate::hud::BANDS;
 use crate::overlay::{self, OverlayMode, OverlayPolicy, OverlayView};
+use crate::panel::{NoopServices, PanelServices};
 use crate::tray::{TrayLink, TrayPhase, TrayState};
 use crate::ui::window::MainWindow;
 
@@ -63,14 +65,17 @@ pub const DEFAULT_WINDOW_H: f32 = 960.;
 pub const MIN_WINDOW_W: f32 = 640.;
 pub const MIN_WINDOW_H: f32 = 480.;
 
-/// The main window's rail sections. T22 owns the shell; T25 fills History and
-/// T30/T31 fill Settings.
+/// The main window's rail sections. T22 owns the shell; T25 fills History,
+/// T30/T31 fill Settings and T32 adds the first-run Onboarding route (not a
+/// rail item: opened at start for an incomplete fresh HOME and from Settings
+/// when the owner wants to run setup again).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MainSection {
     #[default]
     History,
     Settings,
     About,
+    Onboarding,
 }
 
 impl MainSection {
@@ -79,6 +84,7 @@ impl MainSection {
         match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
             Some("settings") => Self::Settings,
             Some("about") => Self::About,
+            Some("onboarding") => Self::Onboarding,
             _ => Self::History,
         }
     }
@@ -88,6 +94,7 @@ impl MainSection {
             Self::History => "history",
             Self::Settings => "settings",
             Self::About => "about",
+            Self::Onboarding => "onboarding",
         }
     }
 }
@@ -214,7 +221,7 @@ pub struct Host {
     launch: Launch,
     overlay_policy: OverlayPolicy,
     overlay_error: Option<String>,
-    core: Box<dyn CoreBackend>,
+    core: Arc<dyn CoreBackend>,
     tray: Option<TrayLink>,
     tray_status: TrayStatus,
     events_tx: Sender<HostEvent>,
@@ -234,6 +241,13 @@ pub struct Host {
     settings_error: Option<String>,
     section: MainSection,
     license_open: bool,
+    /// Whether the one-time onboarding marker says setup is complete; `None`
+    /// when the host has no data folder (headless probes that only exercise
+    /// window/tray/overlay state).
+    onboarding_complete: Option<bool>,
+    /// The T30–T32 panel operations; default no-op for headless probes, set to
+    /// [`crate::panel::ProductionServices`] by `main` before `start`.
+    panel_services: Arc<dyn PanelServices>,
     overlay_mode: OverlayMode,
     overlay_until: Option<Instant>,
     /// A creation/policy failure for this mode is not retried every pump;
@@ -277,7 +291,7 @@ impl Host {
             launch,
             overlay_policy,
             overlay_error: None,
-            core,
+            core: Arc::from(core),
             tray,
             tray_status,
             events_tx,
@@ -298,6 +312,8 @@ impl Host {
                 initial_section
             },
             license_open: initial_license_open,
+            onboarding_complete: None,
+            panel_services: Arc::new(NoopServices),
             overlay_mode: OverlayMode::Hidden,
             overlay_until: None,
             overlay_failed_mode: None,
@@ -343,6 +359,21 @@ impl Host {
             }
         })
         .detach();
+
+        // The first-run route is decided once at launch: a fresh HOME (no
+        // completion marker) opens Onboarding instead of History, unless a
+        // capture hook explicitly asked for another section. Completed users
+        // go straight to History and never see the flow again.
+        self.onboarding_complete = self
+            .environment
+            .as_ref()
+            .map(|environment| onboarding::is_complete(&environment.paths));
+        if self.onboarding_complete == Some(false)
+            && self.section == MainSection::History
+            && !self.license_open
+        {
+            self.section = MainSection::Onboarding;
+        }
 
         // Settings first: the main window opens with the remembered box and
         // the tray/overlay know show_popup / reduce_motion before the first
@@ -1094,6 +1125,108 @@ impl Host {
         self.open_or_raise_main(cx);
     }
 
+    /// Replace the panel operations used by Settings/Onboarding. Production
+    /// calls this with [`crate::panel::ProductionServices`] before `start`;
+    /// existing headless probes keep the safe no-op default.
+    pub fn set_panel_services(&mut self, services: Arc<dyn PanelServices>) {
+        self.panel_services = services;
+    }
+
+    pub fn panel_services(&self) -> Arc<dyn PanelServices> {
+        Arc::clone(&self.panel_services)
+    }
+
+    /// `Some(true/false)` when the host has a data folder and a completion
+    /// marker; `None` for environment-free probes.
+    pub fn onboarding_complete(&self) -> Option<bool> {
+        self.onboarding_complete
+    }
+
+    /// True for a fresh HOME whose guided first run has not been completed.
+    pub fn onboarding_pending(&self) -> bool {
+        self.onboarding_complete == Some(false)
+    }
+
+    /// Open the onboarding flow from Settings (works for completed users who
+    /// want to review setup again).
+    pub fn open_onboarding(&mut self, cx: &mut Context<Self>) {
+        self.section = MainSection::Onboarding;
+        self.license_open = false;
+        cx.notify();
+    }
+
+    /// Mark the guided first run complete (idempotent) and open History.
+    /// Dismissing/skipping never calls this: an incomplete setup stays honest.
+    pub fn finish_onboarding(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        let Some(environment) = &self.environment else {
+            return Err("the app data folder is unavailable in this host".to_string());
+        };
+        onboarding::mark_complete(&environment.paths)
+            .map_err(|error| format!("could not record onboarding completion: {error}"))?;
+        self.onboarding_complete = Some(true);
+        self.section = MainSection::History;
+        self.license_open = false;
+        cx.notify();
+        Ok(())
+    }
+
+    /// Leave the onboarding flow without marking it complete. History keeps a
+    /// visible route back into setup for an incomplete first run.
+    pub fn skip_onboarding(&mut self, cx: &mut Context<Self>) {
+        self.section = MainSection::History;
+        self.license_open = false;
+        cx.notify();
+    }
+
+    /// Number of stored history entries, when the backend exposes history.
+    pub fn history_count(&self) -> Option<usize> {
+        self.core.history().map(|history| {
+            history
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len()
+        })
+    }
+
+    /// The core backend behind the host, so T25/T30 background jobs can call
+    /// its blocking history clear/paste operations off the GPUI thread.
+    pub fn core_backend(&self) -> Arc<dyn CoreBackend> {
+        Arc::clone(&self.core)
+    }
+
+    /// Count (`confirm = false`) or clear (`confirm = true`) history through
+    /// the core's serialized history/door path. Returns the exact count before
+    /// clearing. Blocking: callers must run this off the GPUI foreground thread
+    /// (the T30 History clear link and T25's view share this seam).
+    pub fn history_clear(&self, confirm: bool) -> Result<usize, String> {
+        let count = if confirm {
+            self.core
+                .history()
+                .map(|history| {
+                    history
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .len()
+                })
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let result = self.core.history_clear(confirm)?;
+        if confirm {
+            Ok(if result > 0 { result } else { count })
+        } else {
+            Ok(result)
+        }
+    }
+
+    /// Re-paste the newest (or selected) history entry through the core's
+    /// target-verified paste helper. Blocking; T25 runs it off the foreground
+    /// thread. Returns the safe outcome string (`committed` / `copied`).
+    pub fn paste_last_history(&self, id: Option<&str>) -> Result<String, String> {
+        self.core.paste_last(id)
+    }
+
     pub fn set_section(&mut self, section: MainSection, cx: &mut Context<Self>) {
         self.section = section;
         if section != MainSection::About {
@@ -1293,9 +1426,9 @@ fn open_main_window(
     let mut options = main_window_options();
     options.window_bounds = Some(WindowBounds::Windowed(bounds));
     let view_host = host.clone();
-    let (window, _view) = gpui_kit::open_window(options, cx, move |_window, cx| {
+    let (window, _view) = gpui_kit::open_window(options, cx, move |window, cx| {
         let view_host = view_host.clone();
-        cx.new(move |cx| MainWindow::new(view_host, cx))
+        cx.new(move |cx| MainWindow::new(view_host, window, cx))
     })?;
     Ok(window)
 }

@@ -634,6 +634,44 @@ impl CoreBackend for CoreLink {
         Some(self.handle.history())
     }
 
+    fn history_clear(&self, confirm: bool) -> Result<usize, String> {
+        let before = self
+            .handle
+            .history()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len();
+        if !confirm {
+            return Ok(before);
+        }
+        let response = self
+            .handle
+            .history_clear(true)
+            .map_err(|error| error.to_string())?;
+        if !response.ok {
+            return Err(response
+                .error
+                .unwrap_or_else(|| "the core refused to clear history".into()));
+        }
+        Ok(before)
+    }
+
+    fn paste_last(&self, id: Option<&str>) -> Result<String, String> {
+        let response = self
+            .handle
+            .paste_last(id)
+            .map_err(|error| error.to_string())?;
+        if !response.ok {
+            return Err(response
+                .error
+                .unwrap_or_else(|| "the core refused to paste the history entry".into()));
+        }
+        Ok(response
+            .paste_outcome
+            .or(response.note)
+            .unwrap_or_else(|| "completed".into()))
+    }
+
     fn retry_last(&self) -> bool {
         self.handle.retry_last()
     }

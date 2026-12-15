@@ -1,9 +1,9 @@
 //! The real Warp Scribe main window (T22): the family titlebar and rail with
-//! History (default), About and Settings pinned to the bottom, and the kit
-//! About screen with Warp Scribe's MIT identity, version facts, installed
-//! siblings, `Copy version` and the full MIT licence dialog. T25 fills the
-//! History pane and T30/T31 fill Settings; the shell and navigation are real
-//! here.
+//! History (default), About and Settings pinned to the bottom, the kit About
+//! screen, the T30/T31 Settings panes, the T32 first-run Onboarding page and
+//! the live History clear action the Settings link reaches. The shell,
+//! navigation and these surfaces are real here; T25's full History list,
+//! search, detail and re-paste build on the same page later.
 
 use gpui::prelude::*;
 use gpui::{
@@ -14,13 +14,22 @@ use warpui_kit_core::about::{self, AppId, Member};
 use warpui_kit_core::{icon, shell};
 
 use super::about as scribe_about;
+use super::onboarding::{OnboardingSeed, OnboardingUi};
+use super::settings::{SettingsSeed, SettingsUi};
+use super::widgets::keyboard_button;
 use crate::host::{Host, MainSection};
 use crate::theme;
 
 /// The main window view. It observes the host so section changes, phase
 /// updates and settings repaint it.
 pub struct MainWindow {
-    host: Entity<Host>,
+    pub(super) host: Entity<Host>,
+    pub(super) settings_ui: SettingsUi,
+    pub(super) onboarding_ui: OnboardingUi,
+    pub(super) history_clear_armed: bool,
+    pub(super) history_clearing: bool,
+    pub(super) history_notice: Option<String>,
+    pub(super) history_error: Option<String>,
     about_members: Vec<Member>,
     about_selected: AppId,
     about_scanning: bool,
@@ -36,8 +45,8 @@ impl MainWindow {
     /// The production window: the running app's row is present immediately;
     /// installed siblings are scanned off the UI thread the first time About
     /// is shown.
-    pub fn new(host: Entity<Host>, cx: &mut Context<Self>) -> Self {
-        Self::build(host, scribe_about::seeded_members(), true, cx)
+    pub fn new(host: Entity<Host>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::build(host, scribe_about::seeded_members(), true, window, cx)
     }
 
     /// Build the window with an explicit family list (headless probes can seed
@@ -46,20 +55,37 @@ impl MainWindow {
         host: Entity<Host>,
         members: Vec<Member>,
         scan_about: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::build(host, members, scan_about, cx)
+        Self::build(host, members, scan_about, window, cx)
     }
 
     fn build(
         host: Entity<Host>,
         about_members: Vec<Member>,
         scan_about: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        cx.observe(&host, |_, _, cx| cx.notify()).detach();
-        Self {
+        let settings_seed = SettingsSeed::from_host(host.read(cx));
+        let onboarding_seed = OnboardingSeed::from_host(host.read(cx));
+        let settings_ui = SettingsUi::new(settings_seed, window, cx);
+        let onboarding_ui = OnboardingUi::new(onboarding_seed, window, cx);
+        cx.observe(&host, |this, host, cx| {
+            let host = host.read(cx);
+            this.sync_settings_from_host(host);
+            cx.notify();
+        })
+        .detach();
+        let mut window = Self {
             host,
+            settings_ui,
+            onboarding_ui,
+            history_clear_armed: false,
+            history_clearing: false,
+            history_notice: None,
+            history_error: None,
             about_members,
             about_selected: AppId::Scribe,
             about_scanning: false,
@@ -67,7 +93,10 @@ impl MainWindow {
             scan_about,
             titlebar_drag_pressed: false,
             zoom_retry: false,
-        }
+        };
+        window.subscribe_settings_fields(cx);
+        window.subscribe_onboarding_fields(cx);
+        window
     }
 
     /// Re-read the installed family off the foreground thread. `detect_members`
@@ -265,8 +294,75 @@ impl MainWindow {
             .into_any_element()
     }
 
-    fn render_history_page(&self) -> AnyElement {
-        div()
+    fn render_history_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let count = self.host.read(cx).history_count();
+        let available = count.is_some();
+        let count = count.unwrap_or(0);
+        let clearing = self.history_clearing;
+        let armed = self.history_clear_armed;
+        let notice = self.history_notice.clone();
+        let error = self.history_error.clone();
+
+        let clear_focus = self
+            .settings_ui
+            .focus
+            .get("history_clear")
+            .cloned()
+            .unwrap_or_else(|| cx.focus_handle());
+        let confirm_focus = self
+            .settings_ui
+            .focus
+            .get("history_clear_confirm")
+            .cloned()
+            .unwrap_or_else(|| cx.focus_handle());
+        let cancel_focus = self
+            .settings_ui
+            .focus
+            .get("history_clear_cancel")
+            .cloned()
+            .unwrap_or_else(|| cx.focus_handle());
+        let clear_entity = cx.entity();
+        let confirm_entity = cx.entity();
+        let cancel_entity = cx.entity();
+        let clear_button = keyboard_button(
+            "history-clear",
+            "Clear history…",
+            warpui_kit_core::controls::BtnKind::Chip,
+            available && count > 0 && !clearing,
+            &clear_focus,
+            move |_window, cx| {
+                clear_entity.update(cx, |this, cx| this.history_clear_arm(cx));
+            },
+        );
+        let confirm_button = keyboard_button(
+            "history-clear-confirm",
+            if clearing {
+                "Clearing…".to_string()
+            } else {
+                format!(
+                    "Clear {count} {}",
+                    if count == 1 { "entry" } else { "entries" }
+                )
+            },
+            warpui_kit_core::controls::BtnKind::Primary(theme::on_accent()),
+            available && count > 0 && !clearing,
+            &confirm_focus,
+            move |_window, cx| {
+                confirm_entity.update(cx, |this, cx| this.history_clear_confirm(cx));
+            },
+        );
+        let cancel_button = keyboard_button(
+            "history-clear-cancel",
+            "Cancel",
+            warpui_kit_core::controls::BtnKind::Chip,
+            !clearing,
+            &cancel_focus,
+            move |_window, cx| {
+                cancel_entity.update(cx, |this, cx| this.history_clear_cancel(cx));
+            },
+        );
+
+        let mut page = div()
             .debug_selector(|| "scribe-history-page".into())
             .flex_1()
             .min_w_0()
@@ -285,43 +381,78 @@ impl MainWindow {
                 div()
                     .text_size(px(theme::font_body()))
                     .text_color(theme::text_dim())
+                    .whitespace_normal()
                     .child(
-                        "Your dictation history appears here in T25, with search, detail, \
-                         copy and re-paste. Nothing is shown yet so this shell never invents \
-                         entries.",
+                        "History is kept locally as text and metadata, never audio paths. \
+                         Clearing asks once with the exact entry count; the full list, search, \
+                         detail and re-paste are the next History step.",
                     ),
-            )
-            .into_any_element()
-    }
-
-    fn render_settings_page(&self) -> AnyElement {
-        div()
-            .debug_selector(|| "scribe-settings-page".into())
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .p(px(24.))
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(
+            );
+        if available {
+            page = page.child(
                 div()
-                    .text_size(px(theme::font_screen_title()))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child("Settings"),
-            )
-            .child(
+                    .debug_selector(|| "history-count".into())
+                    .text_size(px(theme::font_body()))
+                    .text_color(theme::text())
+                    .child(format!(
+                        "{count} stored {}",
+                        if count == 1 { "entry" } else { "entries" }
+                    )),
+            );
+        } else {
+            page = page.child(
                 div()
+                    .debug_selector(|| "history-unavailable".into())
                     .text_size(px(theme::font_body()))
                     .text_color(theme::text_dim())
-                    .child(
-                        "The settings controls arrive in T30–T31. Start at login, close to \
-                         tray, show popup and reduce motion already apply live from the \
-                         settings file and the tray; palette and text size follow the shared \
-                         suite controls.",
-                    ),
-            )
-            .into_any_element()
+                    .child("History is not available in this host."),
+            );
+        }
+        if let Some(notice) = notice {
+            page = page.child(
+                div()
+                    .debug_selector(|| "history-notice".into())
+                    .text_size(px(theme::font_meta()))
+                    .text_color(theme::text_dim())
+                    .child(notice),
+            );
+        }
+        if let Some(error) = error {
+            page = page.child(
+                div()
+                    .debug_selector(|| "history-error".into())
+                    .whitespace_normal()
+                    .text_size(px(theme::font_meta()))
+                    .text_color(warpui_kit_core::palette::DANGER)
+                    .child(error),
+            );
+        }
+        if armed {
+            page = page
+                .child(
+                    div()
+                        .debug_selector(|| "history-clear-confirm-text".into())
+                        .whitespace_normal()
+                        .text_size(px(theme::font_body()))
+                        .text_color(theme::text())
+                        .child(format!(
+                            "Clear all {count} history {}? This cannot be undone.",
+                            if count == 1 { "entry" } else { "entries" }
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(confirm_button)
+                        .child(cancel_button),
+                );
+        } else {
+            page = page.child(div().flex().flex_row().child(clear_button));
+        }
+        page.into_any_element()
     }
 
     fn render_about_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -364,11 +495,74 @@ impl MainWindow {
             .into_any_element()
     }
 
-    fn render_stage(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        match self.host.read(cx).section() {
-            MainSection::History => self.render_history_page(),
-            MainSection::Settings => self.render_settings_page(),
+    fn render_onboarding_banner(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let focus = self
+            .settings_ui
+            .focus
+            .get("continue_setup")
+            .cloned()
+            .unwrap_or_else(|| cx.focus_handle());
+        let entity = cx.entity();
+        let button = keyboard_button(
+            "not-ready-continue-setup",
+            "Continue setup",
+            warpui_kit_core::controls::BtnKind::Chip,
+            true,
+            &focus,
+            move |_window, cx| {
+                entity.update(cx, |this, cx| {
+                    this.host.update(cx, |host, cx| host.open_onboarding(cx));
+                });
+            },
+        );
+        div()
+            .debug_selector(|| "onboarding-not-ready-banner".into())
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_3()
+            .flex_shrink_0()
+            .px(px(24.))
+            .py_2()
+            .bg(theme::well())
+            .border_b_1()
+            .border_color(theme::hairline())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_size(px(theme::font_body()))
+                    .text_color(theme::text_dim())
+                    .child("Setup is not finished. Continue setup to finish the API key, fcitx5 addon and Right Alt keybinding."),
+            )
+            .child(button)
+            .into_any_element()
+    }
+
+    fn render_stage(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let (section, pending) = {
+            let host = self.host.read(cx);
+            (host.section(), host.onboarding_pending())
+        };
+        let page = match section {
+            MainSection::History => self.render_history_page(cx),
+            MainSection::Settings => self.render_settings_page(window, cx),
             MainSection::About => self.render_about_page(cx),
+            MainSection::Onboarding => self.render_onboarding_page(window, cx),
+        };
+        if pending && section != MainSection::Onboarding {
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .child(self.render_onboarding_banner(cx))
+                .child(page)
+                .into_any_element()
+        } else {
+            page
         }
     }
 }
@@ -383,7 +577,7 @@ impl Render for MainWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let titlebar = self.render_titlebar(window, cx);
         let rail = self.render_rail(cx);
-        let stage = self.render_stage(cx);
+        let stage = self.render_stage(window, cx);
         let (license_open, section) = {
             let host = self.host.read(cx);
             (host.license_open(), host.section())
