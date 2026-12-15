@@ -79,18 +79,19 @@ pub fn keyboard_button(
 pub fn keyboard_segmented(
     prefix: &'static str,
     choices: Vec<Choice>,
-    keys: &'static [&'static str],
+    keys: Vec<&'static str>,
     focus: &FocusHandle,
     on_pick: impl Fn(&'static str, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let on_pick: Pick = Rc::new(on_pick);
     let click_pick = Rc::clone(&on_pick);
     let kit_choices = choices.clone();
+    let click_keys = keys.clone();
     let kit = warpui_kit_core::settings::segmented(
         prefix,
         kit_choices,
         move |picked: SharedString, window, cx| {
-            if let Some(key) = keys.iter().find(|key| **key == picked.as_ref()) {
+            if let Some(key) = click_keys.iter().find(|key| **key == picked.as_ref()) {
                 click_pick(key, window, cx);
             }
         },

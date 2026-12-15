@@ -5,7 +5,7 @@
 //! `warp-scribe-core` (T19) behind [`CoreBackend`]; this entity never
 //! constructs a session. It reads the cached snapshot, forwards tray/window
 //! commands to the core and applies the resulting state to the tray, the
-//! overlay and the placeholder main window on a timer pump.
+//! overlay and the main window on a timer pump.
 //!
 //! Hard rules from the T07 gate, kept here:
 //!
@@ -41,7 +41,7 @@ use warp_scribe_core::history::History;
 use warp_scribe_core::onboarding;
 use warp_scribe_core::paths::{Env, Paths};
 use warp_scribe_core::session::Phase;
-use warp_scribe_core::settings::{self, Settings, SettingsSnapshot, WindowBox};
+use warp_scribe_core::settings::{Settings, SettingsSnapshot, WindowBox};
 
 use crate::core_host::{
     CoreBackend, CoreCommand, CoreSnapshot, CoreUpdate, FinishOutcome, HeldPlayer,
@@ -247,6 +247,9 @@ pub struct Host {
     settings_snapshot: Option<SettingsSnapshot>,
     settings_notice: Option<String>,
     settings_error: Option<String>,
+    /// The last window box sent to the core. A rejected write is not retried
+    /// every pump tick; the next actual move tries again.
+    window_box_attempt: Option<WindowBox>,
     section: MainSection,
     license_open: bool,
     /// Whether the one-time onboarding marker says setup is complete; `None`
@@ -277,6 +280,10 @@ pub struct Host {
     paste_outcome: Option<String>,
     paste_notice: Option<String>,
     paste_error: Option<String>,
+    /// Last observed `(entry count, newest entry id)` of the shared history
+    /// document: the pump compares it so external mutations (CLI clear,
+    /// controller append/delete) repaint the open History view.
+    history_signature: Option<(usize, Option<String>)>,
     quitting: bool,
 }
 
@@ -324,6 +331,7 @@ impl Host {
             settings_snapshot: None,
             settings_notice: None,
             settings_error: None,
+            window_box_attempt: None,
             section: if initial_license_open {
                 MainSection::About
             } else {
@@ -348,6 +356,7 @@ impl Host {
             paste_outcome: None,
             paste_notice: None,
             paste_error: None,
+            history_signature: None,
             quitting: false,
         }
     }
@@ -408,6 +417,9 @@ impl Host {
         } else {
             self.reconcile_autostart();
         }
+        // Seed the history signature before the first window draws so only
+        // later external mutations trigger a History repaint.
+        self.history_signature = self.current_history_signature();
 
         if !self.launch.background {
             self.open_or_raise_main(cx);
@@ -500,6 +512,9 @@ impl Host {
         if self.track_window_box(cx) {
             changed = true;
         }
+        if self.track_history() {
+            changed = true;
+        }
         if changed {
             cx.notify();
         }
@@ -579,6 +594,7 @@ impl Host {
     fn apply_snapshot(&mut self, snapshot: CoreSnapshot, cx: &mut Context<Self>) {
         let now = cx.background_executor().now();
         let phase_changed = self.snapshot.phase != snapshot.phase;
+        let previous_error = self.snapshot.last_error.clone();
         let snapshot_partial = snapshot.partial.clone();
         self.snapshot = snapshot;
         if phase_changed {
@@ -625,21 +641,26 @@ impl Host {
                 }
             }
             Phase::Error => {
-                if phase_changed {
+                let new_failure = phase_changed || self.snapshot.last_error != previous_error;
+                if new_failure {
                     self.overlay_failed_mode = None;
-                }
-                match &mut self.overlay_mode {
-                    OverlayMode::Error { message } => {
-                        if let Some(error) = self.snapshot.last_error.as_deref() {
-                            let safe = overlay::safe_error(Some(error));
-                            if *message == overlay::SAFE_ERROR_FALLBACK && safe != *message {
-                                *message = safe;
-                            }
+                    let message = overlay::safe_error(self.snapshot.last_error.as_deref());
+                    match &mut self.overlay_mode {
+                        OverlayMode::Error { message: existing } => {
+                            *existing = message;
                         }
+                        _ => self.start_finished(OverlayMode::Error { message }, now),
                     }
-                    _ => {
-                        let message = overlay::safe_error(self.snapshot.last_error.as_deref());
-                        self.start_finished(OverlayMode::Error { message }, now);
+                } else if let OverlayMode::Error { message } = &mut self.overlay_mode {
+                    // Later snapshots while the phase is still Error (for
+                    // example a held-player release) only refresh the card's
+                    // safe sentence. A card that already dismissed on its
+                    // timer stays dismissed; it must not re-show.
+                    if let Some(error) = self.snapshot.last_error.as_deref() {
+                        let safe = overlay::safe_error(Some(error));
+                        if *message == overlay::SAFE_ERROR_FALLBACK && safe != *message {
+                            *message = safe;
+                        }
                     }
                 }
             }
@@ -984,7 +1005,7 @@ impl Host {
         if let Ok(Some(boxed)) =
             window.update(cx, |_, window, _| window_box_of(window.window_bounds()))
         {
-            self.record_window_box(boxed);
+            self.record_window_box(boxed, cx);
         }
         if window
             .update(cx, |_, window, _| window.remove_window())
@@ -1266,7 +1287,7 @@ impl Host {
         if let Ok(Some(boxed)) =
             window.update(cx, |_, window, _| window_box_of(window.window_bounds()))
         {
-            self.record_window_box(boxed);
+            self.record_window_box(boxed, cx);
         }
         if window
             .update(cx, |_, window, _| window.remove_window())
@@ -1459,7 +1480,7 @@ impl Host {
         self.overlay_input_region_failure = fail;
     }
 
-    /// A one-line summary of the overlay's state for the placeholder window.
+    /// A one-line summary of the overlay's state for probes and surface text.
     pub fn overlay_status_label(&self) -> String {
         if self.overlay_window.is_some() {
             return "shown (layer-shell, non-focusing)".into();
@@ -1532,6 +1553,28 @@ impl Host {
         }
     }
 
+    fn current_history_signature(&self) -> Option<(usize, Option<String>)> {
+        let history = self.core.history()?;
+        let history = history
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Some((
+            history.len(),
+            history.entries().last().map(|entry| entry.id.clone()),
+        ))
+    }
+
+    /// Detect external history mutations on the pump (CLI/controller writes
+    /// share the History document with the view). Returns whether it changed.
+    fn track_history(&mut self) -> bool {
+        let signature = self.current_history_signature();
+        if signature == self.history_signature {
+            return false;
+        }
+        self.history_signature = signature;
+        true
+    }
+
     /// Sample the main window's box on the pump and persist it only when it
     /// moved. Returns whether the settings cache changed.
     fn track_window_box(&mut self, cx: &mut Context<Self>) -> bool {
@@ -1543,39 +1586,28 @@ impl Host {
         else {
             return false;
         };
-        if self.settings.window_box == Some(boxed) {
+        if self.settings.window_box == Some(boxed) || self.window_box_attempt == Some(boxed) {
             return false;
         }
-        self.record_window_box(boxed);
-        true
+        self.record_window_box(boxed, cx)
     }
 
-    fn record_window_box(&mut self, boxed: WindowBox) {
-        if self.settings.window_box == Some(boxed) {
-            return;
+    /// Persist the sampled main-window box through the core's preserving
+    /// settings path and refresh the host cache from the returned snapshot, so
+    /// a concurrent CLI settings change is never overwritten with stale data.
+    fn record_window_box(&mut self, boxed: WindowBox, cx: &mut Context<Self>) -> bool {
+        if self.settings.window_box == Some(boxed) || self.window_box_attempt == Some(boxed) {
+            return false;
         }
-        self.settings.window_box = Some(boxed);
-        if let Some(snapshot) = &mut self.settings_snapshot {
-            snapshot.settings.window_box = Some(boxed);
-        }
-        let Some(environment) = &self.environment else {
-            return;
-        };
-        // window_box is app-only: write it through the versioned settings
-        // store so unknown keys survive and the core's live settings are not
-        // disturbed. A write error is logged and never crashes the UI.
-        match settings::Settings::load(&environment.paths.settings_file) {
-            Ok((mut settings, _warnings)) => {
-                if settings.window_box == Some(boxed) {
-                    return;
-                }
-                settings.window_box = Some(boxed);
-                if let Err(error) = settings.save(&environment.paths.settings_file) {
-                    tracing::warn!("could not persist the window box: {error}");
-                }
+        self.window_box_attempt = Some(boxed);
+        match self.core.set_window_box(Some(boxed)) {
+            Ok(snapshot) => {
+                self.apply_settings_snapshot(snapshot, cx);
+                true
             }
             Err(error) => {
-                tracing::warn!("could not read settings to persist the window box: {error}");
+                tracing::warn!("could not persist the window box: {error}");
+                false
             }
         }
     }

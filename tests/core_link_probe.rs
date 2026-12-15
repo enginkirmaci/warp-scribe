@@ -382,3 +382,153 @@ fn core_link_exposes_live_settings_updates_and_retry_media_commands() {
     link.shutdown();
     assert!(link.handle().is_finished());
 }
+
+#[test]
+fn core_link_window_box_goes_through_the_door_and_refreshes_the_snapshot() {
+    use warp_scribe_core::settings::WindowBox;
+
+    let home = tempfile::tempdir().expect("scratch home");
+    let env = scratch_env(home.path());
+    let paths = warp_scribe_core::paths::Paths::discover(&env).expect("scratch paths");
+    std::fs::create_dir_all(&paths.config_dir).expect("config dir");
+    std::fs::write(
+        &paths.settings_file,
+        r#"{"schema_version":1,"future_knob":true,"reduce_motion":false}"#,
+    )
+    .expect("seed settings with an unknown key");
+    let prepared = control::prepare(&env, false).expect("the core prepares");
+    let handle = control::start_prepared(FakeSession::new(), prepared, None, LiveStatus::default())
+        .expect("the core starts");
+    let link = CoreLink::new(Arc::new(handle));
+    let client = DoorClient::from_paths(&paths).expect("published endpoint");
+
+    let first = WindowBox {
+        x: 40,
+        y: 50,
+        w: 900,
+        h: 700,
+    };
+    let snapshot = CoreBackend::set_window_box(&link, Some(first)).expect("window box saved");
+    assert_eq!(snapshot.settings.window_box, Some(first));
+    assert_eq!(
+        CoreBackend::settings_snapshot(&link)
+            .expect("cached snapshot")
+            .settings
+            .window_box,
+        Some(first)
+    );
+    let raw: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&paths.settings_file).unwrap()).unwrap();
+    assert_eq!(
+        raw["future_knob"], true,
+        "unknown keys survive the core write"
+    );
+    assert_eq!(raw["window_box"]["w"], 900);
+
+    // A CLI settings change arrives before the next window-box save: the
+    // returned snapshot must carry it, not a stale cached copy.
+    let mut change = BTreeMap::new();
+    change.insert("reduce_motion".to_string(), "true".to_string());
+    assert!(
+        client
+            .settings_set(change)
+            .expect("settings_set answers")
+            .ok
+    );
+    let second = WindowBox {
+        x: 11,
+        y: 22,
+        w: 800,
+        h: 600,
+    };
+    let snapshot =
+        CoreBackend::set_window_box(&link, Some(second)).expect("second window box saved");
+    assert_eq!(snapshot.settings.window_box, Some(second));
+    assert!(
+        snapshot.settings.reduce_motion,
+        "the returned snapshot includes the CLI change"
+    );
+    let raw: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&paths.settings_file).unwrap()).unwrap();
+    assert_eq!(raw["future_knob"], true);
+    assert_eq!(raw["reduce_motion"], true);
+    assert_eq!(raw["window_box"]["w"], 800);
+
+    // Clearing the box (None) drops it and leaves the other settings alone.
+    let snapshot = CoreBackend::set_window_box(&link, None).expect("window box cleared");
+    assert_eq!(snapshot.settings.window_box, None);
+    let raw: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&paths.settings_file).unwrap()).unwrap();
+    assert!(raw["window_box"].is_null(), "cleared window_box: {raw}");
+    assert_eq!(raw["future_knob"], true);
+    assert_eq!(raw["reduce_motion"], true);
+
+    let _ = client.quit();
+    assert!(
+        wait_until(
+            || !paths.ipc_port_file.exists() && !paths.ipc_token_file.exists(),
+            Duration::from_secs(3)
+        ),
+        "quit unpublishes the endpoint"
+    );
+    link.shutdown();
+}
+
+#[test]
+fn core_link_serializes_rapid_settings_writes_in_call_order() {
+    let home = tempfile::tempdir().expect("scratch home");
+    let env = scratch_env(home.path());
+    let prepared = control::prepare(&env, false).expect("the core prepares");
+    let paths = prepared.paths.clone();
+    let handle = control::start_prepared(FakeSession::new(), prepared, None, LiveStatus::default())
+        .expect("the core starts");
+    let link = CoreLink::new(Arc::new(handle));
+
+    let mut first = BTreeMap::new();
+    first.insert("reduce_motion".to_string(), "true".to_string());
+    let mut second = BTreeMap::new();
+    second.insert("close_to_tray".to_string(), "false".to_string());
+    link.set_settings(first);
+    link.set_settings(second);
+
+    let mut applied = Vec::new();
+    assert!(
+        wait_until(
+            || {
+                for update in link.take_updates() {
+                    if let CoreUpdate::SettingsApplied(result) = update
+                        && result.ok
+                        && result.snapshot.is_some()
+                    {
+                        applied.push(result.snapshot.unwrap());
+                    }
+                }
+                applied.len() == 2
+            },
+            Duration::from_secs(3)
+        ),
+        "both rapid settings writes return applied snapshots"
+    );
+    assert!(applied[0].settings.reduce_motion);
+    assert!(
+        applied[0].settings.close_to_tray,
+        "the first queued write is applied before the second"
+    );
+    assert!(applied[1].settings.reduce_motion);
+    assert!(!applied[1].settings.close_to_tray);
+    let cached = link.settings_snapshot().expect("cached snapshot");
+    assert!(cached.settings.reduce_motion);
+    assert!(!cached.settings.close_to_tray);
+
+    let _ = DoorClient::from_paths(&paths)
+        .expect("published endpoint")
+        .quit();
+    assert!(
+        wait_until(
+            || !paths.ipc_port_file.exists() && !paths.ipc_token_file.exists(),
+            Duration::from_secs(3)
+        ),
+        "quit unpublishes the endpoint"
+    );
+    link.shutdown();
+}

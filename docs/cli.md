@@ -8,8 +8,8 @@ Warp Scribe ships two binaries from the same package:
   `warp-scribe-core` directly and never imports the GPUI application library.
   It answers `--version` before any core, lock, log or window starts.
 
-> **Documentation status:** interim documentation for v0.1 Linux against the
-> 0.1.34 app baseline (commit `4656c64`). T33's standalone commands (`config`, `history`, `usage`,
+> **Documentation status:** current documentation for v0.1 Linux against the
+> 0.1.35 app baseline (commit `4c49a20`). T33's standalone commands (`config`, `history`, `usage`,
 > `copy-last`, `media`, `transcribe`), `doctor`/`verify-key`, all of T34
 > (`settings`/`settings get`/`settings set`, `retry-last`, `history clear`,
 > `paste-last`), and the T25 History view/re-paste, T30–T31 Settings and T32
@@ -39,6 +39,13 @@ Warp Scribe ships two binaries from the same package:
   never require, launch or create the app/door.
 - A `--version`/`-V` anywhere in the argument list is answered before dispatch
   with the family support line.
+- Running `warp-scribe-cli` with no arguments prints the usage to stderr and
+  exits `2`. This is deliberate: the old app printed its version and exited
+  `0`, but a bare console command is now a usage error like any other missing
+  verb (the version answer is `--version` / `-V`).
+- `history clear` accepts only `--yes`; `--json` remains an ignored global
+  flag. `--limit` and any other extra/unknown argument are usage errors
+  (exit `2`) and never clear or count history.
 
 ## `warp-scribe` (application)
 
@@ -64,7 +71,7 @@ exits. Under `QuitMode::Explicit` no window closure ends the process by itself.
 Support line (`--version` / `-V`):
 
 ```text
-Warp Scribe 0.1.34 (commit) · channel
+Warp Scribe 0.1.35 (commit) · channel
 ```
 
 `--help`, `-h` or `help` as the first argument prints the usage and exits 0.

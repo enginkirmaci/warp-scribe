@@ -168,6 +168,15 @@ impl Window {
 #[allow(async_fn_in_trait)]
 pub trait WindowProbe {
     async fn active(&self) -> Result<Window, InjectError>;
+
+    /// Whether [`WindowProbe::active`] can verify a real external target from
+    /// a window tracker. The token-only fallback probe returns `false` so a
+    /// history re-paste copies to the clipboard instead of trusting an
+    /// unverifiable focus token; ordinary dictation keeps its existing
+    /// addon-token fallback behaviour. Defaults to `true`.
+    fn can_verify_target(&self) -> bool {
+        true
+    }
 }
 
 /// Clipboard/paste sink. The router only calls [`PasteSink::copy`]: the T06
@@ -193,6 +202,10 @@ pub trait Notifier {
 impl<T: WindowProbe + ?Sized> WindowProbe for Arc<T> {
     async fn active(&self) -> Result<Window, InjectError> {
         (**self).active().await
+    }
+
+    fn can_verify_target(&self) -> bool {
+        (**self).can_verify_target()
     }
 }
 
@@ -605,6 +618,11 @@ where
             return Err(InjectError::Paste(
                 "a dictation is in progress; stop it before pasting a history entry".to_string(),
             ));
+        }
+        if !self.window.can_verify_target() {
+            return self
+                .copy_history_fallback(text, "the window tracker is unavailable")
+                .await;
         }
 
         let target = match self.window.active().await {

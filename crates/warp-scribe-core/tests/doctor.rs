@@ -458,6 +458,18 @@ async fn doctor_all_checks_pass_on_a_healthy_setup_and_never_write() {
         assert!(!found.hint.is_empty(), "{id} hint must not be empty");
     }
     assert_eq!(report.get(ids::PATHS), None);
+    let wl_paste = check(&report, ids::BIN_WL_PASTE);
+    assert_eq!(wl_paste.level, Level::Ok);
+    assert!(
+        wl_paste.hint.contains("T06 Option A"),
+        "present wl-paste is informational only: {}",
+        wl_paste.hint
+    );
+    assert!(
+        wl_paste.hint.contains("not used for paste or restore"),
+        "{}",
+        wl_paste.hint
+    );
 
     // JSON is a pretty, valid array with exactly the four contract fields.
     let json = report.to_json();
@@ -888,8 +900,31 @@ async fn doctor_reports_missing_capture_and_clipboard_helpers_by_mode() {
     assert_eq!(check(&report, ids::BIN_PW_RECORD).level, Level::Fail);
     assert_eq!(check(&report, ids::BIN_PW_PLAY).level, Level::Warn);
     assert_eq!(check(&report, ids::BIN_WL_COPY).level, Level::Fail);
-    assert_eq!(check(&report, ids::BIN_WL_PASTE).level, Level::Warn);
+    let wl_paste = check(&report, ids::BIN_WL_PASTE);
+    assert_eq!(wl_paste.level, Level::Warn);
     assert!(check(&report, ids::BIN_WL_COPY).message.contains("wl-copy"));
+    assert!(
+        wl_paste.hint.contains("disabled guarded-paste"),
+        "{}",
+        wl_paste.hint
+    );
+    assert!(
+        wl_paste.hint.contains("T06 clipboard-only"),
+        "{}",
+        wl_paste.hint
+    );
+    assert!(
+        wl_paste.hint.contains("never pastes or restores"),
+        "{}",
+        wl_paste.hint
+    );
+    assert!(
+        !wl_paste
+            .hint
+            .contains("restore the previous clipboard text; copying"),
+        "old restore-implying hint must be gone: {}",
+        wl_paste.hint
+    );
     assert_eq!(report.exit_code(), 1);
 
     // With inject = live, wl-copy is only the fallback copy and is a warning;

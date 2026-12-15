@@ -45,7 +45,7 @@ use crate::notify;
 use crate::paths::{Env, Paths};
 use crate::recovery::{self, RetryAction, RetryResult};
 use crate::session::{Phase, Pump, SessionControl, SessionError, Snapshot as SessionSnapshot};
-use crate::settings::{self, Settings, SettingsSnapshot};
+use crate::settings::{self, Settings, SettingsSnapshot, WindowBox};
 use crate::tones::{self, TonePlayer};
 
 pub use crate::door::{
@@ -513,6 +513,18 @@ impl CoreHandle {
         DoorClient::from_dir(&self.config_dir)
     }
 
+    /// Save or clear the main-window box through the running controller.
+    /// Blocking, like the other settings/door operations; unknown settings keys
+    /// are preserved and `window_box` is clamped/dropped by the suite rules.
+    /// `Ok(Response)` carries the updated settings snapshot (or an error
+    /// response when validation/writing fails).
+    pub fn set_window_box(
+        &self,
+        window_box: Option<WindowBox>,
+    ) -> Result<door::Response, DoorError> {
+        self.door_client()?.set_window_box(window_box)
+    }
+
     /// Non-blocking session commands for the tray/UI. The controller
     /// serializes them with door commands. Returns false if the queue is full
     /// or the core is shutting down.
@@ -595,6 +607,7 @@ impl CoreHandle {
                 settings: None,
                 id: None,
                 confirm: false,
+                window_box: None,
                 reply,
                 finished: finished_rx,
             })
@@ -818,11 +831,14 @@ impl<S: SessionControl> Controller<S> {
                         settings,
                         id,
                         confirm,
+                        window_box,
                         reply,
                         finished,
                     } = command;
                     let is_quit = command == Command::Quit;
-                    let response = self.handle_command(command, settings, id, confirm).await;
+                    let response = self
+                        .handle_command(command, settings, id, confirm, window_box)
+                        .await;
                     let _ = reply.send(response);
                     if is_quit {
                         // Wait until the connection task has written the reply
@@ -958,6 +974,7 @@ impl<S: SessionControl> Controller<S> {
                             settings: None,
                             id: None,
                             confirm: false,
+                            window_box: None,
                             reply,
                             finished: finished_rx,
                         })
@@ -1028,6 +1045,7 @@ impl<S: SessionControl> Controller<S> {
         settings: Option<BTreeMap<String, String>>,
         id: Option<String>,
         confirm: bool,
+        window_box: Option<WindowBox>,
     ) -> door::Response {
         match command {
             Command::Ping => door::Response::pong(),
@@ -1049,6 +1067,25 @@ impl<S: SessionControl> Controller<S> {
             Command::MediaResume => self.cmd_media_resume().await,
             Command::HistoryClear => self.cmd_history_clear(confirm),
             Command::PasteLast => self.cmd_paste_last(id).await,
+            Command::WindowBox => self.cmd_window_box(window_box),
+        }
+    }
+
+    fn cmd_window_box(&mut self, window_box: Option<WindowBox>) -> door::Response {
+        // Geometry is state-only: clamp/drop by the suite window rules, save
+        // the whole settings document atomically through the preserving store
+        // (unknown keys survive), update the in-memory mirror only after a
+        // successful write, then publish the new snapshot to the host.
+        let mut candidate = self.settings.clone();
+        candidate.window_box = window_box.and_then(WindowBox::sane);
+        match candidate.save(&self.paths.settings_file) {
+            Ok(()) => {
+                self.settings = candidate;
+                let snapshot = self.settings_snapshot();
+                self.emit(HostEvent::Settings(snapshot.clone()));
+                door::Response::settings(snapshot, None)
+            }
+            Err(error) => door::Response::error(error.to_string()),
         }
     }
 

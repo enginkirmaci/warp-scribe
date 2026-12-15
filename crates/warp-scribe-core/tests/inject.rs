@@ -161,19 +161,29 @@ impl AddonClient for FakeAddon {
 
 struct FakeWindow {
     active: Mutex<Option<Window>>,
+    can_verify: std::sync::atomic::AtomicBool,
 }
 
 impl FakeWindow {
     fn new(address: &str, app_id: &str) -> Arc<Self> {
         Arc::new(Self {
             active: Mutex::new(Some(Window::new(address, app_id))),
+            can_verify: std::sync::atomic::AtomicBool::new(true),
         })
     }
 
     fn empty() -> Arc<Self> {
         Arc::new(Self {
             active: Mutex::new(None),
+            can_verify: std::sync::atomic::AtomicBool::new(true),
         })
+    }
+
+    /// Simulate the addon-token-only probe with no window tracker.
+    fn without_tracker(self: Arc<Self>) -> Arc<Self> {
+        self.can_verify
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self
     }
 
     fn set(&self, address: &str, app_id: &str) {
@@ -191,6 +201,10 @@ impl WindowProbe for FakeWindow {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
             .ok_or(InjectError::NoWindow)
+    }
+
+    fn can_verify_target(&self) -> bool {
+        self.can_verify.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -1475,4 +1489,98 @@ cat > "$DIR/wl-copy.stdin""#,
             "hello"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// T25: history paste requires a verifiable tracker; dictation token fallback
+// stays unchanged when the probe cannot verify a target.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn history_paste_copies_when_the_window_probe_cannot_verify_a_target() {
+    let addon = FakeAddon::new(Some("tok-1"));
+    let window = external_window().without_tracker();
+    let paste = Arc::new(FakePaste::default());
+    let mut router = Router::new(
+        addon.clone(),
+        window,
+        paste.clone(),
+        FakeNotify::default(),
+        settings(InjectMode::Auto),
+    );
+
+    let result = router.paste_history("geçmiş metin").await.unwrap();
+    assert!(!result.is_committed());
+    assert_eq!(result.outcome.as_str(), "copied");
+    assert!(
+        result.message.contains("window tracker is unavailable"),
+        "{}",
+        result.message
+    );
+    assert!(!result.message.contains("geçmiş metin"));
+    assert!(
+        addon.calls().is_empty(),
+        "an unverifiable tracker must not even query a focus token"
+    );
+    assert_eq!(paste.copied(), vec!["geçmiş metin"]);
+    assert!(paste.pasted().is_empty());
+}
+
+#[tokio::test]
+async fn dictation_token_fallback_is_unchanged_without_a_window_tracker() {
+    let addon = FakeAddon::new(Some("tok-1"));
+    let window = FakeWindow::new("addon-token-only", "external").without_tracker();
+    let paste = Arc::new(FakePaste::default());
+    let mut router = Router::new(
+        addon.clone(),
+        window,
+        paste.clone(),
+        FakeNotify::default(),
+        settings(InjectMode::Auto),
+    );
+
+    assert_eq!(
+        router.start(DictationVerb::Toggle).await.unwrap(),
+        StartOutcome::Live
+    );
+    router.partial("mer").await.unwrap();
+    router.commit("merhaba").await.unwrap();
+    assert_eq!(router.stop().await.unwrap(), StopOutcome::Committed);
+    assert_eq!(
+        addon.calls(),
+        vec![
+            "focus_token".to_string(),
+            "preedit:tok-1:mer".to_string(),
+            "commit:tok-1:merhaba".to_string(),
+            "preedit:tok-1:".to_string(),
+        ]
+    );
+    assert!(paste.copied().is_empty());
+    assert!(paste.pasted().is_empty());
+}
+
+#[tokio::test]
+async fn verified_history_paste_still_commits_once_with_a_tracker() {
+    let addon = FakeAddon::new(Some("fresh-token"));
+    let window = external_window();
+    assert!(window.can_verify_target());
+    let paste = Arc::new(FakePaste::default());
+    let mut router = Router::new(
+        addon.clone(),
+        window,
+        paste.clone(),
+        FakeNotify::default(),
+        settings(InjectMode::Auto),
+    );
+    let result = router.paste_history("tam metin").await.unwrap();
+    assert!(result.is_committed());
+    assert_eq!(result.outcome.as_str(), "committed");
+    assert_eq!(
+        addon.calls(),
+        vec![
+            "focus_token".to_string(),
+            "commit:fresh-token:tam metin".to_string()
+        ]
+    );
+    assert!(paste.copied().is_empty());
 }

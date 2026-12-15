@@ -40,6 +40,11 @@ use crate::host::{Host, MainSection};
 use crate::panel::{KeyJobOutcome, run_key_job};
 use crate::theme;
 
+/// The T06 Option A clipboard-only disclosure shown on the Injection pane.
+pub const CLIPBOARD_NOTE: &str = "T06 Option A (owner-approved for v0.1): no-input-context and focus-loss cases are clipboard-only. No synthetic key chord is sent, so `clipboard = restore` and `paste_settle_ms` are guarded-paste-only and currently inert; the transcript stays on the clipboard.";
+/// The guarded-paste-only / inert wording for `paste_settle_ms`.
+pub const PASTE_SETTLE_DESC: &str = "Guarded-paste-only and currently inert: under the v0.1 clipboard-only route no synthetic paste is sent, so this delay is not used.";
+
 /// The Settings page's sections, in list order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsSection {
@@ -1500,7 +1505,6 @@ impl MainWindow {
             .map(|(value, text)| kit::Choice::new(*value, *text, current == *value))
             .collect();
         let keys: Vec<&'static str> = options.iter().map(|(value, _)| *value).collect();
-        let keys: &'static [&'static str] = Box::leak(keys.into_boxed_slice());
         let focus = self
             .settings_ui
             .focus
@@ -1941,7 +1945,7 @@ impl MainWindow {
                 .whitespace_normal()
                 .text_size(px(theme::font_meta()))
                 .text_color(theme::text_dim())
-                .child("T06 Option A (owner-approved for v0.1): no-input-context and focus-loss cases are clipboard-only. No synthetic key chord is sent, so `clipboard = restore` and `paste_settle_ms` are guarded-paste-only and currently inert; the transcript stays on the clipboard.")
+                .child(CLIPBOARD_NOTE)
                 .into_any_element(),
         );
         push!(self.settings_segmented_row(
@@ -1957,7 +1961,7 @@ impl MainWindow {
         push!(self.settings_text_row(
             "paste_settle_ms",
             "Paste settle (ms)",
-            "Guarded-paste-only and currently inert: under the v0.1 clipboard-only route no synthetic paste is sent, so this delay is not used.",
+            PASTE_SETTLE_DESC,
             first,
             window,
             cx,

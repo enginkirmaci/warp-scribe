@@ -20,8 +20,8 @@ implemented (T33/T34). The History view/re-paste (T25), Settings panes
 through T34 are complete. See [CLI reference](cli.md) and
 [Status and coverage](parity.md).
 
-> **Documentation status:** interim documentation for v0.1 Linux (app baseline
-> 0.1.34, commit `4656c64`). All v0.1 implementation tasks through T34 are
+> **Documentation status:** current documentation for v0.1 Linux (app baseline
+> 0.1.35, commit `4c49a20`). All v0.1 implementation tasks through T34 are
 > landed; remaining work is the T39 parity audit/owner acceptance and T40
 > release/pin.
 

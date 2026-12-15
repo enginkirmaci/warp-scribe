@@ -99,12 +99,18 @@ enum WindowReply {
 
 struct FakeWindow {
     replies: Mutex<VecDeque<WindowReply>>,
+    can_verify: std::sync::atomic::AtomicBool,
 }
 
 impl FakeWindow {
     fn new(replies: Vec<WindowReply>) -> Arc<Self> {
+        Self::with_verifiable(replies, true)
+    }
+
+    fn with_verifiable(replies: Vec<WindowReply>, can_verify: bool) -> Arc<Self> {
         Arc::new(Self {
             replies: Mutex::new(replies.into()),
+            can_verify: std::sync::atomic::AtomicBool::new(can_verify),
         })
     }
 }
@@ -121,6 +127,10 @@ impl WindowProbe for FakeWindow {
             Some(WindowReply::Empty) | None => Err(InjectError::NoWindow),
             Some(WindowReply::Error) => Err(InjectError::NoWindow),
         }
+    }
+
+    fn can_verify_target(&self) -> bool {
+        self.can_verify.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -286,6 +296,33 @@ async fn paste_history_copies_for_own_window_or_missing_tracker() {
     let mut router = build_router(addon, window, paste.clone());
     let result = router.paste_history("metin").await.unwrap();
     assert_eq!(result.outcome.as_str(), "copied");
+    assert!(paste.pasted().is_empty());
+}
+
+#[tokio::test]
+async fn paste_history_copies_when_the_probe_cannot_verify_a_target() {
+    let addon = FakeAddon::new(Ok("tok".to_string()), None);
+    let window = FakeWindow::with_verifiable(vec![external("win-1")], false);
+    let paste = Arc::new(FakePaste::default());
+    let mut router = build_router(addon.clone(), window, paste.clone());
+
+    let result = router.paste_history("metin").await.unwrap();
+    assert_eq!(
+        result.outcome,
+        HistoryPasteOutcome::Copied {
+            reason: "the window tracker is unavailable".to_string()
+        }
+    );
+    assert_eq!(
+        result.message,
+        "Copied to clipboard instead: the window tracker is unavailable."
+    );
+    assert!(!result.is_committed());
+    assert!(
+        addon.calls().is_empty(),
+        "no focus token or commit is attempted without a tracker"
+    );
+    assert_eq!(paste.copied(), vec!["metin".to_string()]);
     assert!(paste.pasted().is_empty());
 }
 

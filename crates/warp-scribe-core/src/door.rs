@@ -38,7 +38,7 @@ use crate::paths::{Paths, write_private_atomic};
 use crate::session::{Phase, Snapshot as SessionSnapshot};
 
 pub use crate::media::HeldPlayerSummary;
-use crate::settings::SettingsSnapshot;
+use crate::settings::{SettingsSnapshot, WindowBox};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const APP_IDENTITY: &str = "warp-scribe";
@@ -188,10 +188,11 @@ pub enum Command {
     MediaResume,
     HistoryClear,
     PasteLast,
+    WindowBox,
 }
 
 impl Command {
-    pub const ALL: [Command; 13] = [
+    pub const ALL: [Command; 14] = [
         Self::Ping,
         Self::Status,
         Self::Start,
@@ -205,6 +206,7 @@ impl Command {
         Self::MediaResume,
         Self::HistoryClear,
         Self::PasteLast,
+        Self::WindowBox,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -222,6 +224,7 @@ impl Command {
             Self::MediaResume => "media_resume",
             Self::HistoryClear => "history_clear",
             Self::PasteLast => "paste_last",
+            Self::WindowBox => "window_box",
         }
     }
 
@@ -256,6 +259,9 @@ pub struct Request {
     /// only for the current entry count.
     #[serde(default, skip_serializing_if = "is_false")]
     pub confirm: bool,
+    /// The window box for `window_box`; `None` clears the saved box.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_box: Option<WindowBox>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -273,6 +279,7 @@ impl std::fmt::Debug for Request {
             .field("settings", &self.settings)
             .field("id", &self.id)
             .field("confirm", &self.confirm)
+            .field("window_box", &self.window_box)
             .finish()
     }
 }
@@ -287,6 +294,7 @@ impl Request {
             settings: None,
             id: None,
             confirm: false,
+            window_box: None,
         }
     }
 
@@ -299,6 +307,7 @@ impl Request {
             settings: Some(settings),
             id: None,
             confirm: false,
+            window_box: None,
         }
     }
 
@@ -313,6 +322,7 @@ impl Request {
             settings: None,
             id: None,
             confirm,
+            window_box: None,
         }
     }
 
@@ -327,6 +337,21 @@ impl Request {
             settings: None,
             id: id.map(str::to_string),
             confirm: false,
+            window_box: None,
+        }
+    }
+
+    /// Update/clear the saved main-window box through the running controller.
+    pub fn set_window_box(token: impl Into<String>, window_box: Option<WindowBox>) -> Self {
+        Self {
+            version: PROTOCOL_VERSION,
+            app: APP_IDENTITY.to_string(),
+            token: token.into(),
+            command: Command::WindowBox,
+            settings: None,
+            id: None,
+            confirm: false,
+            window_box,
         }
     }
 }
@@ -712,6 +737,17 @@ impl DoorClient {
         id: Option<String>,
         confirm: bool,
     ) -> Result<Response, DoorError> {
+        self.request_with_window_box(command, settings, id, confirm, None)
+    }
+
+    fn request_with_window_box(
+        &self,
+        command: Command,
+        settings: Option<BTreeMap<String, String>>,
+        id: Option<String>,
+        confirm: bool,
+        window_box: Option<WindowBox>,
+    ) -> Result<Response, DoorError> {
         let addr = SocketAddr::from(([127, 0, 0, 1], self.endpoint.port));
         let mut stream =
             TcpStream::connect_timeout(&addr, self.timeout.min(Duration::from_secs(2)))
@@ -731,6 +767,7 @@ impl DoorClient {
             settings,
             id,
             confirm,
+            window_box,
         };
         let mut line = serde_json::to_string(&request)
             .map_err(|error| DoorError::Protocol(format!("cannot encode the request: {error}")))?;
@@ -829,6 +866,11 @@ impl DoorClient {
     pub fn paste_last(&self, id: Option<&str>) -> Result<Response, DoorError> {
         self.request_with(Command::PasteLast, None, id.map(str::to_string), false)
     }
+
+    /// Update or clear the saved main-window box through the running core.
+    pub fn set_window_box(&self, window_box: Option<WindowBox>) -> Result<Response, DoorError> {
+        self.request_with_window_box(Command::WindowBox, None, None, false, window_box)
+    }
 }
 
 fn map_connect_error(error: io::Error) -> DoorError {
@@ -907,6 +949,7 @@ pub(crate) struct DoorCommand {
     pub settings: Option<BTreeMap<String, String>>,
     pub id: Option<String>,
     pub confirm: bool,
+    pub window_box: Option<WindowBox>,
     pub reply: oneshot::Sender<Response>,
     /// The connection task signals this after writing the reply; the quit
     /// handler waits for it before tearing the runtime down.
@@ -1091,6 +1134,7 @@ async fn handle_connection(mut stream: TokioTcpStream, state: DoorState) -> io::
 
     let mut id: Option<String> = None;
     let mut confirm = false;
+    let mut window_box: Option<WindowBox> = None;
     match command {
         Command::PasteLast => match object.get("id") {
             None | Some(Value::Null) => {}
@@ -1126,6 +1170,22 @@ async fn handle_connection(mut stream: TokioTcpStream, state: DoorState) -> io::
                 .await;
             }
         },
+        Command::WindowBox => match object.get("window_box") {
+            None | Some(Value::Null) => {}
+            Some(value) => match serde_json::from_value::<WindowBox>(value.clone()) {
+                Ok(box_) => window_box = Some(box_),
+                Err(_) => {
+                    return write_response(
+                        &mut stream,
+                        &Response::error(
+                            "window_box must be an object with x, y, w and h integers",
+                        ),
+                        None,
+                    )
+                    .await;
+                }
+            },
+        },
         _ => {}
     }
 
@@ -1144,7 +1204,8 @@ async fn handle_connection(mut stream: TokioTcpStream, state: DoorState) -> io::
         | Command::RetryLast
         | Command::MediaResume
         | Command::HistoryClear
-        | Command::PasteLast => {
+        | Command::PasteLast
+        | Command::WindowBox => {
             let (reply_tx, reply_rx) = oneshot::channel();
             let (finished_tx, finished_rx) = oneshot::channel();
             if state
@@ -1154,6 +1215,7 @@ async fn handle_connection(mut stream: TokioTcpStream, state: DoorState) -> io::
                     settings,
                     id,
                     confirm,
+                    window_box,
                     reply: reply_tx,
                     finished: finished_rx,
                 })

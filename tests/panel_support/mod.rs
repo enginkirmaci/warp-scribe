@@ -28,7 +28,7 @@ use warp_scribe_core::history::{Entry, History};
 use warp_scribe_core::import::{self, ImportOptions, ImportOutcome};
 use warp_scribe_core::paths::{Env, Paths};
 use warp_scribe_core::provider::KeyCheck;
-use warp_scribe_core::settings::{Settings, SettingsSnapshot};
+use warp_scribe_core::settings::{Settings, SettingsSnapshot, WindowBox};
 
 /// Scriptable core behind `CoreBackend`.
 #[derive(Clone)]
@@ -48,6 +48,7 @@ struct FakeState {
     history_clear_calls: Vec<bool>,
     paste_calls: Vec<Option<String>>,
     paste_result: Option<Result<HistoryPasteReply, String>>,
+    window_box_calls: Vec<Option<WindowBox>>,
 }
 
 impl FakeCore {
@@ -78,7 +79,17 @@ impl FakeCore {
     }
 
     pub fn push_update(&self, update: CoreUpdate) {
-        self.inner.lock().unwrap().updates.push(update);
+        let mut state = self.inner.lock().unwrap();
+        match &update {
+            CoreUpdate::SettingsUpdated(snapshot) => state.settings = Some(snapshot.clone()),
+            CoreUpdate::SettingsApplied(result) if result.ok => {
+                if let Some(snapshot) = &result.snapshot {
+                    state.settings = Some(snapshot.clone());
+                }
+            }
+            _ => {}
+        }
+        state.updates.push(update);
     }
 
     pub fn settings_changes(&self) -> Vec<BTreeMap<String, String>> {
@@ -99,6 +110,10 @@ impl FakeCore {
 
     pub fn set_paste_reply(&self, result: Result<HistoryPasteReply, String>) {
         self.inner.lock().unwrap().paste_result = Some(result);
+    }
+
+    pub fn window_box_calls(&self) -> Vec<Option<WindowBox>> {
+        self.inner.lock().unwrap().window_box_calls.clone()
     }
 
     pub fn set_history(&self, history: Arc<Mutex<History>>) {
@@ -157,6 +172,18 @@ impl CoreBackend for FakeCore {
 
     fn set_settings(&self, changes: BTreeMap<String, String>) {
         self.inner.lock().unwrap().settings_changes.push(changes);
+    }
+
+    fn set_window_box(&self, window_box: Option<WindowBox>) -> Result<SettingsSnapshot, String> {
+        let mut state = self.inner.lock().unwrap();
+        state.window_box_calls.push(window_box);
+        let Some(current) = state.settings.clone() else {
+            return Err("no settings snapshot in fake".into());
+        };
+        let mut updated = current;
+        updated.settings.window_box = window_box.and_then(WindowBox::sane);
+        state.settings = Some(updated.clone());
+        Ok(updated)
     }
 
     fn history(&self) -> Option<Arc<Mutex<History>>> {

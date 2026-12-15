@@ -15,6 +15,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -33,7 +34,7 @@ use warp_scribe_core::paths::{Env, Paths};
 use warp_scribe_core::session::{
     PwRecordFactory, RealtimeConnector, Session, SessionConfig, SessionEffects,
 };
-use warp_scribe_core::settings::{Settings, SettingsSnapshot};
+use warp_scribe_core::settings::{Settings, SettingsSnapshot, WindowBox};
 
 use crate::core_host::{
     CoreBackend, CoreCommand, CoreSnapshot, CoreUpdate, FinishOutcome, HeldPlayer,
@@ -188,6 +189,18 @@ impl AppWindowProbe {
 }
 
 impl WindowProbe for AppWindowProbe {
+    fn can_verify_target(&self) -> bool {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // The token-only fallback has no real window tracker: a history
+        // re-paste must copy to the clipboard instead of trusting a focus
+        // token alone. The Wayland foreign-toplevel probe can verify a real
+        // external target.
+        !matches!(&*guard, ProbeBackend::Fallback)
+    }
+
     async fn active(&self) -> Result<Window, InjectError> {
         let mut guard = self
             .inner
@@ -218,6 +231,16 @@ impl WindowProbe for AppWindowProbe {
                 Ok(Window::new("addon-token-only", "external"))
             }
         }
+    }
+}
+
+/// Headless-probe seam: a production `AppWindowProbe` in its token-only
+/// fallback state (no compositor tracker), so an integration probe can prove
+/// the fallback history re-paste copies instead of committing.
+#[doc(hidden)]
+pub fn fallback_app_window_probe_for_probe() -> impl WindowProbe {
+    AppWindowProbe {
+        inner: Mutex::new(ProbeBackend::Fallback),
     }
 }
 
@@ -399,23 +422,106 @@ fn build_session(
     Session::new(factory, connector, router, effects, config)
 }
 
+/// One serialized settings worker: the loopback door validates and writes
+/// through T10's `apply_changes` off the GPUI thread; writes drain in call
+/// order and each result is picked up by the 40 ms host pump.
+fn spawn_settings_worker(
+    handle: Arc<CoreHandle>,
+    updates: Arc<Mutex<Vec<CoreUpdate>>>,
+    settings: Arc<Mutex<Option<SettingsSnapshot>>>,
+) -> mpsc::Sender<BTreeMap<String, String>> {
+    let (tx, rx) = mpsc::channel::<BTreeMap<String, String>>();
+    let spawned = std::thread::Builder::new()
+        .name("warp-scribe-settings-write".into())
+        .spawn(move || {
+            while let Ok(changes) = rx.recv() {
+                let result = match handle.door_client() {
+                    Ok(client) => match client.settings_set(changes) {
+                        Ok(response) if response.ok => {
+                            if let Some(snapshot) = response.settings.clone() {
+                                *settings
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                                    Some(snapshot.clone());
+                                SettingsApplyResult {
+                                    ok: true,
+                                    error: None,
+                                    note: response.note,
+                                    snapshot: Some(snapshot),
+                                }
+                            } else {
+                                SettingsApplyResult {
+                                    ok: true,
+                                    error: None,
+                                    note: response.note,
+                                    snapshot: None,
+                                }
+                            }
+                        }
+                        Ok(response) => SettingsApplyResult {
+                            ok: false,
+                            error: Some(
+                                response
+                                    .error
+                                    .unwrap_or_else(|| "the core rejected the settings".into()),
+                            ),
+                            note: response.note,
+                            snapshot: None,
+                        },
+                        Err(error) => SettingsApplyResult {
+                            ok: false,
+                            error: Some(error.to_string()),
+                            note: None,
+                            snapshot: None,
+                        },
+                    },
+                    Err(error) => SettingsApplyResult {
+                        ok: false,
+                        error: Some(error.to_string()),
+                        note: None,
+                        snapshot: None,
+                    },
+                };
+                updates
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(CoreUpdate::SettingsApplied(result));
+            }
+        });
+    if let Err(error) = spawned {
+        tracing::error!("could not start the settings worker: {error}");
+    }
+    tx
+}
+
 /// The app's production `CoreBackend` over a started T19 `CoreHandle`.
 pub struct CoreLink {
     handle: Arc<CoreHandle>,
     updates: Arc<Mutex<Vec<CoreUpdate>>>,
     pending_requests: Arc<Mutex<Vec<HostRequest>>>,
     settings: Arc<Mutex<Option<SettingsSnapshot>>>,
+    /// One settings worker per link: writes queue in call order and run off
+    /// the foreground thread, so rapid toggles cannot overtake each other.
+    settings_tx: Mutex<mpsc::Sender<BTreeMap<String, String>>>,
 }
 
 impl CoreLink {
     /// Build an adapter over a handle with empty live-update/settings state
     /// (used by probes that start a scripted session themselves).
     pub fn new(handle: Arc<CoreHandle>) -> Self {
+        let updates = Arc::new(Mutex::new(Vec::new()));
+        let settings = Arc::new(Mutex::new(None));
+        let settings_tx = spawn_settings_worker(
+            Arc::clone(&handle),
+            Arc::clone(&updates),
+            Arc::clone(&settings),
+        );
         Self {
             handle,
-            updates: Arc::new(Mutex::new(Vec::new())),
+            updates,
             pending_requests: Arc::new(Mutex::new(Vec::new())),
-            settings: Arc::new(Mutex::new(None)),
+            settings,
+            settings_tx: Mutex::new(settings_tx),
         }
     }
 
@@ -424,11 +530,17 @@ impl CoreLink {
         updates: Arc<Mutex<Vec<CoreUpdate>>>,
         settings: Arc<Mutex<Option<SettingsSnapshot>>>,
     ) -> Self {
+        let settings_tx = spawn_settings_worker(
+            Arc::clone(&handle),
+            Arc::clone(&updates),
+            Arc::clone(&settings),
+        );
         Self {
             handle,
             updates,
             pending_requests: Arc::new(Mutex::new(Vec::new())),
             settings,
+            settings_tx: Mutex::new(settings_tx),
         }
     }
 
@@ -556,78 +668,42 @@ impl CoreBackend for CoreLink {
     }
 
     fn set_settings(&self, changes: BTreeMap<String, String>) {
-        let handle = Arc::clone(&self.handle);
-        let settings = Arc::clone(&self.settings);
-        let updates = Arc::clone(&self.updates);
-        let spawn = std::thread::Builder::new()
-            .name("warp-scribe-settings-write".into())
-            .spawn(move || {
-                // The door is loopback and validates/writes through T10's
-                // apply_changes; this runs off the GPUI thread and the result
-                // is picked up by the 40 ms pump.
-                let result = match handle.door_client() {
-                    Ok(client) => match client.settings_set(changes) {
-                        Ok(response) if response.ok => {
-                            if let Some(snapshot) = response.settings.clone() {
-                                *settings
-                                    .lock()
-                                    .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-                                    Some(snapshot.clone());
-                                SettingsApplyResult {
-                                    ok: true,
-                                    error: None,
-                                    note: response.note,
-                                    snapshot: Some(snapshot),
-                                }
-                            } else {
-                                SettingsApplyResult {
-                                    ok: true,
-                                    error: None,
-                                    note: response.note,
-                                    snapshot: None,
-                                }
-                            }
-                        }
-                        Ok(response) => SettingsApplyResult {
-                            ok: false,
-                            error: Some(
-                                response
-                                    .error
-                                    .unwrap_or_else(|| "the core rejected the settings".into()),
-                            ),
-                            note: response.note,
-                            snapshot: None,
-                        },
-                        Err(error) => SettingsApplyResult {
-                            ok: false,
-                            error: Some(error.to_string()),
-                            note: None,
-                            snapshot: None,
-                        },
-                    },
-                    Err(error) => SettingsApplyResult {
-                        ok: false,
-                        error: Some(error.to_string()),
-                        note: None,
-                        snapshot: None,
-                    },
-                };
-                updates
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .push(CoreUpdate::SettingsApplied(result));
-            });
-        if let Err(error) = spawn {
+        let sent = self
+            .settings_tx
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .send(changes);
+        if let Err(error) = sent {
             self.updates
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .push(CoreUpdate::SettingsApplied(SettingsApplyResult {
                     ok: false,
-                    error: Some(format!("could not start the settings worker: {error}")),
+                    error: Some(format!("could not queue the settings change: {error}")),
                     note: None,
                     snapshot: None,
                 }));
         }
+    }
+
+    fn set_window_box(&self, window_box: Option<WindowBox>) -> Result<SettingsSnapshot, String> {
+        let response = self
+            .handle
+            .set_window_box(window_box)
+            .map_err(|error| error.to_string())?;
+        if !response.ok {
+            return Err(response
+                .error
+                .unwrap_or_else(|| "the core rejected the window box".to_string()));
+        }
+        let snapshot = response.settings.ok_or_else(|| {
+            "the core did not return the settings snapshot for the window box".to_string()
+        })?;
+        *self
+            .settings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(snapshot.clone());
+        Ok(snapshot)
     }
 
     fn history(&self) -> Option<Arc<Mutex<History>>> {

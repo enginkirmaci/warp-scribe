@@ -8,8 +8,8 @@ live transcript. It is the Linux-first member of the MIT side of the warp
 suite, meant as a full parity replacement for the old MIT `omarchy-scribe`
 app while leaving the old app installed and untouched.
 
-**Status:** v0.1 Linux parity work is in its final phase. The current baseline
-(0.1.34, commit `4656c64`) lands T25 and completes all v0.1 implementation
+**Status:** v0.1 Linux implementation is complete. The current baseline
+(0.1.35, commit `4c49a20`) lands T25 and completes all v0.1 implementation
 tasks through T34: the History view (newest-first list, Turkish-lenient search,
 selectable detail with metadata, Copy, target-verified Paste, Delete, two-step
 clear with exact count and usage) joins the T30–T32 Settings panes,
@@ -21,8 +21,9 @@ explicit T06 inert clipboard labels, first-run onboarding with its
 notice/cue/marker fixes; 0.1.26 landed the main-window shell/About, tray,
 autostart, overlay, recovery/media/tones/notifications core, doctor and
 offline CLI. The remaining release gates are the T39 parity audit/owner
-acceptance and T40's v0.1 tag/publish/suite pin (plus the T35 remote workflow
-dry-run/publish dispatch, still owner-approved). Windows is **not** supported
+acceptance and T40's v0.1 tag/publish/suite pin. The T35 release workflow
+dry-run has passed (GitHub run 49659695296, artifact build only); publishing
+still needs the owner's explicit approval. Windows is **not** supported
 in v0.1; a Windows slice is planned after the Linux release (T41–T45). See
 [Status and coverage](docs/parity.md) for exactly what is verified in the
 current checkout and the remaining release/owner checks and code gaps.

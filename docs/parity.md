@@ -5,7 +5,7 @@ for v0.1 Linux. It is deliberately explicit about what is implemented and
 verified now, what owner-assisted checks remain, and the open gaps. The parity
 audit itself is T39; the public v0.1 release and suite pin are T40.
 
-> **Final docs snapshot:** app baseline version **0.1.34**, commit `4656c64`
+> **Final docs snapshot:** app baseline version **0.1.35**, commit `4c49a20`
 > (T25 History view/search/detail/copy/delete/two-step clear/usage and
 > target-verified Paste). **All v0.1 implementation tasks T22–T34 are now
 > landed**: 0.1.30 landed T30–T32 (Settings panes, key verify/store flow,
@@ -75,18 +75,18 @@ owner-assisted desktop checks remaining where the task card records them;
 | First-run/onboarding | T32 | **landed in 0.1.30** — onboarding page: privacy/cost disclosure, masked key verify/save or env/imported key (env wins, not copied), import report, addon status/install (never restarts fcitx5), generated Right Alt snippet with CLI path/layout variants/load line/manual check, diagnostics, autostart, finish/skip; `onboarding.json` marker, Continue setup/Open setup route; non-blocking; `PanelServices` off foreground; tests `onboarding_probe` | `src/ui/onboarding.rs`, `src/ui/window.rs`, `src/host.rs`, `crates/warp-scribe-core/src/onboarding.rs`, `tests/onboarding_probe.rs` (6), `tests/panel_support/mod.rs` |
 | CLI parity A (offline) | T33 | **landed in 0.1.26** — `config path|check`, `history [--json] [--limit]`, `history search`, `usage [--json]`, `copy-last [--id]`, `media status|resume`, `transcribe --file` (batch/realtime), doctor/verify-key | `src/bin/warp-scribe-cli.rs`, `transcribe.rs`, `tests/cli_parity_a_probe.rs` |
 | CLI parity B (live) | T34 | **landed in 0.1.27** — `settings`/`settings get`/`settings set`, `retry-last`, `history clear [--yes]` (count/confirm through the door), and `paste-last [--id]` (token-verified insert with one clipboard-copy fallback) all implemented and tested; History UI/re-paste action landed in 0.1.34 | `src/bin/warp-scribe-cli.rs`, `door.rs`, `control.rs`, `inject.rs`, `tests/cli_parity_b_probe.rs`, `crates/warp-scribe-core/tests/paste_history.rs`, `tests/history_probe.rs` |
-| App release pipeline | T35 | verified locally; safe `workflow_dispatch` dry-run path landed (commit d11c5ca; dry_run default true uploads artifacts and never publishes; publish only tag push or explicit dry_run=false on a v<version> tag ref); remote workflow run/publish pending owner | `.github/workflows/release.yml`, `scripts/stage-release`; local dry run tarball + `sha256sum -c`; no Windows job |
+| App release pipeline | T35 | verified locally and remotely; safe `workflow_dispatch` dry-run path landed (commit d11c5ca; dry_run default true uploads artifacts and never publishes; publish only tag push or explicit dry_run=false on a v<version> tag ref); GitHub dry-run run 49659695296 succeeded (gate/build/stage/checksum/upload, publish skipped); publishing still needs owner approval | `.github/workflows/release.yml`, `scripts/stage-release`; local dry run tarball + `sha256sum -c`; artifact `warp-scribe-release-linux`; no Windows job |
 | Suite build knobs/payload/hook | T36 | verified (suite commit 5215037a, suite 0.2.195) | `app.toml`: `gui_bin`, `linux_extra_build`, `windows_skip = true`; suite `manifest.py`/`build.sh`/`build.ps1`; fixture tests |
 | Suite assembly/install support | T37 | verified (suite commit 5215037a) | `suite-assemble.sh` share merge; `bundle-install.sh` payload install + exact uninstall; scratch-HOME double install/locator check |
 | App asset source | baseline 0.1.26 | **landed** — app-local `src/assets.rs` `EmbedAssets` loads app assets first with `gpui-kit::assets::AllAssets` fallback; `warpui-kit-platform` `assets` feature removed so the CLI stays GPUI-free | `src/assets.rs`, `Cargo.toml` |
-| Documentation and AGENTS | T38 | **final read-through updated against 0.1.34 / 4656c64**; all implementation docs verified; T39/T40 release work remains | README, AGENTS, docs/configuration, privacy, troubleshooting, cli, parity |
+| Documentation and AGENTS | T38 | **final read-through updated against 0.1.35 / 4c49a20**; all implementation docs verified; T39/T40 release work remains | README, AGENTS, docs/configuration, privacy, troubleshooting, cli, parity |
 | Parity audit | T39 | pending | Rebuild old-app inventory; owner acceptance |
 | v0.1 release/pin | T40 | pending (no public tag/pin before T39) | Only after Checkpoint F; remote release dispatch needs owner approval |
 | Windows slice | T41–T45 | out of scope for v0.1; `windows_skip = true` keeps local Windows build green | No Windows asset in the app release; packaging has `.ico`/resource only |
 
 ## Code gaps and points to confirm at T39
 
-All v0.1 implementation tasks T22–T34 are landed in 0.1.34 (the remaining
+All v0.1 implementation tasks T22–T34 were landed by 0.1.34 (the remaining
 pending rows in the table are T39/T40 release work and owner-assisted desktop
 checks recorded on their task cards). These are the honest residual points
 from the final tree, not hidden by the docs:
@@ -134,6 +134,17 @@ from the final tree, not hidden by the docs:
    `ImportOptions::confirmed`). No UI or CLI action currently invokes that
    confirmed path, so existing new settings cannot be overwritten from the
    shipped surfaces; docs say so and the gap is left for T39/T40 review.
+8. **No-argument CLI behavior changed deliberately.** `warp-scribe-cli` with
+   no arguments prints usage to stderr and exits `2`; the old app printed its
+   version and exited `0`. The version answer is `--version`/`-V`. `history
+   clear` rejects `--limit` and other unsupported flags (exit `2`, no
+   count/clear) rather than silently ignoring them.
+9. **No 5-second overlay audit watchdog.** The old app hid an overdue overlay
+   when its daemon stopped reporting; in Warp Scribe the overlay is removed
+   when the core phase leaves the active states, on explicit quit, or when the
+   process exits/crashes (the layer dies with its Wayland client). A hung core
+   thread while a take is active is not auto-hidden by a separate watchdog;
+   this residual should be confirmed or explicitly accepted at T39.
 
 ## Verification trail for this final pass
 
@@ -146,14 +157,15 @@ from the final tree, not hidden by the docs:
 - Commands named in [README](../README.md#development) are the repository's
   documented Rust/CMake/version checks; the ignored live smoke test needs
   explicit `WARP_SCRIBE_LIVE_SMOKE=1` and a real key and is never part of CI.
-- The current CLI/help text in `src/bin/warp-scribe-cli.rs` (0.1.34 baseline)
+- The current CLI/help text in `src/bin/warp-scribe-cli.rs` (0.1.35 baseline)
   is the source for the command/flags tables; T34's `history clear`/`paste-last`
   behaviour is covered by `tests/cli_parity_b_probe.rs` and core
   `tests/paste_history.rs`; T25 History view/search/detail/copy/delete/clear and
   the hide/settle/target-verified paste handshake are covered by
-  `tests/history_probe.rs` (4); T30–T32 settings/onboarding behaviour is
-  covered by `tests/settings_probe.rs` (8) and `tests/onboarding_probe.rs` (6)
+  `tests/history_probe.rs` (6); T30–T32 settings/onboarding behaviour is
+  covered by `tests/settings_probe.rs` (10) and `tests/onboarding_probe.rs` (6)
   with the panel fakes in `tests/panel_support/`.
 - The release workflow dry-run path is in `.github/workflows/release.yml`
-  (commit d11c5ca) and validated as YAML/logic locally; the T35 remote
-  dry-run/publish dispatch and T39/T40 release gates remain owner actions.
+  (commit d11c5ca); GitHub dry-run run 49659695296 succeeded on main
+  (gate/build/stage/checksum/artifact upload; publish skipped). Publishing and
+  the T39/T40 release gates remain owner actions.

@@ -13,6 +13,7 @@ use panel_support::{
     start_probe, visual,
 };
 use warp_scribe::host::MainSection;
+use warp_scribe::ui::settings::{CLIPBOARD_NOTE, PASTE_SETTLE_DESC};
 use warp_scribe_core::doctor::{Check, Report};
 use warp_scribe_core::onboarding;
 use warp_scribe_core::provider::KeyCheck;
@@ -868,4 +869,250 @@ fn settings_is_usable_at_the_minimum_window_and_keyboard_navigable(cx: &mut gpui
         MainSection::Onboarding
     );
     assert!(view.debug_bounds("scribe-onboarding-page").is_some());
+}
+
+#[gpui_kit::gpui::test]
+fn settings_injection_pane_fields_inert_note_validation_and_mid_take_refusal(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (probe, _home, _environment) = background_settings_probe(cx, Settings::default());
+    let main = open_panel_window(cx, &probe, 1200., 1400.);
+    let view = visual(main, cx);
+    let root = root_entity(view, main);
+    redraw(view);
+
+    click(view, "settings-section-injection");
+    assert_eq!(
+        view.read(|cx| root.read(cx).settings_section_key()),
+        "injection"
+    );
+    assert!(view.debug_bounds("settings-clipboard-note").is_some());
+    assert!(
+        view.debug_bounds("settings-row-inject").is_some()
+            && view.debug_bounds("settings-row-live_preedit").is_some()
+            && view.debug_bounds("settings-row-hold_live").is_some()
+            && view
+                .debug_bounds("settings-row-commit_timeout_ms")
+                .is_some()
+            && view.debug_bounds("settings-row-clipboard").is_some()
+            && view.debug_bounds("settings-row-paste_settle_ms").is_some()
+    );
+    assert!(CLIPBOARD_NOTE.contains("T06 Option A"));
+    assert!(CLIPBOARD_NOTE.contains("clipboard-only"));
+    assert!(CLIPBOARD_NOTE.contains("guarded-paste-only"));
+    assert!(CLIPBOARD_NOTE.contains("inert"));
+    assert!(PASTE_SETTLE_DESC.contains("Guarded-paste-only"));
+    assert!(PASTE_SETTLE_DESC.contains("inert"));
+    assert!(PASTE_SETTLE_DESC.contains("not used"));
+
+    // Injection mode picker.
+    click(view, "settings-inject-live");
+    assert_eq!(
+        probe
+            .core
+            .settings_changes()
+            .last()
+            .and_then(|changes| changes.get("inject"))
+            .map(String::as_str),
+        Some("live")
+    );
+    click(view, "settings-inject-deferred");
+    assert_eq!(
+        probe
+            .core
+            .settings_changes()
+            .last()
+            .and_then(|changes| changes.get("inject"))
+            .map(String::as_str),
+        Some("deferred")
+    );
+    click(view, "settings-inject-auto");
+    assert_eq!(
+        probe
+            .core
+            .settings_changes()
+            .last()
+            .and_then(|changes| changes.get("inject"))
+            .map(String::as_str),
+        Some("auto")
+    );
+    // Switches.
+    click(view, "switch-Live preedit");
+    assert_eq!(
+        probe
+            .core
+            .settings_changes()
+            .last()
+            .and_then(|changes| changes.get("live_preedit"))
+            .map(String::as_str),
+        Some("false")
+    );
+    click(view, "switch-Hold live");
+    assert_eq!(
+        probe
+            .core
+            .settings_changes()
+            .last()
+            .and_then(|changes| changes.get("hold_live"))
+            .map(String::as_str),
+        Some("false")
+    );
+    // Commit timeout validation: out of range is refused inline; a valid
+    // whole number is queued.
+    let before = probe.core.settings_changes().len();
+    let commit_timeout = field_focus(view, &root, "commit_timeout_ms");
+    focus_and_type(view, &commit_timeout, "99", true);
+    assert_eq!(probe.core.settings_changes().len(), before);
+    assert!(
+        view.debug_bounds("settings-error-commit_timeout_ms")
+            .is_some()
+    );
+    focus_and_type(view, &commit_timeout, "1200", true);
+    assert_eq!(
+        probe
+            .core
+            .settings_changes()
+            .last()
+            .and_then(|changes| changes.get("commit_timeout_ms"))
+            .map(String::as_str),
+        Some("1200")
+    );
+    // Clipboard policy picker and the inert paste-settle field.
+    click(view, "settings-clipboard-restore");
+    assert_eq!(
+        probe
+            .core
+            .settings_changes()
+            .last()
+            .and_then(|changes| changes.get("clipboard"))
+            .map(String::as_str),
+        Some("restore")
+    );
+    click(view, "settings-clipboard-keep");
+    assert_eq!(
+        probe
+            .core
+            .settings_changes()
+            .last()
+            .and_then(|changes| changes.get("clipboard"))
+            .map(String::as_str),
+        Some("keep")
+    );
+    let before = probe.core.settings_changes().len();
+    let paste_settle = field_focus(view, &root, "paste_settle_ms");
+    focus_and_type(view, &paste_settle, "-1", true);
+    assert_eq!(probe.core.settings_changes().len(), before);
+    assert!(
+        view.debug_bounds("settings-error-paste_settle_ms")
+            .is_some()
+    );
+    focus_and_type(view, &paste_settle, "0", true);
+    assert_eq!(
+        probe
+            .core
+            .settings_changes()
+            .last()
+            .and_then(|changes| changes.get("paste_settle_ms"))
+            .map(String::as_str),
+        Some("0")
+    );
+
+    // max_session_secs lives in Dictation; retention fields in History.
+    click(view, "settings-section-dictation");
+    let before = probe.core.settings_changes().len();
+    let max_session = field_focus(view, &root, "max_session_secs");
+    focus_and_type(view, &max_session, "0", true);
+    assert_eq!(probe.core.settings_changes().len(), before);
+    assert!(
+        view.debug_bounds("settings-error-max_session_secs")
+            .is_some()
+    );
+    focus_and_type(view, &max_session, "900", true);
+    assert_eq!(
+        probe
+            .core
+            .settings_changes()
+            .last()
+            .and_then(|changes| changes.get("max_session_secs"))
+            .map(String::as_str),
+        Some("900")
+    );
+
+    click(view, "settings-section-history");
+    let before = probe.core.settings_changes().len();
+    let retention_days = field_focus(view, &root, "history_retention_days");
+    focus_and_type(view, &retention_days, "0", true);
+    assert_eq!(probe.core.settings_changes().len(), before);
+    assert!(
+        view.debug_bounds("settings-error-history_retention_days")
+            .is_some()
+    );
+    focus_and_type(view, &retention_days, "7", true);
+    assert_eq!(
+        probe
+            .core
+            .settings_changes()
+            .last()
+            .and_then(|changes| changes.get("history_retention_days"))
+            .map(String::as_str),
+        Some("7")
+    );
+    let before = probe.core.settings_changes().len();
+    let retention_entries = field_focus(view, &root, "history_retention_entries");
+    focus_and_type(view, &retention_entries, "0", true);
+    assert_eq!(probe.core.settings_changes().len(), before);
+    assert!(
+        view.debug_bounds("settings-error-history_retention_entries")
+            .is_some()
+    );
+    focus_and_type(view, &retention_entries, "250", true);
+    assert_eq!(
+        probe
+            .core
+            .settings_changes()
+            .last()
+            .and_then(|changes| changes.get("history_retention_entries"))
+            .map(String::as_str),
+        Some("250")
+    );
+
+    // During a take every Injection control is visibly refused and nothing
+    // reaches the core.
+    probe.core.set_phase(Phase::Recording);
+    pump(cx, Some(view));
+    redraw(view);
+    click(view, "settings-section-injection");
+    let before = probe.core.settings_changes().len();
+    click(view, "switch-Live preedit");
+    assert_eq!(probe.core.settings_changes().len(), before);
+    assert!(view.debug_bounds("settings-refusal").is_some());
+    let refusal = view
+        .read(|cx| root.read(cx).settings_refusal_text())
+        .expect("mid-take refusal");
+    assert!(refusal.contains("only keyterms"));
+    click(view, "settings-inject-live");
+    assert_eq!(probe.core.settings_changes().len(), before);
+    let commit_timeout = field_focus(view, &root, "commit_timeout_ms");
+    focus_and_type(view, &commit_timeout, "800", true);
+    assert_eq!(probe.core.settings_changes().len(), before);
+    assert!(view.read(|cx| {
+        root.read(cx)
+            .settings_error_text("commit_timeout_ms")
+            .is_some()
+    }));
+    assert!(view.debug_bounds("settings-refusal").is_some());
+}
+
+#[test]
+fn settings_segmented_rows_do_not_leak_keys_each_render() {
+    let settings = include_str!("../src/ui/settings.rs");
+    let widgets = include_str!("../src/ui/widgets.rs");
+    assert!(
+        !settings.contains("Box::leak"),
+        "settings rows must not leak segmented choice keys per render"
+    );
+    assert!(
+        !widgets.contains("Box::leak"),
+        "the segmented wrapper must own its keys instead of leaking them"
+    );
 }

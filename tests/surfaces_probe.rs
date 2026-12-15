@@ -43,6 +43,8 @@ struct FakeState {
     endpoint_files: Option<(PathBuf, PathBuf)>,
     settings: Option<SettingsSnapshot>,
     settings_changes: Vec<BTreeMap<String, String>>,
+    window_box_calls: Vec<Option<WindowBox>>,
+    persist_window_box: bool,
     retries: usize,
     media_resumes: usize,
 }
@@ -82,7 +84,20 @@ impl FakeCore {
     }
 
     fn push_update(&self, update: CoreUpdate) {
-        self.0.lock().unwrap().updates.push(update);
+        let mut state = self.0.lock().unwrap();
+        // Mirror the production core's in-memory settings mirror so a later
+        // window-box response carries the latest snapshot instead of a stale
+        // one.
+        match &update {
+            CoreUpdate::SettingsUpdated(snapshot) => state.settings = Some(snapshot.clone()),
+            CoreUpdate::SettingsApplied(result) if result.ok => {
+                if let Some(snapshot) = &result.snapshot {
+                    state.settings = Some(snapshot.clone());
+                }
+            }
+            _ => {}
+        }
+        state.updates.push(update);
     }
 
     fn push_request(&self, request: HostRequest) {
@@ -111,6 +126,14 @@ impl FakeCore {
 
     fn set_settings_snapshot(&self, snapshot: SettingsSnapshot) {
         self.0.lock().unwrap().settings = Some(snapshot);
+    }
+
+    fn set_persist_window_box(&self, persist: bool) {
+        self.0.lock().unwrap().persist_window_box = persist;
+    }
+
+    fn window_box_calls(&self) -> Vec<Option<WindowBox>> {
+        self.0.lock().unwrap().window_box_calls.clone()
     }
 }
 
@@ -146,6 +169,25 @@ impl CoreBackend for FakeCore {
 
     fn set_settings(&self, changes: BTreeMap<String, String>) {
         self.0.lock().unwrap().settings_changes.push(changes);
+    }
+
+    fn set_window_box(&self, window_box: Option<WindowBox>) -> Result<SettingsSnapshot, String> {
+        let mut state = self.0.lock().unwrap();
+        state.window_box_calls.push(window_box);
+        let Some(current) = state.settings.clone() else {
+            return Err("no settings snapshot in fake".into());
+        };
+        let boxed = window_box.and_then(WindowBox::sane);
+        if state.persist_window_box {
+            let path = std::path::PathBuf::from(&current.path);
+            let (mut disk, _warnings) = Settings::load(&path).map_err(|e| e.to_string())?;
+            disk.window_box = boxed;
+            disk.save(&path).map_err(|e| e.to_string())?;
+        }
+        let mut updated = current;
+        updated.settings.window_box = boxed;
+        state.settings = Some(updated.clone());
+        Ok(updated)
     }
 
     fn retry_last(&self) -> bool {
@@ -912,6 +954,7 @@ fn the_window_restores_its_box_and_persists_moves_preserving_unknown_settings(
         })
     );
     let core = FakeCore::new();
+    core.set_persist_window_box(true);
     core.set_settings_snapshot(SettingsSnapshot::new(&settings, &settings_file, false));
     let environment = HostEnvironment {
         env: Env::new([("HOME", home.path().to_string_lossy().into_owned())]),
@@ -968,6 +1011,88 @@ fn the_window_restores_its_box_and_persists_moves_preserving_unknown_settings(
             h: 720
         })
     );
+    let calls = probe.core.window_box_calls();
+    assert_eq!(calls.len(), 1, "one window-box write through the core seam");
+    assert!(calls[0].is_some_and(|boxed| boxed.w == 1000 && boxed.h == 720));
+}
+
+#[gpui_kit::gpui::test]
+fn window_box_saves_through_the_core_and_adopts_the_fresh_snapshot(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let (paths, settings_file) = write_settings(
+        home.path(),
+        r#"{"schema_version":1,"future_knob":true,"reduce_motion":false,"window_box":{"x":40,"y":50,"w":900,"h":700}}"#,
+    );
+    let (settings, _) = Settings::load(&settings_file).expect("settings load");
+    let core = FakeCore::new();
+    core.set_persist_window_box(true);
+    core.set_settings_snapshot(SettingsSnapshot::new(&settings, &settings_file, false));
+    let environment = HostEnvironment {
+        env: Env::new([("HOME", home.path().to_string_lossy().into_owned())]),
+        paths: paths.clone(),
+        executable: PathBuf::from("/opt/Warp Scribe/warp-scribe"),
+    };
+    let probe = start_probe_with(
+        cx,
+        Launch::default(),
+        OverlayPolicy::WaylandLayerShell,
+        core,
+        Some(environment),
+        MainSection::History,
+        false,
+    );
+    let main = main_window(&probe, cx).expect("main window opens");
+    // Simulate a CLI settings update that has reached the core (and its file)
+    // but not yet the host cache: the window-box response must carry the
+    // fresh snapshot so saving the box cannot revert `reduce_motion`.
+    let fresh = Settings {
+        reduce_motion: true,
+        ..settings.clone()
+    };
+    fresh.save(&settings_file).expect("CLI settings write");
+    probe
+        .core
+        .set_settings_snapshot(SettingsSnapshot::new(&fresh, &settings_file, false));
+    assert!(
+        !probe
+            .host
+            .read_with(cx, |host, _| host.settings().reduce_motion)
+    );
+
+    cx.update_window(main, |_, window, _| {
+        window.resize(size(px(1000.), px(720.)));
+    })
+    .expect("resize");
+    pump(cx);
+
+    let host_settings = probe.host.read_with(cx, |host, _| host.settings().clone());
+    assert!(host_settings.reduce_motion, "fresh snapshot is adopted");
+    assert_eq!(
+        host_settings.window_box,
+        Some(WindowBox {
+            x: 40,
+            y: 50,
+            w: 1000,
+            h: 720
+        })
+    );
+    let raw: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&settings_file).unwrap()).unwrap();
+    assert_eq!(
+        raw["future_knob"], true,
+        "unknown keys survive the core write"
+    );
+    assert_eq!(raw["reduce_motion"], true, "CLI change is not overwritten");
+    assert_eq!(raw["window_box"]["w"], 1000);
+    let calls = probe.core.window_box_calls();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].is_some_and(|boxed| boxed.w == 1000 && boxed.h == 720));
+    let cached = probe
+        .host
+        .read_with(cx, |host, _| host.settings_snapshot().cloned())
+        .expect("cached snapshot");
+    assert!(cached.settings.reduce_motion);
+    assert_eq!(cached.settings.window_box, host_settings.window_box);
 }
 
 #[gpui_kit::gpui::test]
@@ -1446,6 +1571,68 @@ fn no_speech_and_error_cards_use_safe_text_and_the_old_timings(cx: &mut TestAppC
     assert!(overlay_window(&probe, cx).is_some());
     advance(cx, Duration::from_millis(ERROR_MS + 100));
     assert!(overlay_window(&probe, cx).is_none());
+}
+
+#[gpui_kit::gpui::test]
+fn a_dismissed_error_card_does_not_reappear_on_later_error_snapshots(cx: &mut TestAppContext) {
+    let core = FakeCore::new();
+    let probe = start_probe(
+        cx,
+        Launch { background: true },
+        OverlayPolicy::WaylandLayerShell,
+        core,
+    );
+    probe.core.set_snapshot(CoreSnapshot {
+        phase: Phase::Error,
+        last_error: Some("the microphone is unavailable".into()),
+        held_players: vec![HeldPlayer {
+            identity: "Spotify".into(),
+            mode: "paused".into(),
+        }],
+        ..Default::default()
+    });
+    pump(cx);
+    assert_eq!(
+        mode(&probe, cx),
+        OverlayMode::Error {
+            message: "the microphone is unavailable".into()
+        }
+    );
+    assert!(overlay_window(&probe, cx).is_some());
+
+    // The card dismisses on its timer while the core is still in Error.
+    advance(cx, Duration::from_millis(ERROR_MS + 100));
+    assert_eq!(mode(&probe, cx), OverlayMode::Hidden);
+    assert!(overlay_window(&probe, cx).is_none());
+
+    // A later snapshot while still Error (the media ticket released a held
+    // player) changes a visible field but is not a new failure: the dismissed
+    // card must not come back.
+    probe.core.set_snapshot(CoreSnapshot {
+        phase: Phase::Error,
+        last_error: Some("the microphone is unavailable".into()),
+        held_players: Vec::new(),
+        ..Default::default()
+    });
+    pump(cx);
+    assert_eq!(mode(&probe, cx), OverlayMode::Hidden);
+    assert!(overlay_window(&probe, cx).is_none());
+
+    // A genuinely new failure sentence while still Error shows once more.
+    probe.core.set_snapshot(CoreSnapshot {
+        phase: Phase::Error,
+        last_error: Some("permission denied".into()),
+        held_players: Vec::new(),
+        ..Default::default()
+    });
+    pump(cx);
+    assert_eq!(
+        mode(&probe, cx),
+        OverlayMode::Error {
+            message: "permission denied".into()
+        }
+    );
+    assert!(overlay_window(&probe, cx).is_some());
 }
 
 #[gpui_kit::gpui::test]

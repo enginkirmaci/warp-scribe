@@ -793,6 +793,43 @@ fn history_clear_counts_through_the_app_and_requires_yes_to_clear() {
     assert!(warnings.is_empty());
     assert_eq!(history.len(), 2);
 
+    // The global --json flag is accepted and ignored for clear (both before
+    // and after the subcommand); output stays the exact count text.
+    for args in [
+        &["history", "clear", "--json"][..],
+        &["history", "--json", "clear"][..],
+    ] {
+        let output = cli(home, args);
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        assert_eq!(
+            stdout(&output),
+            "This removes 2 history entries.\nRun `warp-scribe-cli history clear --yes` to confirm.\n"
+        );
+        assert!(stderr(&output).is_empty());
+    }
+
+    // --limit and any other unsupported flag/extra argument are usage errors
+    // (exit 2) for clear and must never clear or report a count.
+    for args in [
+        &["history", "clear", "--limit", "2"][..],
+        &["history", "clear", "--limit=2"][..],
+        &["history", "clear", "--limit"][..],
+        &["history", "clear", "--limit", "2", "--yes"][..],
+        &["history", "--limit", "2", "clear"][..],
+        &["history", "--limit=2", "clear"][..],
+        &["history", "clear", "--nope"][..],
+        &["history", "clear", "--yes", "extra"][..],
+    ] {
+        let output = cli(home, args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{args:?}: {}", stdout(&output));
+        assert!(!stderr(&output).is_empty(), "{args:?}");
+        let (history, warnings) =
+            warp_scribe_core::history::History::open(&running.paths.history_file);
+        assert!(warnings.is_empty());
+        assert_eq!(history.len(), 2, "{args:?} must not clear history");
+    }
+
     // With --yes: clears through the running app's shared history document.
     let output = cli(home, &["history", "clear", "--yes"]);
     assert!(output.status.success(), "{output:?}");
@@ -809,18 +846,25 @@ fn history_clear_counts_through_the_app_and_requires_yes_to_clear() {
     assert!(output.status.success(), "{output:?}");
     assert_eq!(stdout(&output).trim(), "history cleared");
 
-    // Usage errors are exit 2 and never treat typos as --yes.
+    // The same unsupported flags remain exit 2 even on an empty history.
     for args in [
         &["history", "clear", "--nope"][..],
+        &["history", "clear", "--limit", "2"][..],
         &["history", "clear", "--yes", "extra"][..],
     ] {
         let output = cli(home, args);
         assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty());
         assert!(!stderr(&output).is_empty());
     }
     let help = stdout(&cli(home, &["history", "--help"]));
     assert!(help.contains("history clear [--yes]"), "{help}");
     assert!(help.contains("App-required `history clear`"), "{help}");
+    let help_flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        help_flat.contains("Only --yes is accepted after `clear`"),
+        "clear flag contract missing from help: {help}"
+    );
     let top = stdout(&cli(home, &["--help"]));
     assert!(top.contains("history clear [--yes]"), "{top}");
 

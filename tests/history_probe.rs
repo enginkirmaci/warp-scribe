@@ -5,6 +5,7 @@
 mod panel_support;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use panel_support::{
     FakeCore, FakeServices, ProbeOptions, click, click_no_redraw, focus_and_type, main_window,
@@ -254,6 +255,57 @@ fn history_clear_is_two_step_with_exact_count_and_empty_state(cx: &mut gpui::Tes
 }
 
 #[gpui_kit::gpui::test]
+fn history_view_refreshes_on_external_append_and_clear(cx: &mut gpui::TestAppContext) {
+    let (probe, _home, _environment, history) =
+        history_probe(cx, &["initial sample"], Settings::default());
+    let main = main_window(&probe, cx).expect("main window");
+    let view = visual(main, cx);
+    let root = root_entity(view, main);
+    redraw(view);
+    assert!(view.debug_bounds("history-row-0").is_some());
+    assert!(view.debug_bounds("history-row-1").is_none());
+
+    // Another writer (CLI/controller) appends to the shared document while
+    // the window stays open: the pump notices the new signature and the view
+    // repaints newest-first.
+    let now = warp_scribe_core::history::now_ms();
+    {
+        let mut history = history.lock().unwrap();
+        let entry = warp_scribe_core::history::Entry::finished(
+            "scribe_v3_live",
+            "auto",
+            "external append sample",
+            Duration::from_secs(1),
+            now.saturating_add(1),
+        );
+        history.append(entry).unwrap();
+    }
+    pump_host(cx, 1);
+    redraw(view);
+    let visible = view.update(|_, cx| root.read(cx).history_visible_entries(cx));
+    assert_eq!(visible.len(), 2);
+    assert_eq!(visible[0].text, "external append sample");
+    assert!(view.debug_bounds("history-row-1").is_some());
+    assert_eq!(
+        selected_text(view, &root).as_deref(),
+        Some("external append sample")
+    );
+
+    // An external clear (for example `history clear --yes`) empties the open
+    // view without a manual reload.
+    history.lock().unwrap().clear().unwrap();
+    pump_host(cx, 1);
+    redraw(view);
+    assert!(
+        view.update(|_, cx| root.read(cx).history_visible_entries(cx))
+            .is_empty()
+    );
+    assert!(view.debug_bounds("history-empty").is_some());
+    assert!(view.debug_bounds("history-row-0").is_none());
+    let _ = probe;
+}
+
+#[gpui_kit::gpui::test]
 fn history_paste_hides_the_window_waits_then_inserts_once(cx: &mut gpui::TestAppContext) {
     let settings = Settings {
         close_to_tray: false,
@@ -435,4 +487,101 @@ fn history_paste_falls_back_to_copy_message_and_errors_reopen(cx: &mut gpui::Tes
     click(view3, "history-paste");
     assert!(main_window(&probe, cx).is_some());
     assert_eq!(probe.core.paste_calls().len(), 2);
+}
+
+// The production token-only fallback window probe has no real tracker: a
+// history re-paste must copy once and never ask the addon for a focus token or
+// commit a string, even though the fallback's `active()` returns a stable
+// external identity for ordinary dictation.
+struct NeverAddon(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl warp_scribe_core::fcitx::AddonClient for NeverAddon {
+    fn focus_token(
+        &self,
+    ) -> warp_scribe_core::fcitx::AddonFuture<'_, Result<String, warp_scribe_core::fcitx::AddonError>>
+    {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async { Ok("unexpected-token".into()) })
+    }
+
+    fn set_preedit_for<'a>(
+        &'a self,
+        _token: &'a str,
+        _text: &'a str,
+    ) -> warp_scribe_core::fcitx::AddonFuture<'a, Result<(), warp_scribe_core::fcitx::AddonError>>
+    {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async { Ok(()) })
+    }
+
+    fn commit_string_for<'a>(
+        &'a self,
+        _token: &'a str,
+        _text: &'a str,
+    ) -> warp_scribe_core::fcitx::AddonFuture<'a, Result<(), warp_scribe_core::fcitx::AddonError>>
+    {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async { Ok(()) })
+    }
+
+    fn probe(
+        &self,
+    ) -> warp_scribe_core::fcitx::AddonFuture<'_, Result<(), warp_scribe_core::fcitx::AddonError>>
+    {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async { Ok(()) })
+    }
+}
+
+struct RecordingClipboard(Arc<std::sync::Mutex<Vec<String>>>);
+
+impl warp_scribe_core::inject::PasteSink for RecordingClipboard {
+    async fn copy(&self, text: &str) -> Result<(), warp_scribe_core::inject::InjectError> {
+        self.0.lock().unwrap().push(text.to_string());
+        Ok(())
+    }
+}
+
+struct SilentNotifier;
+
+impl warp_scribe_core::inject::Notifier for SilentNotifier {
+    fn notify(&self, _message: &str) {}
+}
+
+#[tokio::test]
+async fn production_fallback_window_probe_copies_history_instead_of_committing() {
+    use warp_scribe_core::inject::{HistoryPasteOutcome, InjectSettings, Router, WindowProbe};
+
+    let fallback = warp_scribe::core_link::fallback_app_window_probe_for_probe();
+    assert!(
+        !fallback.can_verify_target(),
+        "the token-only production fallback cannot verify an external target"
+    );
+    let addon_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let copied = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut router = Router::new(
+        NeverAddon(Arc::clone(&addon_calls)),
+        fallback,
+        RecordingClipboard(Arc::clone(&copied)),
+        SilentNotifier,
+        InjectSettings::default(),
+    );
+    let result = router
+        .paste_history("fallback window sample")
+        .await
+        .expect("fallback history paste copies successfully");
+    match result.outcome {
+        HistoryPasteOutcome::Copied { reason } => {
+            assert!(
+                reason.contains("window tracker is unavailable"),
+                "reason names the missing tracker: {reason}"
+            );
+        }
+        other => panic!("expected copied fallback, got {other:?}"),
+    }
+    assert!(result.message.contains("Copied to clipboard instead"));
+    assert_eq!(*copied.lock().unwrap(), vec!["fallback window sample"]);
+    assert_eq!(addon_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(!router.committed().contains("fallback window sample"));
+    assert!(!router.pending().contains("fallback window sample"));
 }

@@ -374,6 +374,20 @@ perform on the owner's focused app:
 7. T24: live overlay still/animation/focus retention and timings with real
    audio, plus `show_popup`, reduce-motion, error and no-speech states on the
    real desktop.
+8. T25: real external-app History re-paste matrix (GTK Wayland, XWayland,
+   terminal, Chromium), including the changed-target negative, own-window,
+   no-focus-token and missing-tracker cases; the fallback must copy once and
+   never synthesize a paste or leak transcript text. Also inspect the History
+   pane visually.
+9. T29: `doctor --json`, `doctor --online` and `verify-key` with the real key
+   (free realtime handshake, no audio), plus production doctor diagnostics
+   with the real running app/fcitx5/compositor; no key may be printed.
+10. T30–T32: real-window Settings pane review, live key verification/store,
+    doctor/import refresh, held-player Resume, and a fresh-HOME onboarding
+    pass (disclosure, key, import report, addon install without auto-restart,
+    snippet generation/load, autostart, finish/skip). The snippet must be
+    loaded by the owner at the end of `hyprland.lua`; the app never edits that
+    file.
 
 The literal typing/live-dictation pass that was open after T07 is covered by
 the T21 owner-assisted spot-check above (Zenity GTK3 entry and Alacritty

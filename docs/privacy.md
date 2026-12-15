@@ -6,8 +6,8 @@ sending audio to ElevenLabs. This page describes exactly what leaves the
 machine and what is stored locally, based on the current code and the v0.1
 plan. It is not copied from the old Omarchy app's documentation.
 
-> **Documentation status:** interim documentation for v0.1 Linux (app baseline
-> 0.1.34, commit `4656c64`). See [Status and coverage](parity.md) for what is implemented and
+> **Documentation status:** current documentation for v0.1 Linux (app baseline
+> 0.1.35, commit `4c49a20`). See [Status and coverage](parity.md) for what is implemented and
 > the remaining T39/T40 release gates.
 
 ## What leaves the machine

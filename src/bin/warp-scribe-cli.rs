@@ -126,8 +126,10 @@ default limit is 20 and --limit 0 shows every entry. Search is case-insensitive
 and Turkish-lenient (İ/ı/I/i). JSON is a pretty array of history entries.
 App-required `history clear` talks to the running app through its door and
 never launches it: without --yes it reports the exact entry count and exits 0;
-with --yes it clears the history and prints `history cleared`. It never
-removes the file itself from the CLI.";
+with --yes it clears the history and prints `history cleared`. Only --yes is
+accepted after `clear` (the global --json flag is accepted and ignored); any
+other flag or extra argument is a usage error and never clears. The CLI never
+removes the history file itself.";
 
 const USAGE_USAGE: &str = "\
 Usage: warp-scribe-cli usage [--json]
@@ -407,6 +409,25 @@ fn history_command(rest: &[String]) -> ExitCode {
     let json = rest.iter().any(|arg| arg == "--json");
     rest.retain(|arg| arg != "--json");
 
+    // `history clear` is app-required and accepts only --yes (plus the global
+    // --json flag, which is ignored). Check it before parsing --limit so
+    // `history clear --limit N` or `history --limit N clear` is rejected
+    // instead of silently ignoring a flag docs say is unsupported.
+    if rest.first().map(String::as_str) == Some("clear") {
+        let mut yes = false;
+        for arg in &rest[1..] {
+            match arg.as_str() {
+                "--yes" => yes = true,
+                other => {
+                    eprintln!("{PROGRAM}: unknown history argument `{other}`");
+                    eprintln!("{HISTORY_USAGE}");
+                    return ExitCode::from(2);
+                }
+            }
+        }
+        return history_clear_command(yes);
+    }
+
     let mut limit = 20usize;
     let mut index = 0;
     while index < rest.len() {
@@ -427,20 +448,10 @@ fn history_command(rest: &[String]) -> ExitCode {
         }
         index += 1;
     }
-
     if rest.first().map(String::as_str) == Some("clear") {
-        let mut yes = false;
-        for arg in &rest[1..] {
-            match arg.as_str() {
-                "--yes" => yes = true,
-                other => {
-                    eprintln!("{PROGRAM}: unknown history argument `{other}`");
-                    eprintln!("{HISTORY_USAGE}");
-                    return ExitCode::from(2);
-                }
-            }
-        }
-        return history_clear_command(yes);
+        eprintln!("{PROGRAM}: history clear accepts only --yes");
+        eprintln!("{HISTORY_USAGE}");
+        return ExitCode::from(2);
     }
 
     let env = Env::from_process();

@@ -38,7 +38,7 @@ use std::time::Duration;
 
 use warp_scribe_core::history::History;
 use warp_scribe_core::session::Phase;
-use warp_scribe_core::settings::SettingsSnapshot;
+use warp_scribe_core::settings::{SettingsSnapshot, WindowBox};
 
 use crate::hud::BANDS;
 
@@ -283,6 +283,16 @@ pub trait CoreBackend: Send + Sync + 'static {
     /// as [`CoreUpdate::SettingsApplied`]; rejected values leave the running
     /// settings and file untouched.
     fn set_settings(&self, _changes: BTreeMap<String, String>) {}
+
+    /// Save or clear the main-window box through the running controller (the
+    /// core preserves unknown keys and clamps/drops boxes by the suite rules).
+    /// Returns the refreshed settings snapshot; the host applies that whole
+    /// snapshot so the window-box write never overwrites a newer CLI settings
+    /// change with a stale cache. Blocking; the host pump calls it only when
+    /// the sampled window box changed.
+    fn set_window_box(&self, _window_box: Option<WindowBox>) -> Result<SettingsSnapshot, String> {
+        Err("window-box persistence is unavailable in this backend".to_string())
+    }
 
     /// The shared history document the controller and session effects write,
     /// for the T25 History view. Reading or mutating it is the caller's lock.

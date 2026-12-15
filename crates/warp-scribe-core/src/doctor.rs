@@ -672,9 +672,9 @@ fn binary_checks(env: &Env, settings: &Settings) -> Vec<Check> {
         "wl-paste",
         ids::BIN_WL_PASTE,
         Level::Warn,
-        "clipboard restore after paste needs `wl-paste`",
-        "install `wl-clipboard` to restore the previous clipboard text; copying and manual paste keep working without it",
-        "no action needed; `wl-paste` lets a restore-mode paste put the old clipboard text back",
+        "`wl-paste` is only for the disabled guarded-paste/restore seam and is not used under the T06 clipboard-only route",
+        "It is optional: v0.1 never pastes or restores the clipboard, so copying with `wl-copy` and manual paste work without it",
+        "informational only: T06 Option A is clipboard-only, so `wl-paste` is not used for paste or restore in v0.1",
     ));
     checks
 }

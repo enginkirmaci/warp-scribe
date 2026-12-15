@@ -1333,3 +1333,183 @@ fn door_client_reports_not_running_for_a_missing_or_stale_endpoint() {
     assert!(!door::forward(&paths.config_dir, Command::Open));
     let _ = dir;
 }
+
+#[test]
+fn window_box_command_updates_snapshot_and_file_without_clobbering() {
+    let (dir, env, paths) = scratch();
+    fs::create_dir_all(&paths.config_dir).unwrap();
+    fs::write(
+        &paths.settings_file,
+        r#"{"schema_version":1,"model":"custom_model","future_unknown":{"keep":true},"window_box":null}"#,
+    )
+    .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handle = control::start(
+        FakeSession {
+            state: FakeState::new(),
+        },
+        ControlConfig::new(env).with_host_events(tx),
+    )
+    .unwrap();
+    let client = DoorClient::from_paths(&paths).unwrap();
+
+    assert_eq!(Command::WindowBox.as_str(), "window_box");
+    assert_eq!(Command::parse("window_box"), Some(Command::WindowBox));
+    assert!(
+        !settings::FIELDS.contains(&"window_box"),
+        "window_box stays a serialized door command, not a CLI setting"
+    );
+    let box1 = settings::WindowBox {
+        x: 10,
+        y: 20,
+        w: 1200,
+        h: 800,
+    };
+    let request = warp_scribe_core::door::Request::set_window_box("tok", Some(box1));
+    let value = serde_json::to_value(&request).unwrap();
+    assert_eq!(value["command"], "window_box");
+    assert_eq!(
+        value["window_box"],
+        json!({"x": 10, "y": 20, "w": 1200, "h": 800})
+    );
+    assert!(value.get("settings").is_none());
+    assert!(value.get("id").is_none());
+    assert!(value.get("confirm").is_none());
+    let cleared =
+        serde_json::to_value(warp_scribe_core::door::Request::set_window_box("tok", None)).unwrap();
+    assert_eq!(cleared["command"], "window_box");
+    assert!(
+        cleared.get("window_box").is_none(),
+        "None clears the box and omits the field"
+    );
+
+    // DoorClient::set_window_box updates the in-memory snapshot and the file.
+    let response = client.set_window_box(Some(box1)).unwrap();
+    assert!(response.ok, "{response:?}");
+    let snapshot = response.settings.clone().unwrap();
+    assert_eq!(snapshot.settings.window_box, Some(box1));
+    assert_eq!(snapshot.settings.model, "custom_model");
+    let get = client.settings_get().unwrap().settings.unwrap();
+    assert_eq!(get.settings.window_box, Some(box1));
+    let read_file = || -> serde_json::Value {
+        serde_json::from_str(&fs::read_to_string(&paths.settings_file).unwrap()).unwrap()
+    };
+    let file = read_file();
+    assert_eq!(
+        file["window_box"],
+        json!({"x": 10, "y": 20, "w": 1200, "h": 800})
+    );
+    assert_eq!(file["future_unknown"], json!({"keep": true}));
+    assert_eq!(file["model"], "custom_model");
+    assert_eq!(
+        fs::metadata(&paths.settings_file)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    let mut saw_settings = false;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(HostEvent::Settings(settings)) if settings.settings.window_box == Some(box1) => {
+                saw_settings = true;
+                break;
+            }
+            Ok(_) => {}
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    assert!(saw_settings, "window_box emits HostEvent::Settings");
+
+    // CoreHandle::set_window_box clamps through WindowBox::sane.
+    let clamped = handle
+        .set_window_box(Some(settings::WindowBox {
+            x: -999_999,
+            y: 999_999,
+            w: 999_999,
+            h: 999_999,
+        }))
+        .unwrap();
+    assert!(clamped.ok);
+    let expected = settings::WindowBox {
+        x: -settings::MAX_WINDOW_ORIGIN,
+        y: settings::MAX_WINDOW_ORIGIN,
+        w: settings::MAX_WINDOW_SIDE,
+        h: settings::MAX_WINDOW_SIDE,
+    };
+    assert_eq!(
+        clamped.settings.unwrap().settings.window_box,
+        Some(expected)
+    );
+    let file = read_file();
+    assert_eq!(file["window_box"], json!(expected));
+    assert_eq!(file["future_unknown"], json!({"keep": true}));
+
+    // A box below the window floor is dropped to None, not an error.
+    let dropped = client
+        .set_window_box(Some(settings::WindowBox {
+            x: 0,
+            y: 0,
+            w: 100,
+            h: 100,
+        }))
+        .unwrap();
+    assert!(dropped.ok);
+    assert_eq!(dropped.settings.unwrap().settings.window_box, None);
+    assert_eq!(read_file()["window_box"], serde_json::Value::Null);
+
+    // A window_box update and a normal settings_set do not clobber each other
+    // (window box, model, and unknown keys all survive).
+    let box2 = settings::WindowBox {
+        x: 11,
+        y: 22,
+        w: 1024,
+        h: 768,
+    };
+    assert!(client.set_window_box(Some(box2)).unwrap().ok);
+    let mut changes = BTreeMap::new();
+    changes.insert("model".to_string(), "scribe_v2_realtime".to_string());
+    assert!(client.settings_set(changes).unwrap().ok);
+    let after = client.settings_get().unwrap().settings.unwrap();
+    assert_eq!(after.settings.window_box, Some(box2));
+    assert_eq!(after.settings.model, "scribe_v2_realtime");
+    let file = read_file();
+    assert_eq!(file["window_box"], json!(box2));
+    assert_eq!(file["future_unknown"], json!({"keep": true}));
+
+    // Clearing removes the box while keeping other fields/unknown keys.
+    let cleared = handle.set_window_box(None).unwrap();
+    assert!(cleared.ok);
+    assert_eq!(cleared.settings.unwrap().settings.window_box, None);
+    let file = read_file();
+    assert_eq!(file["window_box"], serde_json::Value::Null);
+    assert_eq!(file["future_unknown"], json!({"keep": true}));
+    assert_eq!(file["model"], "scribe_v2_realtime");
+
+    // A malformed window_box payload is refused without touching the file.
+    let endpoint = door::endpoint_in(&paths.config_dir).unwrap();
+    let before = fs::read(&paths.settings_file).unwrap();
+    let bad = raw_request(
+        endpoint.port,
+        &json!({
+            "version": 1,
+            "app": "warp-scribe",
+            "token": endpoint.token,
+            "command": "window_box",
+            "window_box": "not a box",
+        })
+        .to_string(),
+    );
+    assert_eq!(bad["ok"], false);
+    assert!(
+        bad["error"].as_str().unwrap().contains("window_box"),
+        "{bad}"
+    );
+    assert_eq!(fs::read(&paths.settings_file).unwrap(), before);
+
+    handle.shutdown();
+    let _ = dir;
+}
