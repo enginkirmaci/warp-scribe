@@ -7884,7 +7884,7 @@ dependencies = [
 
 [[package]]
 name = "warp-scribe"
-version = "0.1.25"
+version = "0.1.26"
 dependencies = [
  "anyhow",
  "chrono",
@@ -7908,7 +7908,7 @@ dependencies = [
 
 [[package]]
 name = "warp-scribe-core"
-version = "0.1.25"
+version = "0.1.26"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -7966,10 +7966,7 @@ version = "0.2.193"
 source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.193#b7d8678d1566b133b8b8cbad801804b0ec749940"
 dependencies = [
  "anyhow",
- "gpui-kit",
- "gpui-pre",
  "rand 0.10.5",
- "rust-embed",
  "serde",
  "serde_json",
  "tauri-winrt-notification 0.7.3",

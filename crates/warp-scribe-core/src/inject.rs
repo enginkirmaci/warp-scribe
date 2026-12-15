@@ -263,6 +263,17 @@ pub enum StopOutcome {
     Nothing,
 }
 
+impl StopOutcome {
+    /// Stable status string (`committed`/`copied`/`nothing`) for the door.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Committed => "committed",
+            Self::Copied => "copied",
+            Self::Nothing => "nothing",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
     Idle,
@@ -482,6 +493,24 @@ where
                 Ok(())
             }
             State::Idle => Ok(()),
+        }
+    }
+
+    /// Deliver recovered text at most once: try direct insertion (paste) once,
+    /// then clipboard copy once. Used by retry-last; it never uses the addon
+    /// token path because there is no live take or focus token to guard.
+    pub async fn deliver_recovered(&mut self, text: &str) -> Result<StopOutcome, InjectError> {
+        if text.trim().is_empty() {
+            return Ok(StopOutcome::Nothing);
+        }
+        match self.paste.paste(text).await {
+            Ok(()) => Ok(StopOutcome::Committed),
+            Err(paste_error) => match self.paste.copy(text).await {
+                Ok(()) => Ok(StopOutcome::Copied),
+                Err(copy_error) => Err(InjectError::Paste(format!(
+                    "{paste_error}; clipboard fallback: {copy_error}"
+                ))),
+            },
         }
     }
 

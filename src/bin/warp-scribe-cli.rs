@@ -8,16 +8,29 @@
 //! only to the loopback door of an already-running app; they never launch the
 //! app. `addon status|install|uninstall` set up the user-owned fcitx5 addon
 //! payload/loader through `warp-scribe-core`'s addon-install module.
+//! `doctor` and `verify-key` are standalone read-only diagnostics/key checks
+//! from `warp-scribe-core`'s doctor module; they never start the app.
 
 use std::ffi::OsString;
+use std::io;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use warp_scribe_core::addon_install::{
     self, AddonInstallError, AddonStatusReport, FileAction, FileActionKind, InstallOutcome,
     InstallPlan, LoaderRoute, UninstallOutcome,
 };
+use warp_scribe_core::doctor::{self, VerifyKeyOutcome};
 use warp_scribe_core::door::{Command, DoorClient, DoorError, StatusSnapshot};
+use warp_scribe_core::history::{self, History};
+use warp_scribe_core::inject::WaylandClipboard;
+use warp_scribe_core::key;
+use warp_scribe_core::media::{self, Hold, TICKET_VERSION, Ticket};
 use warp_scribe_core::paths::{Env, Paths};
+use warp_scribe_core::provider;
+use warp_scribe_core::settings::{self, ClipboardMode, Settings};
+use warp_scribe_core::transcribe;
+use warp_scribe_core::usage;
 
 const PROGRAM: &str = "warp-scribe-cli";
 
@@ -34,6 +47,22 @@ Commands:
   addon install [--dry-run] [--json]
                            install the addon payload and user-owned loader route
   addon uninstall [--json] remove owned addon files and managed drop-in
+  doctor [--json] [--online]
+                           read-only diagnostics; --online verifies the key
+                           with a realtime handshake and no audio
+  verify-key               verify the current key by realtime handshake
+                           (prints `valid` or the reason; no audio is uploaded)
+  config path|check        show the new file paths or check settings/key (read-only)
+  history [--json] [--limit N]
+                           list history, newest first (default limit 20; 0 = all)
+  history search <text> [--json] [--limit N]
+                           Turkish-lenient search, newest first
+  usage [--json]           dictation totals this month (UTC) and all time
+  copy-last [--id <entry>] copy the newest (or selected) history text to the clipboard
+  media [status] [--json]  show the players held by the MPRIS ticket (read-only)
+  media resume             give held players back; works with the app stopped
+  transcribe --file <wav> [--mode batch|realtime] [--json] [--events] [--pace realtime|none]
+                           transcribe a WAV through Scribe (standalone)
   --help, -h               show this help
   --version, -V            print the support line and exit
 
@@ -45,6 +74,10 @@ capability/fallback state.
 Addon commands write only user-owned files (under ~/.warp, ~/.local/share and
 ~/.config or their XDG overrides); they never write system directories, never
 restart fcitx5, and print every file action plus manual fallback/restart steps.
+`doctor` is read-only and never starts the app; `verify-key` and
+`doctor --online` use a network handshake that uploads no audio.
+The standalone config/history/usage/copy-last/media/transcribe commands never
+launch or require the running GUI; see each command's `--help` for flags.
 ";
 
 const ADDON_USAGE: &str = "\
@@ -62,6 +95,46 @@ Usage: warp-scribe-cli addon <status|install|uninstall> [options]
       Remove only Warp Scribe's owned files and managed drop-ins; never
       restarts fcitx5 and never writes a system directory.
 ";
+
+const CONFIG_USAGE: &str = "\
+Usage: warp-scribe-cli config path|check
+
+  config path    print the new Warp Scribe file paths (never the key value)
+  config check   parse settings, report sanitization/key-source warnings and
+                 whether a key is present; never prints the key; exit 1 on a
+                 settings parse error, exit 0 with `key: missing` if only the
+                 key is absent";
+
+const HISTORY_USAGE: &str = "\
+Usage: warp-scribe-cli history [--json] [--limit N]
+       warp-scribe-cli history search <text> [--json] [--limit N]
+
+Read the versioned history file without the running app. Newest first; the
+default limit is 20 and --limit 0 shows every entry. Search is case-insensitive
+and Turkish-lenient (İ/ı/I/i). JSON is a pretty array of history entries.
+`history clear` is app-required and belongs to the live CLI command set.";
+
+const USAGE_USAGE: &str = "\
+Usage: warp-scribe-cli usage [--json]
+
+Dictation totals this month (UTC) and all time, measured from the local
+history file. No network call and no key.";
+
+const COPY_LAST_USAGE: &str = "\
+Usage: warp-scribe-cli copy-last [--id <entry>]
+
+Copy the newest history entry, or the selected `--id` entry from
+`warp-scribe-cli history --json`, to the Wayland clipboard with `wl-copy`.
+Standalone: the app does not need to be running.";
+
+const MEDIA_USAGE: &str = "\
+Usage: warp-scribe-cli media [status] [--json]
+       warp-scribe-cli media resume
+
+  status  show the players still recorded in the passive MPRIS ticket,
+          read-only (missing or unreadable ticket is an empty success)
+  resume  give the held players back and retire the ticket; works with the
+          app stopped (the app also recovers crash tickets at start)";
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
@@ -94,6 +167,14 @@ fn main() -> ExitCode {
         "quit" => lifecycle(Command::Quit, &rest),
         "status" => status_command(&rest),
         "addon" => addon_command(&rest),
+        "doctor" => doctor_command(&rest),
+        "verify-key" => verify_key_command(&rest),
+        "config" => config_command(&rest),
+        "history" => history_command(&rest),
+        "usage" => usage_command(&rest),
+        "copy-last" => copy_last_command(&rest),
+        "media" => media_command(&rest),
+        "transcribe" => transcribe_command(&rest),
         other => usage_error(Some(&format!("unknown command `{other}`"))),
     }
 }
@@ -122,6 +203,517 @@ fn addon_usage_error(message: Option<&str>) -> ExitCode {
     }
     eprint!("{ADDON_USAGE}");
     ExitCode::from(2)
+}
+
+fn doctor_command(rest: &[String]) -> ExitCode {
+    if rest.iter().any(|arg| arg == "--help" || arg == "-h") {
+        println!("{}", doctor::USAGE);
+        return ExitCode::SUCCESS;
+    }
+    let options = match doctor::parse_args(rest) {
+        Ok(options) => options,
+        Err(error) => {
+            eprintln!("{PROGRAM}: {error}");
+            eprintln!("{}", doctor::USAGE);
+            return ExitCode::from(2);
+        }
+    };
+    let report = doctor::run(&Env::from_process(), &options);
+    print!("{}", report.render(options.json));
+    ExitCode::from(report.exit_code())
+}
+
+fn verify_key_command(rest: &[String]) -> ExitCode {
+    if rest.iter().any(|arg| arg == "--help" || arg == "-h") {
+        println!("{}", doctor::VERIFY_KEY_USAGE);
+        return ExitCode::SUCCESS;
+    }
+    if let Some(extra) = rest.first() {
+        eprintln!("{PROGRAM}: unexpected argument `{extra}` for verify-key");
+        eprintln!("{}", doctor::VERIFY_KEY_USAGE);
+        return ExitCode::from(2);
+    }
+    let report = doctor::run_verify_key(&Env::from_process());
+    for warning in &report.warnings {
+        eprintln!("{PROGRAM}: warning: {warning}");
+    }
+    match &report.outcome {
+        VerifyKeyOutcome::Valid { .. } => {
+            println!("{}", report.outcome.line());
+            ExitCode::SUCCESS
+        }
+        VerifyKeyOutcome::Refused { .. } => {
+            println!("{}", report.outcome.line());
+            ExitCode::FAILURE
+        }
+        VerifyKeyOutcome::NoKey => {
+            eprintln!(
+                "{PROGRAM}: no ElevenLabs API key; set ELEVENLABS_API_KEY or save the key in ~/.warp/scribe/api-key (mode 600)"
+            );
+            ExitCode::FAILURE
+        }
+        VerifyKeyOutcome::Error(message) => {
+            eprintln!("{PROGRAM}: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn current_runtime() -> Result<tokio::runtime::Runtime, String> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("cannot start the async runtime: {error}"))
+}
+
+fn config_command(rest: &[String]) -> ExitCode {
+    if rest.iter().any(|arg| arg == "--help" || arg == "-h") {
+        println!("{CONFIG_USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    let Some(subcommand) = rest.first() else {
+        eprintln!("{PROGRAM}: config needs `path` or `check`");
+        eprintln!("{CONFIG_USAGE}");
+        return ExitCode::from(2);
+    };
+    if rest.len() > 1 {
+        eprintln!(
+            "{PROGRAM}: unexpected argument `{}` for config {subcommand}",
+            rest[1]
+        );
+        eprintln!("{CONFIG_USAGE}");
+        return ExitCode::from(2);
+    }
+    let env = Env::from_process();
+    let paths = match Paths::discover(&env) {
+        Ok(paths) => paths,
+        Err(error) => {
+            eprintln!("{PROGRAM}: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match subcommand.as_str() {
+        "path" => {
+            println!("config={}", paths.settings_file.display());
+            println!("key={}", paths.key_file.display());
+            println!("history={}", paths.history_file.display());
+            println!("recordings={}", paths.recordings_dir.display());
+            println!("logs={}", paths.logs_dir.display());
+            println!("import_report={}", paths.import_report_file.display());
+            ExitCode::SUCCESS
+        }
+        "check" => config_check(&env, &paths),
+        other => {
+            eprintln!("{PROGRAM}: unknown config command `{other}`");
+            eprintln!("{CONFIG_USAGE}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn config_check(env: &Env, paths: &Paths) -> ExitCode {
+    let (settings, warnings) = match Settings::load(&paths.settings_file) {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            eprintln!("{PROGRAM}: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    for warning in &warnings {
+        eprintln!("{PROGRAM}: warning: {warning}");
+    }
+    if let Err(error) = settings::validate_language(&settings.language) {
+        eprintln!("{PROGRAM}: warning: {error}");
+    }
+    let loaded_key = key::load(paths, env);
+    for warning in &loaded_key.warnings {
+        eprintln!("{PROGRAM}: warning: {warning}");
+    }
+    println!("config: ok ({})", paths.settings_file.display());
+    match loaded_key.source_line() {
+        Some(source) => println!("key: present ({source})"),
+        None => println!("key: missing"),
+    }
+    ExitCode::SUCCESS
+}
+
+fn history_command(rest: &[String]) -> ExitCode {
+    if rest.iter().any(|arg| arg == "--help" || arg == "-h") {
+        println!("{HISTORY_USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    let mut rest: Vec<String> = rest.to_vec();
+    let json = rest.iter().any(|arg| arg == "--json");
+    rest.retain(|arg| arg != "--json");
+
+    let mut limit = 20usize;
+    let mut index = 0;
+    while index < rest.len() {
+        if rest[index] == "--limit" {
+            let Some(value) = rest.get(index + 1) else {
+                eprintln!("{PROGRAM}: --limit needs a number");
+                return ExitCode::from(2);
+            };
+            limit = match value.parse() {
+                Ok(value) => value,
+                Err(_) => {
+                    eprintln!("{PROGRAM}: --limit `{value}` is not a number");
+                    return ExitCode::from(2);
+                }
+            };
+            rest.drain(index..=index + 1);
+            continue;
+        }
+        index += 1;
+    }
+
+    let env = Env::from_process();
+    let paths = match Paths::discover(&env) {
+        Ok(paths) => paths,
+        Err(error) => {
+            eprintln!("{PROGRAM}: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let (history, warnings) = History::open(&paths.history_file);
+    for warning in warnings {
+        eprintln!("{PROGRAM}: {warning}");
+    }
+
+    match rest.first().map(String::as_str) {
+        Some("search") => {
+            let query = rest[1..].join(" ");
+            if query.trim().is_empty() {
+                eprintln!("{PROGRAM}: history search needs a text");
+                eprintln!("{HISTORY_USAGE}");
+                return ExitCode::from(2);
+            }
+            let found = history.search(&query);
+            print_entries(&found, limit, json);
+            ExitCode::SUCCESS
+        }
+        Some(other) => {
+            eprintln!("{PROGRAM}: unknown history argument `{other}`");
+            eprintln!("{HISTORY_USAGE}");
+            ExitCode::from(2)
+        }
+        None => {
+            let entries: Vec<&history::Entry> = history.entries().iter().rev().collect();
+            print_entries(&entries, limit, json);
+            ExitCode::SUCCESS
+        }
+    }
+}
+
+fn print_entries(entries: &[&history::Entry], limit: usize, json: bool) {
+    let limit = if limit == 0 { entries.len() } else { limit };
+    let selected: Vec<&history::Entry> = entries.iter().take(limit).copied().collect();
+    if json {
+        match serde_json::to_string_pretty(&selected) {
+            Ok(text) => println!("{text}"),
+            Err(error) => eprintln!("{PROGRAM}: cannot render the history: {error}"),
+        }
+        return;
+    }
+    if selected.is_empty() {
+        println!("no dictations yet");
+        return;
+    }
+    for entry in selected {
+        println!("{}", history::render_line(entry));
+    }
+}
+
+fn usage_command(rest: &[String]) -> ExitCode {
+    let mut json = false;
+    for arg in rest {
+        match arg.as_str() {
+            "--json" => json = true,
+            "--help" | "-h" => {
+                println!("{USAGE_USAGE}");
+                return ExitCode::SUCCESS;
+            }
+            other => {
+                eprintln!("{PROGRAM}: unknown usage argument `{other}`");
+                eprintln!("{USAGE_USAGE}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let env = Env::from_process();
+    let paths = match Paths::discover(&env) {
+        Ok(paths) => paths,
+        Err(error) => {
+            eprintln!("{PROGRAM}: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let (history, warnings) = History::open(&paths.history_file);
+    for warning in warnings {
+        eprintln!("{PROGRAM}: {warning}");
+    }
+    let report = usage::Report::from_entries(history.entries(), history::now_ms());
+    if json {
+        match report.to_json() {
+            Ok(text) => println!("{text}"),
+            Err(error) => {
+                eprintln!("{PROGRAM}: cannot render the usage: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        println!("{}", report.render());
+    }
+    ExitCode::SUCCESS
+}
+
+fn copy_last_command(rest: &[String]) -> ExitCode {
+    if rest.iter().any(|arg| arg == "--help" || arg == "-h") {
+        println!("{COPY_LAST_USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    let mut id: Option<String> = None;
+    let mut iter = rest.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--id" {
+            match iter.next() {
+                Some(value) if !value.trim().is_empty() => id = Some(value.clone()),
+                _ => {
+                    eprintln!(
+                        "{PROGRAM}: --id needs an entry id from `warp-scribe-cli history --json`"
+                    );
+                    return ExitCode::from(2);
+                }
+            }
+        } else if let Some(value) = arg.strip_prefix("--id=") {
+            if value.trim().is_empty() {
+                eprintln!(
+                    "{PROGRAM}: --id needs an entry id from `warp-scribe-cli history --json`"
+                );
+                return ExitCode::from(2);
+            }
+            id = Some(value.to_string());
+        } else {
+            eprintln!("{PROGRAM}: unknown argument `{arg}`");
+            eprintln!("{COPY_LAST_USAGE}");
+            return ExitCode::from(2);
+        }
+    }
+    let env = Env::from_process();
+    let paths = match Paths::discover(&env) {
+        Ok(paths) => paths,
+        Err(error) => {
+            eprintln!("{PROGRAM}: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let (history, warnings) = History::open(&paths.history_file);
+    for warning in warnings {
+        eprintln!("{PROGRAM}: {warning}");
+    }
+    let entry = match id.as_deref() {
+        None => history.entries().last(),
+        Some(id) => match history.entries().iter().rev().find(|entry| entry.id == id) {
+            Some(entry) => Some(entry),
+            None => {
+                eprintln!("{PROGRAM}: no history entry with id `{id}`");
+                return ExitCode::FAILURE;
+            }
+        },
+    };
+    let Some(entry) = entry else {
+        eprintln!("{PROGRAM}: no transcript in the history yet");
+        return ExitCode::FAILURE;
+    };
+    if entry.text.trim().is_empty() {
+        eprintln!(
+            "{PROGRAM}: history entry `{}` has no text to copy",
+            entry.id
+        );
+        return ExitCode::FAILURE;
+    }
+    let runtime = match current_runtime() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("{PROGRAM}: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let clipboard = WaylandClipboard::new(ClipboardMode::Keep, Duration::ZERO);
+    match runtime.block_on(clipboard.copy_text(&entry.text)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{PROGRAM}: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn media_command(rest: &[String]) -> ExitCode {
+    if rest.iter().any(|arg| arg == "--help" || arg == "-h") {
+        println!("{MEDIA_USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    let mut action: Option<&str> = None;
+    let mut json = false;
+    for arg in rest {
+        match arg.as_str() {
+            "status" | "resume" => {
+                if action.is_some() {
+                    eprintln!("{PROGRAM}: unexpected media argument `{arg}`");
+                    eprintln!("{MEDIA_USAGE}");
+                    return ExitCode::from(2);
+                }
+                action = Some(arg.as_str());
+            }
+            "--json" => json = true,
+            other => {
+                eprintln!("{PROGRAM}: unknown media argument `{other}`");
+                eprintln!("{MEDIA_USAGE}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let action = action.unwrap_or("status");
+    let env = Env::from_process();
+    let paths = match Paths::discover(&env) {
+        Ok(paths) => paths,
+        Err(error) => {
+            eprintln!("{PROGRAM}: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if action == "resume" {
+        // `--json` has no distinct shape for resume; accept it and print the
+        // human result (the old CLI ignored trailing flags on resume).
+        let runtime = match current_runtime() {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                eprintln!("{PROGRAM}: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let media = media::Media::new(&Settings::default(), &paths);
+        if runtime.block_on(media.recover()) {
+            println!("Media resumed.");
+        } else {
+            println!("Nothing was paused by Scribe.");
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    let players = passive_ticket_players(&paths);
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string(&players).unwrap_or_else(|_| "[]".to_string())
+        );
+        return ExitCode::SUCCESS;
+    }
+    if players.is_empty() {
+        println!("Media: nothing paused by Scribe.");
+    } else {
+        for player in players {
+            let mode = match player.hold {
+                Hold::Paused => "paused",
+                Hold::Muted { .. } => "muted",
+            };
+            match player.title {
+                Some(title) => println!("{mode}: {} — {title}", player.identity),
+                None => println!("{mode}: {}", player.identity),
+            }
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+/// Read the passive media ticket without the destructive `Media::ticket()`
+/// path: a missing, unreadable, corrupt or future-version ticket is an empty
+/// success, and nothing is written or deleted by `media status`.
+fn passive_ticket_players(paths: &Paths) -> Vec<media::HeldPlayer> {
+    let Ok(text) = std::fs::read_to_string(&paths.media_pause_file) else {
+        return Vec::new();
+    };
+    let Ok(ticket) = serde_json::from_str::<Ticket>(&text) else {
+        return Vec::new();
+    };
+    if ticket.version != TICKET_VERSION {
+        return Vec::new();
+    }
+    ticket.players
+}
+
+fn transcribe_command(rest: &[String]) -> ExitCode {
+    if rest.iter().any(|arg| arg == "--help" || arg == "-h") {
+        println!("{}", transcribe::USAGE);
+        return ExitCode::SUCCESS;
+    }
+    let options = match transcribe::parse_args(rest.to_vec()) {
+        Ok(options) => options,
+        Err(error) => {
+            eprintln!("{PROGRAM}: {error}");
+            eprintln!("{}", transcribe::USAGE);
+            return ExitCode::from(2);
+        }
+    };
+    let env = Env::from_process();
+    let paths = match Paths::discover(&env) {
+        Ok(paths) => paths,
+        Err(error) => return transcribe_setup_failure(&options, error.to_string()),
+    };
+    let (settings, warnings) = match Settings::load(&paths.settings_file) {
+        Ok(loaded) => loaded,
+        Err(error) => return transcribe_setup_failure(&options, error.to_string()),
+    };
+    for warning in &warnings {
+        eprintln!("{PROGRAM}: warning: {warning}");
+    }
+    let loaded_key = key::load(&paths, &env);
+    for warning in &loaded_key.warnings {
+        eprintln!("{PROGRAM}: warning: {warning}");
+    }
+
+    let mut events: Box<dyn io::Write> = if !options.events {
+        Box::new(io::sink())
+    } else if options.json {
+        // Keep stdout parseable when both debugging events and JSON are asked for.
+        Box::new(io::stderr())
+    } else {
+        Box::new(io::stdout())
+    };
+    let provider = provider::provider();
+    let result = transcribe::run_blocking(
+        &options,
+        &settings,
+        &paths,
+        loaded_key.key.as_ref(),
+        &provider,
+        events.as_mut(),
+    );
+
+    if options.json {
+        println!("{}", result.output.to_json());
+    } else if result.success {
+        println!("{}", result.output.text);
+    }
+    if !result.success {
+        if let Some(error) = &result.output.error {
+            eprintln!("{PROGRAM}: {error}");
+        }
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+/// Even a setup failure must leave `--json` parseable.
+fn transcribe_setup_failure(options: &transcribe::Options, error: String) -> ExitCode {
+    if options.json {
+        let model = transcribe::requested_model(options, &Settings::default());
+        let failed = transcribe::failure(model, 0.0, error.clone());
+        println!("{}", failed.output.to_json());
+    }
+    eprintln!("{PROGRAM}: {error}");
+    ExitCode::FAILURE
 }
 
 fn lifecycle(command: Command, rest: &[String]) -> ExitCode {
@@ -301,6 +893,15 @@ fn render_status(status: &StatusSnapshot, json: bool) -> Result<String, String> 
     }
     if let Some(spool) = &status.spool {
         lines.push(format!("spool: {spool}"));
+    }
+    if !status.held_players.is_empty() {
+        let held = status
+            .held_players
+            .iter()
+            .map(|player| format!("{} ({})", player.identity, player.mode))
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(format!("held players: {held}"));
     }
     Ok(lines.join("\n"))
 }

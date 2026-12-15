@@ -25,8 +25,10 @@ use crate::inject::{
 use crate::key::ApiKey;
 use crate::paths::Paths;
 use crate::provider::{
-    LiveOptions, LiveSession, ProviderError, ScribeProvider, TranscriptEvent, TranscriptionProvider,
+    BatchError, BatchOptions, BatchTranscript, LiveOptions, LiveSession, ProviderError,
+    ScribeProvider, TranscriptEvent, TranscriptionProvider,
 };
+use crate::recovery::{Delivery, RetryBackend, RetryOptions, RetryResult};
 use crate::settings::Settings;
 use crate::spool::{Spool, SpoolError, TakeOutcome, settle_path};
 
@@ -228,6 +230,15 @@ pub trait Connector {
     fn set_keyterms(&mut self, _keyterms: &[String]) {}
     /// Apply settings for the next take/reconnect. Only called while idle.
     fn apply_settings(&mut self, _settings: &Settings) {}
+    /// Batch-transcribe one failed WAV for retry-last. The default keeps test
+    /// connectors without a batch path honest.
+    async fn transcribe_batch(
+        &mut self,
+        _file_name: &str,
+        _wav: &[u8],
+    ) -> Result<BatchTranscript, BatchError> {
+        Err(BatchError::BadResponse)
+    }
 }
 
 /// The production connector over the provider seam. It holds an
@@ -325,6 +336,27 @@ impl Connector for RealtimeConnector {
         // language/model/commit/VAD/keyterms/provider options.
         self.options = LiveOptions::from_settings(settings);
     }
+
+    async fn transcribe_batch(
+        &mut self,
+        file_name: &str,
+        wav: &[u8],
+    ) -> Result<BatchTranscript, BatchError> {
+        let Some(key) = self.key.as_ref() else {
+            return Err(BatchError::Connect(
+                "no ElevenLabs API key; run `warp-scribe-cli config check`".to_string(),
+            ));
+        };
+        let options = BatchOptions {
+            language: self.options.language.clone(),
+            keyterms: self.options.keyterms.clone(),
+            no_verbatim: true,
+            numbers_format: Some("digits"),
+        };
+        self.provider
+            .transcribe_batch(file_name, wav, key, &options)
+            .await
+    }
 }
 
 #[allow(async_fn_in_trait)]
@@ -337,6 +369,12 @@ pub trait SessionInjector {
     async fn abort(&mut self) -> Result<(), InjectError>;
     /// Apply injection settings for the next take. Only called while idle.
     fn apply_settings(&mut self, _settings: &Settings) {}
+    /// Deliver recovered text at most once for retry-last.
+    async fn deliver_recovered(&mut self, _text: &str) -> Result<StopOutcome, InjectError> {
+        Err(InjectError::Paste(
+            "recovered delivery is unavailable".to_string(),
+        ))
+    }
 }
 
 impl<A, W, P, N> SessionInjector for Router<A, W, P, N>
@@ -372,6 +410,10 @@ where
 
     fn apply_settings(&mut self, settings: &Settings) {
         Router::set_inject_settings(self, crate::inject::InjectSettings::from(settings));
+    }
+
+    async fn deliver_recovered(&mut self, text: &str) -> Result<StopOutcome, InjectError> {
+        Router::deliver_recovered(self, text).await
     }
 }
 
@@ -418,6 +460,17 @@ pub trait SessionControl {
     /// Apply saved settings to the session for the next take. Only called
     /// while no take is active; sync because it only swaps owned config.
     fn apply_settings(&mut self, _settings: &Settings) {}
+    /// Outcome of the last completed stop (`committed`/`copied`/`nothing`), for
+    /// the status contract; `None` before any completion or after a failure.
+    fn last_outcome(&self) -> Option<StopOutcome> {
+        None
+    }
+    /// Retry the newest failed WAV through this session's provider/injector
+    /// seams. The default has no recovery path (a fake session in tests may
+    /// script its own result).
+    async fn retry_last(&mut self) -> RetryResult {
+        RetryResult::no_take()
+    }
 }
 
 impl<F, C, I, E> SessionControl for Session<F, C, I, E>
@@ -462,6 +515,47 @@ where
     fn apply_settings(&mut self, settings: &Settings) {
         Session::apply_settings(self, settings);
     }
+
+    fn last_outcome(&self) -> Option<StopOutcome> {
+        Session::last_outcome(self)
+    }
+
+    async fn retry_last(&mut self) -> RetryResult {
+        Session::retry_last(self).await
+    }
+}
+
+/// Adapter from a live session's connector/injector to the retry seam.
+struct SessionRetry<'a, C, I>
+where
+    C: Connector,
+    I: SessionInjector,
+{
+    connector: &'a mut C,
+    injector: &'a mut I,
+}
+
+impl<C, I> RetryBackend for SessionRetry<'_, C, I>
+where
+    C: Connector,
+    I: SessionInjector,
+{
+    async fn transcribe(
+        &mut self,
+        file_name: &str,
+        wav: &[u8],
+    ) -> Result<BatchTranscript, BatchError> {
+        self.connector.transcribe_batch(file_name, wav).await
+    }
+
+    async fn deliver(&mut self, text: &str) -> Result<Delivery, String> {
+        match self.injector.deliver_recovered(text).await {
+            Ok(StopOutcome::Committed) => Ok(Delivery::Pasted),
+            Ok(StopOutcome::Copied) => Ok(Delivery::Copied),
+            Ok(StopOutcome::Nothing) => Err("nothing was inserted".to_string()),
+            Err(error) => Err(error.to_string()),
+        }
+    }
 }
 
 pub struct Session<F, C, I, E>
@@ -481,6 +575,7 @@ where
     phase_started: Instant,
     last_error: Option<String>,
     last_transcript: Option<String>,
+    last_outcome: Option<StopOutcome>,
     spool_path: Option<PathBuf>,
     source: Option<F::Source>,
     client: Option<C::Client>,
@@ -510,6 +605,7 @@ where
             phase_started: Instant::now(),
             last_error: None,
             last_transcript: None,
+            last_outcome: None,
             spool_path: None,
             source: None,
             client: None,
@@ -549,6 +645,22 @@ where
         self.connector.apply_settings(settings);
         self.injector.apply_settings(settings);
         self.effects.apply_settings(settings);
+    }
+
+    /// Outcome of the last completed stop, for the door status contract.
+    pub fn last_outcome(&self) -> Option<StopOutcome> {
+        self.last_outcome
+    }
+
+    /// Retry the newest failed take through this session's connector/injector
+    /// seams. Controller-only while idle; it never touches a live take.
+    pub async fn retry_last(&mut self) -> RetryResult {
+        let options = RetryOptions::in_dir(&self.config.recordings_dir);
+        let mut backend = SessionRetry {
+            connector: &mut self.connector,
+            injector: &mut self.injector,
+        };
+        crate::recovery::retry_last_with_backend(&options, &mut backend).await
     }
 
     pub async fn start(&mut self, verb: DictationVerb) -> Result<(), SessionError> {
@@ -773,7 +885,8 @@ where
             self.injector.commit(&text).await?;
             self.append_transcript(&text);
         }
-        self.injector.stop().await?;
+        let stop_outcome = self.injector.stop().await?;
+        self.last_outcome = Some(stop_outcome);
 
         let has_text = self
             .last_transcript
@@ -839,6 +952,7 @@ where
             }
             self.spool_path = None;
         }
+        self.last_outcome = None;
         self.set_phase(Phase::Idle);
         self.started = None;
         let snapshot = self.status();
@@ -868,6 +982,7 @@ where
             return;
         }
         let _ = self.injector.abort().await;
+        self.last_outcome = None;
         self.set_phase(Phase::Idle);
         self.started = None;
         let snapshot = self.status();
@@ -965,6 +1080,7 @@ where
     async fn fail(&mut self, error: &SessionError) {
         self.set_phase(Phase::Error);
         self.last_error = Some(error.to_string());
+        self.last_outcome = None;
         if let Some(source) = self.source.as_mut() {
             source.stop().await;
         }
@@ -1000,6 +1116,7 @@ where
     fn reset_for_start(&mut self) {
         self.last_error = None;
         self.last_transcript = None;
+        self.last_outcome = None;
         self.last_partial = None;
         self.reconnects = 0;
         self.spool_path = None;

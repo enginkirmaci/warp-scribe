@@ -6,12 +6,13 @@
 )]
 
 use std::ffi::OsStr;
+use std::path::PathBuf;
 
 use gpui::{AppContext as _, QuitMode};
 use gpui_platform::application;
-use warp_scribe::host::{Host, HostConfig, HostEvent, Launch};
+use warp_scribe::host::{Host, HostConfig, HostEnvironment, HostEvent, Launch, MainSection};
 use warp_scribe::overlay::OverlayPolicy;
-use warp_scribe::{core_link, logging, theme};
+use warp_scribe::{assets, core_link, logging, theme};
 use warp_scribe_core::control::{self, ControlError, LiveStatus};
 use warp_scribe_core::paths::{Env, Paths};
 
@@ -112,8 +113,20 @@ fn main() {
 
     let overlay_policy = OverlayPolicy::detect();
     let (events_tx, events_rx) = std::sync::mpsc::channel::<HostEvent>();
+    // Capture hooks, read once at launch (suite testing guide): select a page
+    // and optionally open the About licence dialog. Unset is History.
+    let initial_section =
+        MainSection::from_capture_hook(std::env::var("WARP_SCRIBE_PAGE").ok().as_deref());
+    let initial_license_open =
+        std::env::var("WARP_SCRIBE_LICENSE").is_ok_and(|value| value.trim() == "1");
+    let environment = HostEnvironment {
+        env: env.clone(),
+        paths: paths.clone(),
+        executable: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("warp-scribe")),
+    };
 
     application()
+        .with_assets(assets::EmbedAssets::new())
         // The tray app outlives its last window: only Host::quit exits, and
         // that path stops capture, flushes state, drops the door and the tray,
         // then calls App::quit.
@@ -128,6 +141,9 @@ fn main() {
                 events_tx,
                 events_rx,
                 start_tray: true,
+                environment: Some(environment),
+                initial_section,
+                initial_license_open,
             };
             let host = cx.new(|cx| Host::new(config, cx));
             host.update(cx, |host, cx| host.start(cx));

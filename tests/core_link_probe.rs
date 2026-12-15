@@ -10,7 +10,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use warp_scribe::core_host::{CoreBackend, CoreCommand, HostRequest};
+use std::collections::BTreeMap;
+use warp_scribe::core_host::{CoreBackend, CoreCommand, CoreUpdate, HostRequest};
 use warp_scribe::core_link::CoreLink;
 use warp_scribe_core::control::{self, ControlError, LiveStatus};
 use warp_scribe_core::door::{self, DoorClient};
@@ -261,4 +262,123 @@ fn core_link_starts_serves_forwards_quits_and_cleans_up() {
     third.shutdown();
     assert!(!port_file.exists());
     assert!(!token_file.exists());
+}
+
+#[test]
+fn core_link_exposes_live_settings_updates_and_retry_media_commands() {
+    let home = tempfile::tempdir().expect("scratch home");
+    let env = scratch_env(home.path());
+    let prepared = control::prepare(&env, false).expect("the core prepares");
+    let paths = prepared.paths.clone();
+    let handle = control::start_prepared(FakeSession::new(), prepared, None, LiveStatus::default())
+        .expect("the core starts");
+    let link = CoreLink::new(Arc::new(handle));
+    let client = DoorClient::from_paths(&paths).expect("published endpoint");
+
+    // A settings change from the CLI/door lands as SettingsUpdated and
+    // refreshes the adapter's cached snapshot for the host.
+    let mut change = BTreeMap::new();
+    change.insert("reduce_motion".to_string(), "true".to_string());
+    let response = client.settings_set(change).expect("settings_set answers");
+    assert!(
+        response.ok,
+        "reduce_motion is a valid setting: {response:?}"
+    );
+    let mut updates = Vec::new();
+    assert!(
+        wait_until(
+            || {
+                updates.extend(link.take_updates());
+                updates.iter().any(|update| {
+                    matches!(
+                        update,
+                        CoreUpdate::SettingsUpdated(snapshot) if snapshot.settings.reduce_motion
+                    )
+                })
+            },
+            Duration::from_secs(3)
+        ),
+        "the door settings change reaches the host adapter"
+    );
+    assert!(
+        link.settings_snapshot()
+            .is_some_and(|snapshot| snapshot.settings.reduce_motion),
+        "the cached settings reflect the door change"
+    );
+
+    // A UI-originated write goes through the same door off the foreground
+    // thread and returns the refreshed SettingsSnapshot.
+    let mut ui_change = BTreeMap::new();
+    ui_change.insert("close_to_tray".to_string(), "false".to_string());
+    link.set_settings(ui_change);
+    let mut applied = None;
+    assert!(
+        wait_until(
+            || {
+                for update in link.take_updates() {
+                    if let CoreUpdate::SettingsApplied(result) = update
+                        && result.ok
+                        && result
+                            .snapshot
+                            .as_ref()
+                            .is_some_and(|snapshot| !snapshot.settings.close_to_tray)
+                    {
+                        applied = Some(result);
+                    }
+                }
+                applied.is_some()
+            },
+            Duration::from_secs(3)
+        ),
+        "the UI settings write returns SettingsApplied with the snapshot"
+    );
+    assert!(applied.unwrap().error.is_none());
+
+    // Rejected values return the core's error and leave the cache untouched.
+    let mut bad = BTreeMap::new();
+    bad.insert("close_to_tray".to_string(), "maybe".to_string());
+    link.set_settings(bad);
+    let mut rejection = None;
+    assert!(
+        wait_until(
+            || {
+                for update in link.take_updates() {
+                    if let CoreUpdate::SettingsApplied(result) = update
+                        && !result.ok
+                    {
+                        rejection = Some(result);
+                    }
+                }
+                rejection.is_some()
+            },
+            Duration::from_secs(3)
+        ),
+        "the invalid setting is rejected with an error"
+    );
+    let rejection = rejection.unwrap();
+    assert!(rejection.error.is_some());
+    assert!(
+        link.settings_snapshot()
+            .is_some_and(|snapshot| !snapshot.settings.close_to_tray),
+        "a rejected write leaves the cached running settings unchanged"
+    );
+
+    // T26/T27 commands are accepted by the controller queue through the
+    // adapter; the scripted session makes them quiet no-ops.
+    assert!(CoreBackend::retry_last(&link));
+    assert!(CoreBackend::resume_media(&link));
+    link.command(CoreCommand::RetryLast);
+    link.command(CoreCommand::MediaResume);
+    assert!(client.status().expect("status still answers").ok);
+
+    let _ = client.quit();
+    assert!(
+        wait_until(
+            || !paths.ipc_port_file.exists() && !paths.ipc_token_file.exists(),
+            Duration::from_secs(3)
+        ),
+        "quit unpublishes the endpoint"
+    );
+    link.shutdown();
+    assert!(link.handle().is_finished());
 }

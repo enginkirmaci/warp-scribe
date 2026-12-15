@@ -26,22 +26,83 @@
 //!   cross-thread channel wakeups on foreground tasks, so the pump polls on a
 //!   background-executor timer.
 
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use gpui::{
     AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, TitlebarOptions, WindowBounds,
-    WindowId, WindowOptions, px, size,
+    WindowId, WindowOptions, point, px, size,
 };
+use warp_scribe_core::autostart;
+use warp_scribe_core::history::History;
+use warp_scribe_core::paths::{Env, Paths};
+use warp_scribe_core::session::Phase;
+use warp_scribe_core::settings::{self, Settings, SettingsSnapshot, WindowBox};
 
-use crate::core_host::{CoreBackend, CoreCommand, CoreSnapshot, CoreUpdate, HostRequest};
-use crate::overlay::{self, OverlayPolicy, OverlayView};
+use crate::core_host::{
+    CoreBackend, CoreCommand, CoreSnapshot, CoreUpdate, FinishOutcome, HeldPlayer, HostRequest,
+    InsertOutcome, SettingsApplyResult,
+};
+use crate::hud::BANDS;
+use crate::overlay::{self, OverlayMode, OverlayPolicy, OverlayView};
 use crate::tray::{TrayLink, TrayPhase, TrayState};
 use crate::ui::window::MainWindow;
 
 /// How often the foreground pump drains cross-thread events and polls the
 /// core snapshot.
 const POLL_INTERVAL: Duration = Duration::from_millis(40);
+
+/// The suite's default main-window box (the family's 1500×960 design size),
+/// used when no remembered box overlaps a display. The minimum is the
+/// suite's 640×480 floor, also enforced by `Settings`' `WindowBox::sane`.
+pub const DEFAULT_WINDOW_W: f32 = 1500.;
+pub const DEFAULT_WINDOW_H: f32 = 960.;
+pub const MIN_WINDOW_W: f32 = 640.;
+pub const MIN_WINDOW_H: f32 = 480.;
+
+/// The main window's rail sections. T22 owns the shell; T25 fills History and
+/// T30/T31 fill Settings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MainSection {
+    #[default]
+    History,
+    Settings,
+    About,
+}
+
+impl MainSection {
+    /// Parse the `WARP_SCRIBE_PAGE` capture hook (case-insensitive).
+    pub fn from_capture_hook(value: Option<&str>) -> Self {
+        match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("settings") => Self::Settings,
+            Some("about") => Self::About,
+            _ => Self::History,
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::History => "history",
+            Self::Settings => "settings",
+            Self::About => "about",
+        }
+    }
+}
+
+/// The real app locations the host uses for the window box and autostart.
+/// Headless probes pass a scratch `HOME`/XDG root here; `None` disables both
+/// (the fake-core surfaces probes that only exercise window/tray/overlay
+/// state).
+#[derive(Clone, Debug)]
+pub struct HostEnvironment {
+    pub env: Env,
+    pub paths: Paths,
+    /// The GUI executable the autostart entry launches.
+    pub executable: PathBuf,
+}
 
 /// The launch contract: `warp-scribe [--background] [--version|-V]`. Unknown
 /// arguments are ignored so a stale desktop shortcut never blocks the window.
@@ -75,9 +136,17 @@ impl Launch {
 pub enum HostEvent {
     /// Open (or raise) the main window: tray left click / menu row.
     Open,
+    /// Open the main window at the History section (tray menu).
+    OpenHistory,
+    /// Open the main window at the Settings section (tray menu).
+    OpenSettings,
     Start,
     Stop,
     Toggle,
+    /// T26: retry the newest failed take.
+    RetryLast,
+    /// T27: release the media players the last take is holding.
+    MediaResume,
     /// Explicit quit: the only path that ends the process.
     Quit,
     /// A window closed; the host clears its handle but keeps running.
@@ -120,6 +189,13 @@ pub struct HostConfig {
     pub events_rx: Receiver<HostEvent>,
     /// Start the real ksni tray. Headless probes pass `false`.
     pub start_tray: bool,
+    /// The real app locations for window-box persistence and autostart; `None`
+    /// in probes that do not exercise disk state.
+    pub environment: Option<HostEnvironment>,
+    /// The capture-hook initial section (`WARP_SCRIBE_PAGE`) or History.
+    pub initial_section: MainSection,
+    /// Whether the About licence dialog starts open (`WARP_SCRIBE_LICENSE=1`).
+    pub initial_license_open: bool,
 }
 
 /// Keeps the host entity alive for the application's lifetime. Every task and
@@ -151,9 +227,24 @@ pub struct Host {
     /// failed, so the probe can assert the window is removed and the overlay
     /// is recorded unavailable. Production never sets this.
     overlay_input_region_failure: bool,
+    environment: Option<HostEnvironment>,
+    settings: Settings,
+    settings_snapshot: Option<SettingsSnapshot>,
+    settings_notice: Option<String>,
+    settings_error: Option<String>,
+    section: MainSection,
+    license_open: bool,
+    overlay_mode: OverlayMode,
+    overlay_until: Option<Instant>,
+    /// A creation/policy failure for this mode is not retried every pump;
+    /// the next phase/settings change clears it.
+    overlay_failed_mode: Option<OverlayMode>,
+    pending_delivery: bool,
     snapshot: CoreSnapshot,
     partial: Option<String>,
-    level: Vec<f32>,
+    level: f32,
+    target_bands: [f32; BANDS],
+    displayed_bands: [f32; BANDS],
     quitting: bool,
 }
 
@@ -168,6 +259,9 @@ impl Host {
             events_tx,
             events_rx,
             start_tray,
+            environment,
+            initial_section,
+            initial_license_open,
         } = config;
 
         let (tray, tray_status) = if start_tray {
@@ -193,9 +287,26 @@ impl Host {
             main_open_scheduled: false,
             overlay_open_scheduled: false,
             overlay_input_region_failure: false,
+            environment,
+            settings: Settings::default(),
+            settings_snapshot: None,
+            settings_notice: None,
+            settings_error: None,
+            section: if initial_license_open {
+                MainSection::About
+            } else {
+                initial_section
+            },
+            license_open: initial_license_open,
+            overlay_mode: OverlayMode::Hidden,
+            overlay_until: None,
+            overlay_failed_mode: None,
+            pending_delivery: false,
             snapshot: CoreSnapshot::default(),
             partial: None,
-            level: Vec::new(),
+            level: 0.0,
+            target_bands: [0.0; BANDS],
+            displayed_bands: [0.0; BANDS],
             quitting: false,
         }
     }
@@ -233,6 +344,15 @@ impl Host {
         })
         .detach();
 
+        // Settings first: the main window opens with the remembered box and
+        // the tray/overlay know show_popup / reduce_motion before the first
+        // frame. The autostart entry is reconciled on every start.
+        if let Some(snapshot) = self.core.settings_snapshot() {
+            self.apply_settings_snapshot(snapshot, cx);
+        } else {
+            self.reconcile_autostart();
+        }
+
         if !self.launch.background {
             self.open_or_raise_main(cx);
         } else {
@@ -258,6 +378,10 @@ impl Host {
             changed = true;
         }
 
+        // Drain live updates first: this also drains the door's settings
+        // events and queues host requests, so an `open`/`quit` relayed by the
+        // CLI in this tick is handled immediately below.
+        let updates = self.core.take_updates();
         for request in self.core.take_host_requests() {
             match request {
                 HostRequest::Open => {
@@ -273,14 +397,29 @@ impl Host {
             }
         }
 
-        for update in self.core.take_updates() {
+        for update in updates {
             match update {
                 CoreUpdate::Partial(text) => {
-                    self.partial = text.filter(|text| !text.trim().is_empty());
+                    self.partial = text
+                        .map(|text| overlay::safe_partial(&text))
+                        .filter(|text| !text.is_empty());
                     changed = true;
                 }
-                CoreUpdate::Level(level) => {
-                    self.level = level;
+                CoreUpdate::Level(frame) => {
+                    self.level = frame.level.clamp(0.0, 1.0);
+                    self.target_bands = frame.bands;
+                    changed = true;
+                }
+                CoreUpdate::Outcome(outcome) => {
+                    self.handle_finish_outcome(outcome, cx);
+                    changed = true;
+                }
+                CoreUpdate::SettingsUpdated(snapshot) => {
+                    self.apply_settings_snapshot(snapshot, cx);
+                    changed = true;
+                }
+                CoreUpdate::SettingsApplied(result) => {
+                    self.handle_settings_applied(result, cx);
                     changed = true;
                 }
             }
@@ -295,6 +434,13 @@ impl Host {
             // repainting or pushing the same tray state again.
             self.snapshot = snapshot;
         }
+        let now = cx.background_executor().now();
+        if self.advance_overlay(now, cx) {
+            changed = true;
+        }
+        if self.track_window_box(cx) {
+            changed = true;
+        }
         if changed {
             cx.notify();
         }
@@ -304,6 +450,18 @@ impl Host {
     fn handle_event(&mut self, event: HostEvent, cx: &mut Context<Self>) -> bool {
         match event {
             HostEvent::Open => {
+                self.open_or_raise_main(cx);
+                true
+            }
+            HostEvent::OpenHistory => {
+                self.section = MainSection::History;
+                self.license_open = false;
+                self.open_or_raise_main(cx);
+                true
+            }
+            HostEvent::OpenSettings => {
+                self.section = MainSection::Settings;
+                self.license_open = false;
                 self.open_or_raise_main(cx);
                 true
             }
@@ -322,13 +480,29 @@ impl Host {
                 self.core.command(CoreCommand::Toggle);
                 true
             }
+            HostEvent::RetryLast => {
+                if self.core.retry_last() {
+                    tracing::info!("tray requested retry of the last failed take");
+                } else {
+                    tracing::warn!("retry-last was refused by the core");
+                }
+                true
+            }
+            HostEvent::MediaResume => {
+                if self.core.resume_media() {
+                    tracing::info!("tray requested media resume");
+                } else {
+                    tracing::warn!("media-resume was refused by the core");
+                }
+                true
+            }
             HostEvent::Quit => {
                 self.quit(cx);
                 false
             }
             HostEvent::WindowClosed(window_id) => {
                 self.window_closed(window_id, cx);
-                true
+                !self.quitting
             }
             HostEvent::TrayReady => {
                 self.tray_status = TrayStatus::Ready;
@@ -344,30 +518,217 @@ impl Host {
     }
 
     fn apply_snapshot(&mut self, snapshot: CoreSnapshot, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
         let phase_changed = self.snapshot.phase != snapshot.phase;
-        let active = snapshot.is_active();
         let snapshot_partial = snapshot.partial.clone();
         self.snapshot = snapshot;
         if phase_changed {
             // Phase words only: never a transcript or a key.
             tracing::info!("core phase: {}", self.snapshot.phase);
         }
-        if !active {
+
+        match self.snapshot.phase {
+            Phase::Connecting | Phase::Recording | Phase::Finalising => {
+                let new_take = !self.overlay_mode.is_active();
+                if phase_changed || new_take {
+                    self.overlay_failed_mode = None;
+                }
+                if new_take {
+                    self.pending_delivery = false;
+                    self.partial = None;
+                    self.level = 0.0;
+                    self.target_bands = [0.0; BANDS];
+                    self.displayed_bands = [0.0; BANDS];
+                }
+                self.overlay_until = None;
+                self.overlay_mode = OverlayMode::from_phase(self.snapshot.phase);
+                if matches!(self.snapshot.phase, Phase::Connecting | Phase::Finalising) {
+                    // The old HUD cleared partial text and the meter when the
+                    // take moved from live listening to finalising.
+                    self.partial = None;
+                    self.target_bands = [0.0; BANDS];
+                    self.displayed_bands = [0.0; BANDS];
+                }
+            }
+            Phase::Idle => {
+                if self.pending_delivery {
+                    self.finalize_delivery(now);
+                } else if self.overlay_mode.is_active() {
+                    // A take that ended without a delivered/empty callback
+                    // (for example a cancelled connecting attempt) leaves no
+                    // stale active card.
+                    self.overlay_mode = OverlayMode::Hidden;
+                    self.overlay_until = None;
+                    self.partial = None;
+                    self.level = 0.0;
+                    self.target_bands = [0.0; BANDS];
+                    self.displayed_bands = [0.0; BANDS];
+                }
+            }
+            Phase::Error => {
+                if phase_changed {
+                    self.overlay_failed_mode = None;
+                }
+                match &mut self.overlay_mode {
+                    OverlayMode::Error { message } => {
+                        if let Some(error) = self.snapshot.last_error.as_deref() {
+                            let safe = overlay::safe_error(Some(error));
+                            if *message == overlay::SAFE_ERROR_FALLBACK && safe != *message {
+                                *message = safe;
+                            }
+                        }
+                    }
+                    _ => {
+                        let message = overlay::safe_error(self.snapshot.last_error.as_deref());
+                        self.start_finished(OverlayMode::Error { message }, now);
+                    }
+                }
+            }
+        }
+
+        if matches!(self.snapshot.phase, Phase::Recording) {
+            if let Some(partial) = snapshot_partial {
+                let safe = overlay::safe_partial(&partial);
+                if !safe.is_empty() {
+                    self.partial = Some(safe);
+                }
+            }
+        } else if !self.overlay_mode.is_active() {
             self.partial = None;
-            self.level.clear();
-        } else if let Some(partial) = snapshot_partial {
-            self.partial = Some(partial);
         }
 
         self.push_tray_state();
-        if active {
+        self.sync_overlay(cx);
+        cx.notify();
+    }
+
+    /// Handle one finish callback from the session effects. `Delivered` only
+    /// marks the pending outcome; the card is chosen when the phase reaches
+    /// idle so `last_outcome` can distinguish Committed (Done) from Copied.
+    fn handle_finish_outcome(&mut self, outcome: FinishOutcome, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        match outcome {
+            FinishOutcome::Delivered => {
+                self.pending_delivery = true;
+                if self.snapshot.phase == Phase::Idle {
+                    self.finalize_delivery(now);
+                }
+            }
+            FinishOutcome::NoSpeech => {
+                self.pending_delivery = false;
+                self.start_finished(OverlayMode::NoSpeech, now);
+            }
+            FinishOutcome::Error { message } => {
+                self.pending_delivery = false;
+                let source = if message.trim().is_empty() {
+                    self.snapshot.last_error.as_deref()
+                } else {
+                    Some(message.as_str())
+                };
+                self.start_finished(
+                    OverlayMode::Error {
+                        message: overlay::safe_error(source),
+                    },
+                    now,
+                );
+            }
+        }
+    }
+
+    fn finalize_delivery(&mut self, now: Instant) {
+        if !self.pending_delivery {
+            return;
+        }
+        self.pending_delivery = false;
+        let mode = match self.snapshot.last_outcome {
+            Some(InsertOutcome::Copied) => OverlayMode::Copied,
+            _ => OverlayMode::Done,
+        };
+        self.start_finished(mode, now);
+    }
+
+    fn start_finished(&mut self, mode: OverlayMode, now: Instant) {
+        self.overlay_until = mode.finished_duration().map(|duration| now + duration);
+        self.overlay_mode = mode;
+        self.pending_delivery = false;
+        self.partial = None;
+        self.level = 0.0;
+        self.target_bands = [0.0; BANDS];
+        self.displayed_bands = [0.0; BANDS];
+    }
+
+    /// Expire finished cards and interpolate the real audio bands for motion
+    /// (snap immediately when `reduce_motion` is on). Returns whether anything
+    /// the view draws changed.
+    fn advance_overlay(&mut self, now: Instant, cx: &mut Context<Self>) -> bool {
+        let mut changed = false;
+        if self.overlay_until.is_some_and(|until| now >= until) {
+            self.overlay_until = None;
+            if self.overlay_mode.is_finished() {
+                self.overlay_mode = OverlayMode::Hidden;
+                self.partial = None;
+                self.level = 0.0;
+                self.target_bands = [0.0; BANDS];
+                self.displayed_bands = [0.0; BANDS];
+                changed = true;
+            }
+        }
+
+        if matches!(self.overlay_mode, OverlayMode::Listening) {
+            let before = self.displayed_bands;
+            if self.settings.reduce_motion {
+                // Reduce motion: no animated voice display; the bars show the
+                // latest real frame as it arrives.
+                self.displayed_bands = self.target_bands;
+            } else {
+                for (index, displayed) in self.displayed_bands.iter_mut().enumerate() {
+                    let target = self.target_bands[index];
+                    let mut next = *displayed + (target - *displayed) * 0.35;
+                    if (target - next).abs() < 0.002 {
+                        next = target;
+                    }
+                    *displayed = next.clamp(0.0, 1.0);
+                }
+            }
+            if before != self.displayed_bands {
+                changed = true;
+            }
+        } else if self.displayed_bands.iter().any(|band| *band != 0.0) {
+            self.displayed_bands = [0.0; BANDS];
+            changed = true;
+        }
+
+        let wanted = self.overlay_should_show();
+        if !wanted {
+            if self.overlay_window.is_some() || self.overlay_open_scheduled {
+                self.hide_overlay(cx);
+                changed = true;
+            }
+        } else if self.overlay_window.is_none()
+            && !self.overlay_open_scheduled
+            && self.overlay_failed_mode.as_ref() != Some(&self.overlay_mode)
+        {
+            self.show_overlay(cx);
+            changed = true;
+        }
+        changed
+    }
+
+    /// Whether a layer-shell overlay should currently be mapped.
+    fn overlay_should_show(&self) -> bool {
+        !self.quitting && self.settings.show_popup && self.overlay_mode.is_visible()
+    }
+
+    fn sync_overlay(&mut self, cx: &mut Context<Self>) {
+        if self.overlay_should_show()
+            && self.overlay_failed_mode.as_ref() != Some(&self.overlay_mode)
+        {
             if self.overlay_window.is_none() && !self.overlay_open_scheduled {
                 self.show_overlay(cx);
             }
         } else {
             self.hide_overlay(cx);
         }
-        cx.notify();
     }
 
     fn push_tray_state(&self) {
@@ -407,8 +768,13 @@ impl Host {
             // queue: a quit or another open must not be overtaken by a late
             // window creation. Re-check before opening and again before
             // assigning the handle.
-            let (quitting, already_open) =
-                host.read_with(&*cx, |host, _| (host.quitting, host.main_window.is_some()));
+            let (quitting, already_open, window_box) = host.read_with(&*cx, |host, _| {
+                (
+                    host.quitting,
+                    host.main_window.is_some(),
+                    host.settings.window_box,
+                )
+            });
             if quitting || already_open {
                 host.update(cx, |host, cx| {
                     host.main_open_scheduled = false;
@@ -419,7 +785,7 @@ impl Host {
                 });
                 return;
             }
-            let opened = open_main_window(&host, cx);
+            let opened = open_main_window(&host, window_box, cx);
             host.update(cx, |host, cx| {
                 host.main_open_scheduled = false;
                 match opened {
@@ -449,7 +815,8 @@ impl Host {
     /// substituted.
     pub fn show_overlay(&mut self, cx: &mut Context<Self>) {
         if self.quitting
-            || !self.snapshot.is_active()
+            || !self.settings.show_popup
+            || !self.overlay_mode.is_visible()
             || self.overlay_window.is_some()
             || self.overlay_open_scheduled
         {
@@ -457,12 +824,14 @@ impl Host {
         }
         if let Some(reason) = self.overlay_policy.reason() {
             self.overlay_error = Some(reason.to_string());
+            self.overlay_failed_mode = Some(self.overlay_mode.clone());
             tracing::warn!("overlay unavailable: {reason}");
             cx.notify();
             return;
         }
         if overlay::overlay_window_options().is_none() {
             self.overlay_error = Some("layer-shell window kind unavailable".into());
+            self.overlay_failed_mode = Some(self.overlay_mode.clone());
             cx.notify();
             return;
         }
@@ -474,23 +843,25 @@ impl Host {
             let Some(host) = host.upgrade() else {
                 return;
             };
-            // A phase change or quit while this request sat in the effect
-            // queue makes it stale: never map an overlay for an idle host.
-            let (quitting, active, already_open, fail_input_region) = host.read_with(
+            // A finish timeout, settings change or quit while this request sat
+            // in the effect queue makes it stale: never map an overlay for a
+            // host that no longer wants one.
+            let (wanted, quitting, active, already_open, fail_input_region) = host.read_with(
                 &*cx,
                 |host, _| {
                     (
+                        host.overlay_should_show(),
                         host.quitting,
-                        host.snapshot.is_active(),
+                        host.overlay_mode.is_visible(),
                         host.overlay_window.is_some(),
                         host.overlay_input_region_failure,
                     )
                 },
             );
-            if quitting || !active || already_open {
+            if !wanted || quitting || !active || already_open {
                 host.update(cx, |host, cx| {
                     host.overlay_open_scheduled = false;
-                    if !host.quitting && host.snapshot.is_active() {
+                    if !host.quitting && host.overlay_mode.is_visible() {
                         tracing::info!("discarding a stale overlay open request");
                     }
                     cx.notify();
@@ -502,10 +873,7 @@ impl Host {
                 host.overlay_open_scheduled = false;
                 match opened {
                     Ok(window) => {
-                        if host.quitting
-                            || !host.snapshot.is_active()
-                            || host.overlay_window.is_some()
-                        {
+                        if !host.overlay_should_show() || host.overlay_window.is_some() {
                             // Stale by the time the window was built: remove
                             // it so a quit/phase change cannot leave a mapped
                             // layer behind.
@@ -514,6 +882,7 @@ impl Host {
                         } else {
                             host.overlay_window = Some(window);
                             host.overlay_error = None;
+                            host.overlay_failed_mode = None;
                             tracing::info!(
                                 "overlay shown: layer-shell namespace {} (focus false, keyboard interactivity none)",
                                 overlay::OVERLAY_NAMESPACE
@@ -522,6 +891,7 @@ impl Host {
                     }
                     Err(error) => {
                         host.overlay_error = Some(error.to_string());
+                        host.overlay_failed_mode = Some(host.overlay_mode.clone());
                         tracing::warn!("overlay unavailable: {error}");
                     }
                 }
@@ -545,18 +915,29 @@ impl Host {
         cx.notify();
     }
 
-    /// Close the main window while keeping the process, tray and core alive
-    /// (the tray app's close-to-tray behavior). T23 reads the setting; T21
-    /// always keeps the process.
+    /// Close the main window. With `close_to_tray` on (the default) the
+    /// process, tray and core stay alive; with it off the close takes the
+    /// explicit quit path. The final box is sampled before the window goes.
     pub fn close_main(&mut self, cx: &mut Context<Self>) {
         let Some(window) = self.main_window.take() else {
             return;
         };
+        if let Ok(Some(boxed)) =
+            window.update(cx, |_, window, _| window_box_of(window.window_bounds()))
+        {
+            self.record_window_box(boxed);
+        }
         if window
             .update(cx, |_, window, _| window.remove_window())
             .is_ok()
+            && self.settings.close_to_tray
         {
             tracing::info!("main window closed; staying alive under QuitMode::Explicit");
+        }
+        if !self.settings.close_to_tray {
+            tracing::info!("close-to-tray is off; closing the main window quits");
+            self.quit(cx);
+            return;
         }
         cx.notify();
     }
@@ -567,7 +948,13 @@ impl Host {
             .is_some_and(|window| window.window_id() == window_id)
         {
             self.main_window = None;
-            tracing::info!("main window closed; keeping the process, tray and core alive");
+            if self.settings.close_to_tray {
+                tracing::info!("main window closed; keeping the process, tray and core alive");
+            } else {
+                tracing::info!("close-to-tray is off; closing the main window quits");
+                self.quit(cx);
+                return;
+            }
         }
         if self
             .overlay_window
@@ -575,9 +962,9 @@ impl Host {
         {
             self.overlay_window = None;
             tracing::info!("overlay window closed");
-            // If a take is still active, recreate the overlay; otherwise it
-            // stays closed until the next active phase.
-            if self.snapshot.is_active() && !self.quitting {
+            // If the overlay still has something to show, recreate it;
+            // otherwise it stays closed until the next state.
+            if self.overlay_should_show() {
                 self.show_overlay(cx);
             }
         }
@@ -625,8 +1012,115 @@ impl Host {
         self.partial.as_deref()
     }
 
-    pub fn level(&self) -> &[f32] {
-        &self.level
+    /// The latest real 0..1 voice level.
+    pub fn level(&self) -> f32 {
+        self.level
+    }
+
+    /// The thirteen band heights the overlay is currently drawing (animated
+    /// toward the latest real frame unless `reduce_motion` is on).
+    pub fn displayed_bands(&self) -> [f32; BANDS] {
+        self.displayed_bands
+    }
+
+    /// The current overlay state language.
+    pub fn overlay_mode(&self) -> &OverlayMode {
+        &self.overlay_mode
+    }
+
+    pub fn overlay_until(&self) -> Option<Instant> {
+        self.overlay_until
+    }
+
+    pub fn retry_available(&self) -> bool {
+        self.snapshot.retry_available
+    }
+
+    pub fn held_players(&self) -> &[HeldPlayer] {
+        &self.snapshot.held_players
+    }
+
+    pub fn last_outcome(&self) -> Option<InsertOutcome> {
+        self.snapshot.last_outcome
+    }
+
+    pub fn section(&self) -> MainSection {
+        self.section
+    }
+
+    pub fn license_open(&self) -> bool {
+        self.license_open
+    }
+
+    /// The live settings the tray/window apply (updated from the core's
+    /// initial snapshot, door settings events and UI writes).
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    pub fn settings_snapshot(&self) -> Option<&SettingsSnapshot> {
+        self.settings_snapshot.as_ref()
+    }
+
+    /// The core's note for the last accepted UI settings write.
+    pub fn settings_notice(&self) -> Option<&str> {
+        self.settings_notice.as_deref()
+    }
+
+    /// The core's error for the last rejected UI settings write (the running
+    /// settings and file are unchanged).
+    pub fn settings_error(&self) -> Option<&str> {
+        self.settings_error.as_deref()
+    }
+
+    pub fn environment(&self) -> Option<&HostEnvironment> {
+        self.environment.as_ref()
+    }
+
+    /// The shared T25 history handle, if the backend exposes it.
+    pub fn history(&self) -> Option<Arc<Mutex<History>>> {
+        self.core.history()
+    }
+
+    /// Queue a settings change for T30/Settings; the result arrives through
+    /// the pump as [`CoreUpdate::SettingsApplied`] and updates the host cache.
+    pub fn apply_settings(&mut self, changes: BTreeMap<String, String>) {
+        self.core.set_settings(changes);
+    }
+
+    /// Open the main window at a section (the tray and T32 onboarding hook).
+    pub fn open_section(&mut self, section: MainSection, cx: &mut Context<Self>) {
+        self.set_section(section, cx);
+        self.open_or_raise_main(cx);
+    }
+
+    pub fn set_section(&mut self, section: MainSection, cx: &mut Context<Self>) {
+        self.section = section;
+        if section != MainSection::About {
+            self.license_open = false;
+        }
+        cx.notify();
+    }
+
+    pub fn open_license(&mut self, cx: &mut Context<Self>) {
+        self.section = MainSection::About;
+        self.license_open = true;
+        cx.notify();
+    }
+
+    pub fn close_license(&mut self, cx: &mut Context<Self>) {
+        self.license_open = false;
+        cx.notify();
+    }
+
+    /// Queue the T26 retry-last action (the tray row uses the same seam).
+    pub fn retry_last(&self) -> bool {
+        self.core.retry_last()
+    }
+
+    /// Queue the T27 media-resume action.
+    pub fn resume_media(&self) -> bool {
+        self.core.resume_media()
     }
 
     pub fn tray_phase(&self) -> TrayPhase {
@@ -670,6 +1164,9 @@ impl Host {
         if self.overlay_window.is_some() {
             return "shown (layer-shell, non-focusing)".into();
         }
+        if !self.settings.show_popup {
+            return "hidden (show popup off)".into();
+        }
         if let OverlayPolicy::Disabled(reason) = &self.overlay_policy {
             return format!("disabled: {reason}");
         }
@@ -678,13 +1175,121 @@ impl Host {
         }
         "hidden (ready for layer-shell)".into()
     }
+
+    fn handle_settings_applied(&mut self, result: SettingsApplyResult, cx: &mut Context<Self>) {
+        if result.ok {
+            self.settings_error = None;
+            self.settings_notice = result.note.clone();
+            if let Some(snapshot) = result.snapshot {
+                self.apply_settings_snapshot(snapshot, cx);
+            }
+        } else {
+            self.settings_error = result.error.clone();
+            self.settings_notice = result.note.clone();
+            tracing::warn!(
+                "settings change was rejected: {}",
+                self.settings_error.as_deref().unwrap_or("no reason given")
+            );
+        }
+        cx.notify();
+    }
+
+    fn apply_settings_snapshot(&mut self, snapshot: SettingsSnapshot, cx: &mut Context<Self>) {
+        let previous = self.settings.clone();
+        self.settings = snapshot.settings.clone();
+        self.settings_snapshot = Some(snapshot);
+        self.overlay_failed_mode = None;
+        // The autostart entry follows `start_at_login` live (first run with
+        // the default true creates it; turning it off removes it).
+        self.reconcile_autostart();
+        if previous.show_popup != self.settings.show_popup
+            || previous.reduce_motion != self.settings.reduce_motion
+        {
+            if !self.settings.show_popup {
+                self.hide_overlay(cx);
+            } else if self.overlay_mode.is_visible() {
+                self.sync_overlay(cx);
+            }
+            if self.settings.reduce_motion {
+                self.displayed_bands = self.target_bands;
+            }
+            cx.notify();
+        }
+        cx.notify();
+    }
+
+    fn reconcile_autostart(&self) {
+        let Some(environment) = &self.environment else {
+            return;
+        };
+        match autostart::reconcile(
+            self.settings.start_at_login,
+            &environment.executable,
+            &environment.env,
+        ) {
+            Ok(outcome) => tracing::debug!("autostart: {outcome:?}"),
+            Err(error) => tracing::warn!("autostart could not be updated: {error}"),
+        }
+    }
+
+    /// Sample the main window's box on the pump and persist it only when it
+    /// moved. Returns whether the settings cache changed.
+    fn track_window_box(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(window) = self.main_window else {
+            return false;
+        };
+        let Ok(Some(boxed)) =
+            window.update(cx, |_, window, _| window_box_of(window.window_bounds()))
+        else {
+            return false;
+        };
+        if self.settings.window_box == Some(boxed) {
+            return false;
+        }
+        self.record_window_box(boxed);
+        true
+    }
+
+    fn record_window_box(&mut self, boxed: WindowBox) {
+        if self.settings.window_box == Some(boxed) {
+            return;
+        }
+        self.settings.window_box = Some(boxed);
+        if let Some(snapshot) = &mut self.settings_snapshot {
+            snapshot.settings.window_box = Some(boxed);
+        }
+        let Some(environment) = &self.environment else {
+            return;
+        };
+        // window_box is app-only: write it through the versioned settings
+        // store so unknown keys survive and the core's live settings are not
+        // disturbed. A write error is logged and never crashes the UI.
+        match settings::Settings::load(&environment.paths.settings_file) {
+            Ok((mut settings, _warnings)) => {
+                if settings.window_box == Some(boxed) {
+                    return;
+                }
+                settings.window_box = Some(boxed);
+                if let Err(error) = settings.save(&environment.paths.settings_file) {
+                    tracing::warn!("could not persist the window box: {error}");
+                }
+            }
+            Err(error) => {
+                tracing::warn!("could not read settings to persist the window box: {error}");
+            }
+        }
+    }
 }
 
 /// Open the main window outside any `Host` lease. `gpui_kit::open_window`
 /// renders the new view synchronously, and the view reads the host, so the
 /// caller must not be inside `host.update`.
-fn open_main_window(host: &Entity<Host>, cx: &mut App) -> anyhow::Result<AnyWindowHandle> {
-    let bounds = Bounds::centered(None, size(px(820.), px(600.)), cx);
+fn open_main_window(
+    host: &Entity<Host>,
+    window_box: Option<WindowBox>,
+    cx: &mut App,
+) -> anyhow::Result<AnyWindowHandle> {
+    let bounds = launch_bounds(window_box, cx);
     let mut options = main_window_options();
     options.window_bounds = Some(WindowBounds::Windowed(bounds));
     let view_host = host.clone();
@@ -743,6 +1348,7 @@ fn open_overlay_window(
 pub fn main_window_options() -> WindowOptions {
     WindowOptions {
         app_id: Some("warp-scribe".into()),
+        window_min_size: Some(size(px(MIN_WINDOW_W), px(MIN_WINDOW_H))),
         titlebar: Some(TitlebarOptions {
             title: Some("Warp Scribe".into()),
             appears_transparent: true,
@@ -750,6 +1356,53 @@ pub fn main_window_options() -> WindowOptions {
         }),
         ..Default::default()
     }
+}
+
+/// The remembered box as settings store it: the windowed restore box even
+/// while maximized/fullscreen, then the suite's `WindowBox::sane` clamp.
+fn window_box_of(bounds: WindowBounds) -> Option<WindowBox> {
+    let bounds = match bounds {
+        WindowBounds::Windowed(bounds)
+        | WindowBounds::Maximized(bounds)
+        | WindowBounds::Fullscreen(bounds) => bounds,
+    };
+    WindowBox {
+        x: bounds.origin.x.to_i32(),
+        y: bounds.origin.y.to_i32(),
+        w: bounds.size.width.to_i32(),
+        h: bounds.size.height.to_i32(),
+    }
+    .sane()
+}
+
+/// The suite's window-box launch rule: a stored box opens only when it still
+/// overlaps a display; a missing, broken or off-screen box opens centred at
+/// the 1500×960 family design size.
+fn launch_bounds(window_box: Option<WindowBox>, cx: &App) -> Bounds<gpui::Pixels> {
+    window_box
+        .and_then(WindowBox::sane)
+        .map(|boxed| {
+            Bounds::new(
+                point(px(boxed.x as f32), px(boxed.y as f32)),
+                size(px(boxed.w as f32), px(boxed.h as f32)),
+            )
+        })
+        .filter(|bounds| {
+            cx.displays()
+                .iter()
+                .any(|display| bounds_overlap(display.visible_bounds(), *bounds))
+        })
+        .unwrap_or_else(|| {
+            Bounds::centered(None, size(px(DEFAULT_WINDOW_W), px(DEFAULT_WINDOW_H)), cx)
+        })
+}
+
+fn bounds_overlap(first: Bounds<gpui::Pixels>, second: Bounds<gpui::Pixels>) -> bool {
+    let x_overlap = (first.origin.x + first.size.width).min(second.origin.x + second.size.width)
+        - first.origin.x.max(second.origin.x);
+    let y_overlap = (first.origin.y + first.size.height).min(second.origin.y + second.size.height)
+        - first.origin.y.max(second.origin.y);
+    x_overlap > px(0.) && y_overlap > px(0.)
 }
 
 #[cfg(test)]
@@ -771,8 +1424,30 @@ mod tests {
     fn the_main_window_identity_matches_the_desktop_entry() {
         let options = main_window_options();
         assert_eq!(options.app_id.as_deref(), Some("warp-scribe"));
+        assert_eq!(options.window_min_size, Some(size(px(640.), px(480.))));
         let titlebar = options.titlebar.expect("a normal window has a titlebar");
         assert_eq!(titlebar.title.as_deref(), Some("Warp Scribe"));
+    }
+
+    #[test]
+    fn capture_hooks_select_the_expected_section() {
+        assert_eq!(MainSection::from_capture_hook(None), MainSection::History);
+        assert_eq!(
+            MainSection::from_capture_hook(Some("settings")),
+            MainSection::Settings
+        );
+        assert_eq!(
+            MainSection::from_capture_hook(Some(" About ")),
+            MainSection::About
+        );
+        assert_eq!(
+            MainSection::from_capture_hook(Some("history")),
+            MainSection::History
+        );
+        assert_eq!(
+            MainSection::from_capture_hook(Some("unknown")),
+            MainSection::History
+        );
     }
 
     #[test]

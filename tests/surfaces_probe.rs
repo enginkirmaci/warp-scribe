@@ -8,17 +8,30 @@
 //! owner-assisted check and the separate core/CLI probes. Focus, placement and
 //! the SNI host remain real-desktop facts recorded in ADR 0005.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
-use warp_scribe::core_host::{CoreBackend, CoreCommand, CoreSnapshot, CoreUpdate, HostRequest};
-use warp_scribe::host::{Host, HostConfig, HostEvent, Launch};
-use warp_scribe::overlay::OverlayPolicy;
+use gpui::{
+    AppContext as _, Bounds, Entity, Modifiers, Point, TestAppContext, VisualTestContext,
+    WindowBounds, px, size,
+};
+use warp_scribe::core_host::{
+    CoreBackend, CoreCommand, CoreSnapshot, CoreUpdate, FinishOutcome, HeldPlayer, HostRequest,
+    InsertOutcome, LevelFrame, SettingsApplyResult,
+};
+use warp_scribe::host::{Host, HostConfig, HostEnvironment, HostEvent, Launch, MainSection};
+use warp_scribe::overlay::{
+    COPIED_MS, DONE_MS, ERROR_MS, NO_SPEECH_MS, OverlayMode, OverlayPolicy,
+};
 use warp_scribe::tray::TrayPhase;
+use warp_scribe::ui::window::MainWindow;
+use warp_scribe_core::paths::{Env, Paths};
 use warp_scribe_core::session::Phase;
+use warp_scribe_core::settings::{Settings, SettingsSnapshot, WindowBox};
+use warpui_kit_core::about::{self, AppId};
 
 #[derive(Default)]
 struct FakeState {
@@ -28,6 +41,10 @@ struct FakeState {
     host_requests: Vec<HostRequest>,
     shutdowns: usize,
     endpoint_files: Option<(PathBuf, PathBuf)>,
+    settings: Option<SettingsSnapshot>,
+    settings_changes: Vec<BTreeMap<String, String>>,
+    retries: usize,
+    media_resumes: usize,
 }
 
 /// A scriptable core behind `CoreBackend`. It records tray commands and
@@ -38,7 +55,10 @@ struct FakeCore(Arc<Mutex<FakeState>>);
 
 impl FakeCore {
     fn new() -> Self {
-        Self(Arc::new(Mutex::new(FakeState::default())))
+        Self(Arc::new(Mutex::new(FakeState {
+            settings: Some(default_settings_snapshot()),
+            ..Default::default()
+        })))
     }
 
     fn with_endpoints(dir: &std::path::Path) -> Self {
@@ -48,6 +68,7 @@ impl FakeCore {
         std::fs::write(&token, "probe-token\n").unwrap();
         Self(Arc::new(Mutex::new(FakeState {
             endpoint_files: Some((port, token)),
+            settings: Some(default_settings_snapshot()),
             ..Default::default()
         })))
     }
@@ -74,6 +95,22 @@ impl FakeCore {
 
     fn shutdowns(&self) -> usize {
         self.0.lock().unwrap().shutdowns
+    }
+
+    fn retries(&self) -> usize {
+        self.0.lock().unwrap().retries
+    }
+
+    fn media_resumes(&self) -> usize {
+        self.0.lock().unwrap().media_resumes
+    }
+
+    fn settings_changes(&self) -> Vec<BTreeMap<String, String>> {
+        self.0.lock().unwrap().settings_changes.clone()
+    }
+
+    fn set_settings_snapshot(&self, snapshot: SettingsSnapshot) {
+        self.0.lock().unwrap().settings = Some(snapshot);
     }
 }
 
@@ -102,6 +139,50 @@ impl CoreBackend for FakeCore {
             let _ = std::fs::remove_file(token);
         }
     }
+
+    fn settings_snapshot(&self) -> Option<SettingsSnapshot> {
+        self.0.lock().unwrap().settings.clone()
+    }
+
+    fn set_settings(&self, changes: BTreeMap<String, String>) {
+        self.0.lock().unwrap().settings_changes.push(changes);
+    }
+
+    fn retry_last(&self) -> bool {
+        self.0.lock().unwrap().retries += 1;
+        true
+    }
+
+    fn resume_media(&self) -> bool {
+        self.0.lock().unwrap().media_resumes += 1;
+        true
+    }
+}
+
+fn default_settings_snapshot() -> SettingsSnapshot {
+    SettingsSnapshot::new(
+        &Settings::default(),
+        std::path::Path::new("/tmp/probe-settings.json"),
+        false,
+    )
+}
+
+fn snapshot_of(settings: &Settings) -> SettingsSnapshot {
+    SettingsSnapshot::new(
+        settings,
+        std::path::Path::new("/tmp/probe-settings.json"),
+        false,
+    )
+}
+
+fn scratch_environment(home: &std::path::Path, executable: &str) -> HostEnvironment {
+    let env = Env::new([("HOME", home.to_string_lossy().into_owned())]);
+    let paths = Paths::discover(&env).expect("scratch paths");
+    HostEnvironment {
+        env,
+        paths,
+        executable: PathBuf::from(executable),
+    }
 }
 
 struct Probe {
@@ -116,6 +197,18 @@ fn start_probe(
     policy: OverlayPolicy,
     core: FakeCore,
 ) -> Probe {
+    start_probe_with(cx, launch, policy, core, None, MainSection::History, false)
+}
+
+fn start_probe_with(
+    cx: &mut TestAppContext,
+    launch: Launch,
+    policy: OverlayPolicy,
+    core: FakeCore,
+    environment: Option<HostEnvironment>,
+    initial_section: MainSection,
+    initial_license_open: bool,
+) -> Probe {
     cx.update(gpui_kit::init);
     cx.update(warp_scribe::theme::apply_kit_theme);
     let (events_tx, events_rx) = mpsc::channel();
@@ -126,6 +219,9 @@ fn start_probe(
         events_tx: events_tx.clone(),
         events_rx,
         start_tray: false,
+        environment,
+        initial_section,
+        initial_license_open,
     };
     let host = cx.update(|cx| cx.new(|cx| Host::new(config, cx)));
     host.update(cx, |host, cx| host.start(cx));
@@ -141,6 +237,31 @@ fn start_probe(
 fn pump(cx: &mut TestAppContext) {
     cx.executor().advance_clock(Duration::from_millis(60));
     cx.run_until_parked();
+}
+
+/// Advance the fake clock by `duration` and let the pump loop run.
+fn advance(cx: &mut TestAppContext, duration: Duration) {
+    cx.executor().advance_clock(duration);
+    cx.run_until_parked();
+}
+
+fn mode(probe: &Probe, cx: &TestAppContext) -> OverlayMode {
+    probe
+        .host
+        .read_with(cx, |host, _| host.overlay_mode().clone())
+}
+
+fn click(cx: &mut VisualTestContext, selector: &'static str) {
+    let bounds = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("{selector} missing from the frame"));
+    let center = Point {
+        x: bounds.origin.x + bounds.size.width / 2.,
+        y: bounds.origin.y + bounds.size.height / 2.,
+    };
+    cx.simulate_click(center, Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
 }
 
 fn main_window(probe: &Probe, cx: &TestAppContext) -> Option<gpui::AnyWindowHandle> {
@@ -163,12 +284,13 @@ fn a_normal_launch_opens_main_and_closing_it_keeps_host_core_and_tray_alive(
     );
     let main = main_window(&probe, cx).expect("a normal launch opens the main window");
 
-    // The real placeholder view renders: root and status card are in the frame.
+    // The real suite view renders: root, titlebar, rail and the History page.
     let mut view = VisualTestContext::from_window(main, cx);
     view.run_until_parked();
     view.update(|window, cx| drop(window.draw(cx)));
     assert!(view.debug_bounds("scribe-main").is_some());
-    assert!(view.debug_bounds("scribe-status-card").is_some());
+    assert!(view.debug_bounds("scribe-titlebar").is_some());
+    assert!(view.debug_bounds("scribe-history-page").is_some());
     drop(view);
 
     // Closing the main window removes the window, not the host, core or tray.
@@ -227,6 +349,9 @@ fn the_host_is_retained_for_the_app_lifetime_without_any_window_handle(cx: &mut 
                     events_tx: events_tx.clone(),
                     events_rx,
                     start_tray: false,
+                    environment: None,
+                    initial_section: MainSection::History,
+                    initial_license_open: false,
                 },
                 cx,
             )
@@ -312,14 +437,19 @@ fn core_snapshot_and_updates_drive_tray_phase_and_overlay(cx: &mut TestAppContex
     );
     assert!(probe.host.read_with(cx, |host, _| host.partial().is_none()));
 
-    // Error hides the overlay and reports error through the tray/snapshot.
+    // Error shows the short error card (safe sentence) and reports through
+    // the tray/snapshot; it dismisses after the old 1,600 ms.
     probe.core.set_snapshot(CoreSnapshot {
         phase: Phase::Error,
         last_error: Some("the microphone is unavailable".into()),
         ..Default::default()
     });
     pump(cx);
-    assert!(overlay_window(&probe, cx).is_none());
+    assert!(overlay_window(&probe, cx).is_some());
+    assert!(matches!(
+        probe.host.read_with(cx, |host, _| host.overlay_mode().clone()),
+        OverlayMode::Error { message } if message.contains("microphone")
+    ));
     assert_eq!(
         probe.host.read_with(cx, |host, _| host.tray_phase()),
         TrayPhase::Error
@@ -327,6 +457,13 @@ fn core_snapshot_and_updates_drive_tray_phase_and_overlay(cx: &mut TestAppContex
     assert!(probe.host.read_with(cx, |host, _| {
         host.snapshot().detail().contains("microphone")
     }));
+    cx.executor().advance_clock(Duration::from_millis(1_700));
+    cx.run_until_parked();
+    pump(cx);
+    assert!(
+        overlay_window(&probe, cx).is_none(),
+        "the error card dismisses on its timer"
+    );
 }
 
 #[gpui_kit::gpui::test]
@@ -622,4 +759,761 @@ fn overlay_input_region_failure_removes_the_mapped_layer_and_records_unavailable
             .host
             .read_with(cx, |host, _| host.overlay_error().is_none())
     );
+}
+
+// ---- T22: main window shell, About, window box -------------------------
+
+#[gpui_kit::gpui::test]
+fn the_real_window_opens_on_history_and_the_rail_switches_pages(cx: &mut TestAppContext) {
+    let probe = start_probe(
+        cx,
+        Launch::default(),
+        OverlayPolicy::WaylandLayerShell,
+        FakeCore::new(),
+    );
+    let main = main_window(&probe, cx).expect("a normal launch opens the main window");
+    let view = VisualTestContext::from_window(main, cx).into_mut();
+    view.run_until_parked();
+    view.update(|window, cx| drop(window.draw(cx)));
+    assert!(view.debug_bounds("scribe-titlebar").is_some());
+    assert!(view.debug_bounds("scribe-rail").is_some());
+    assert!(view.debug_bounds("scribe-history-page").is_some());
+    assert!(view.debug_bounds("scribe-settings-page").is_none());
+    assert!(view.debug_bounds("scribe-about-page").is_none());
+
+    click(view, "rail-settings");
+    assert!(view.debug_bounds("scribe-settings-page").is_some());
+    assert!(view.debug_bounds("scribe-history-page").is_none());
+
+    click(view, "rail-about");
+    assert!(view.debug_bounds("scribe-about-page").is_some());
+    assert!(view.debug_bounds("about-row-scribe").is_some());
+
+    click(view, "rail-history");
+    assert!(view.debug_bounds("scribe-history-page").is_some());
+    assert!(view.debug_bounds("scribe-about-page").is_none());
+
+    // Closing the window with close-to-tray on keeps the process alive.
+    click(view, "scribe-close");
+    assert!(
+        main_window(&probe, cx).is_none(),
+        "close removes the window"
+    );
+    assert!(!probe.host.read_with(cx, |host, _| host.is_quitting()));
+    assert_eq!(probe.core.shutdowns(), 0);
+}
+
+#[gpui_kit::gpui::test]
+fn capture_hooks_open_about_and_the_mit_license_dialog(cx: &mut TestAppContext) {
+    let probe = start_probe_with(
+        cx,
+        Launch::default(),
+        OverlayPolicy::WaylandLayerShell,
+        FakeCore::new(),
+        None,
+        MainSection::About,
+        true,
+    );
+    let main = main_window(&probe, cx).expect("the capture hook still opens the main window");
+    let view = VisualTestContext::from_window(main, cx).into_mut();
+    view.run_until_parked();
+    view.update(|window, cx| drop(window.draw(cx)));
+    assert!(view.debug_bounds("scribe-about-page").is_some());
+    assert!(view.debug_bounds("about-license-dialog").is_some());
+    assert!(view.debug_bounds("scribe-license-text").is_some());
+    click(view, "about-license-close");
+    assert!(view.debug_bounds("about-license-dialog").is_none());
+    assert!(view.debug_bounds("scribe-about-page").is_some());
+}
+
+#[gpui_kit::gpui::test]
+fn about_lists_installed_siblings_copies_version_and_opens_the_mit_license(
+    cx: &mut TestAppContext,
+) {
+    let probe = start_probe_with(
+        cx,
+        Launch { background: true },
+        OverlayPolicy::WaylandLayerShell,
+        FakeCore::new(),
+        None,
+        MainSection::About,
+        false,
+    );
+    let build = warpui_kit_core::build_info!();
+    let current = about::current_member(AppId::Scribe, &build);
+    let mut sibling = about::current_member(AppId::Notes, &build);
+    sibling.version = "9.9.9".into();
+    sibling.commit = "abc1234".into();
+    sibling.channel = "dev".into();
+    let host = probe.host.clone();
+    let handle = cx.open_window(size(px(1400.), px(960.)), move |_window, cx| {
+        MainWindow::with_about(host, vec![current, sibling], false, cx)
+    });
+    let view = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    view.run_until_parked();
+    view.update(|window, cx| drop(window.draw(cx)));
+
+    // The installed family list carries both rows and the sibling's version
+    // came from its own `--version` facts (seeded here to stay headless).
+    assert!(view.debug_bounds("about-row-scribe").is_some());
+    assert!(view.debug_bounds("about-row-notes").is_some());
+    assert!(view.debug_bounds("about-version-notes").is_some());
+    // Warp Scribe is MIT, never GPL.
+    assert!(view.debug_bounds("about-legal-license-MIT").is_some());
+
+    click(view, "about-copy-version");
+    let copied = view
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .expect("Copy version writes the clipboard");
+    let version = env!("CARGO_PKG_VERSION");
+    assert!(
+        copied.starts_with(&format!("Warp Scribe {version} (")),
+        "copy line names Warp Scribe and its version: {copied:?}"
+    );
+    assert!(
+        copied.ends_with("· dev"),
+        "a plain build says dev: {copied:?}"
+    );
+
+    click(view, "about-link-license");
+    assert!(view.debug_bounds("about-license-dialog").is_some());
+    assert!(view.debug_bounds("scribe-license-text").is_some());
+    click(view, "about-license-close");
+    assert!(view.debug_bounds("about-license-dialog").is_none());
+}
+
+fn write_settings(home: &std::path::Path, json: &str) -> (Paths, std::path::PathBuf) {
+    let env = Env::new([("HOME", home.to_string_lossy().into_owned())]);
+    let paths = Paths::discover(&env).expect("scratch paths");
+    std::fs::create_dir_all(&paths.config_dir).unwrap();
+    std::fs::write(&paths.settings_file, json).unwrap();
+    let settings_file = paths.settings_file.clone();
+    (paths, settings_file)
+}
+
+#[gpui_kit::gpui::test]
+fn the_window_restores_its_box_and_persists_moves_preserving_unknown_settings(
+    cx: &mut TestAppContext,
+) {
+    let home = tempfile::tempdir().unwrap();
+    let (paths, settings_file) = write_settings(
+        home.path(),
+        r#"{"schema_version":1,"future_knob":true,"start_at_login":true,"window_box":{"x":40,"y":50,"w":900,"h":700}}"#,
+    );
+    let (settings, _) = Settings::load(&settings_file).expect("settings load");
+    assert_eq!(
+        settings.window_box,
+        Some(WindowBox {
+            x: 40,
+            y: 50,
+            w: 900,
+            h: 700
+        })
+    );
+    let core = FakeCore::new();
+    core.set_settings_snapshot(SettingsSnapshot::new(&settings, &settings_file, false));
+    let environment = HostEnvironment {
+        env: Env::new([("HOME", home.path().to_string_lossy().into_owned())]),
+        paths: paths.clone(),
+        executable: PathBuf::from("/opt/Warp Scribe/warp-scribe"),
+    };
+    let probe = start_probe_with(
+        cx,
+        Launch::default(),
+        OverlayPolicy::WaylandLayerShell,
+        core,
+        Some(environment),
+        MainSection::History,
+        false,
+    );
+    let main = main_window(&probe, cx).expect("main window opens");
+    let restored = cx
+        .update_window(main, |_, window, _| window.window_bounds())
+        .expect("window bounds readable");
+    let WindowBounds::Windowed(bounds) = restored else {
+        panic!("the restored window is windowed, got {restored:?}");
+    };
+    assert_eq!(bounds.origin.x, px(40.));
+    assert_eq!(bounds.origin.y, px(50.));
+    assert_eq!(bounds.size.width, px(900.));
+    assert_eq!(bounds.size.height, px(700.));
+
+    // The first start with start_at_login true writes the quoted autostart
+    // entry for the running executable (login launches with --background).
+    let entry = home.path().join(".config/autostart/warp-scribe.desktop");
+    let contents = std::fs::read_to_string(&entry).expect("autostart entry created");
+    assert!(contents.contains("Exec=\"/opt/Warp Scribe/warp-scribe\" --background"));
+    assert!(contents.contains("StartupWMClass=warp-scribe"));
+
+    // Resize; the next pump persists the new box and keeps the unknown key.
+    cx.update_window(main, |_, window, _| {
+        window.resize(size(px(1000.), px(720.)));
+    })
+    .expect("resize");
+    pump(cx);
+    let raw: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&settings_file).unwrap()).unwrap();
+    assert_eq!(raw["future_knob"], true, "unknown keys survive the save");
+    assert_eq!(raw["window_box"]["w"], 1000);
+    assert_eq!(raw["window_box"]["h"], 720);
+    assert_eq!(
+        probe
+            .host
+            .read_with(cx, |host, _| host.settings().window_box),
+        Some(WindowBox {
+            x: raw["window_box"]["x"].as_i64().unwrap() as i32,
+            y: raw["window_box"]["y"].as_i64().unwrap() as i32,
+            w: 1000,
+            h: 720
+        })
+    );
+}
+
+#[gpui_kit::gpui::test]
+fn a_missing_or_off_screen_box_opens_centred_at_the_default_size(cx: &mut TestAppContext) {
+    for window_box in [
+        None,
+        Some(WindowBox {
+            x: 60_000,
+            y: 60_000,
+            w: 1200,
+            h: 800,
+        }),
+    ] {
+        let core = FakeCore::new();
+        let settings = Settings {
+            window_box,
+            ..Settings::default()
+        };
+        core.set_settings_snapshot(snapshot_of(&settings));
+        let probe = start_probe(
+            cx,
+            Launch::default(),
+            OverlayPolicy::WaylandLayerShell,
+            core,
+        );
+        let main = main_window(&probe, cx).expect("main window opens");
+        let got = cx
+            .update_window(main, |_, window, _| window.window_bounds())
+            .unwrap();
+        let WindowBounds::Windowed(bounds) = got else {
+            panic!("default window is windowed: {got:?}");
+        };
+        let expected = cx.update(|cx| Bounds::centered(None, size(px(1500.), px(960.)), cx));
+        assert_eq!(bounds.size.width, expected.size.width, "default width");
+        assert_eq!(bounds.size.height, expected.size.height, "default height");
+        assert_eq!(bounds.origin.x, expected.origin.x, "centred");
+        assert_eq!(bounds.origin.y, expected.origin.y, "centred");
+        // Each probe is a fresh scratch host; close so the shared test app
+        // does not keep the old window alive across the loop.
+        probe.host.update(cx, |host, cx| host.quit(cx));
+        cx.run_until_parked();
+    }
+}
+
+// ---- T23: live settings, autostart, close-to-tray, tray actions --------
+
+#[gpui_kit::gpui::test]
+fn autostart_and_close_to_tray_follow_live_settings(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let environment = scratch_environment(home.path(), "/opt/Warp Scribe/warp-scribe");
+    let core = FakeCore::new();
+    let probe = start_probe_with(
+        cx,
+        Launch::default(),
+        OverlayPolicy::WaylandLayerShell,
+        core,
+        Some(environment),
+        MainSection::History,
+        false,
+    );
+    assert!(main_window(&probe, cx).is_some());
+    let entry = home.path().join(".config/autostart/warp-scribe.desktop");
+    assert!(
+        entry.is_file(),
+        "start_at_login=true creates the entry on first run"
+    );
+
+    // Turning start_at_login off removes the file live.
+    let off = Settings {
+        start_at_login: false,
+        ..Settings::default()
+    };
+    probe
+        .core
+        .push_update(CoreUpdate::SettingsUpdated(snapshot_of(&off)));
+    pump(cx);
+    assert!(
+        !entry.exists(),
+        "start_at_login=false removes the entry live"
+    );
+    assert!(
+        !probe
+            .host
+            .read_with(cx, |host, _| host.settings().start_at_login)
+    );
+
+    // Turning it back on recreates the quoted entry.
+    probe
+        .core
+        .push_update(CoreUpdate::SettingsUpdated(snapshot_of(
+            &Settings::default(),
+        )));
+    pump(cx);
+    assert_eq!(
+        std::fs::read_to_string(&entry).unwrap(),
+        warp_scribe_core::autostart::desktop_entry(std::path::Path::new(
+            "/opt/Warp Scribe/warp-scribe"
+        ))
+    );
+
+    // close_to_tray defaults true: closing keeps the host/core alive; a live
+    // settings change to false makes the next close take the explicit quit.
+    probe.host.update(cx, |host, cx| host.close_main(cx));
+    cx.run_until_parked();
+    assert!(!probe.host.read_with(cx, |host, _| host.is_quitting()));
+    assert_eq!(probe.core.shutdowns(), 0);
+
+    probe.events.send(HostEvent::Open).unwrap();
+    pump(cx);
+    let off = Settings {
+        close_to_tray: false,
+        ..Settings::default()
+    };
+    probe
+        .core
+        .push_update(CoreUpdate::SettingsUpdated(snapshot_of(&off)));
+    pump(cx);
+    let main = main_window(&probe, cx).expect("reopened window");
+    // An external close (compositor close button) arrives as WindowClosed;
+    // with close_to_tray off it takes the explicit quit path.
+    probe
+        .events
+        .send(HostEvent::WindowClosed(main.window_id()))
+        .unwrap();
+    pump(cx);
+    assert!(probe.host.read_with(cx, |host, _| host.is_quitting()));
+    assert_eq!(probe.core.shutdowns(), 1);
+}
+
+#[gpui_kit::gpui::test]
+fn settings_apply_and_rejection_update_the_host_cache_and_are_exposed(cx: &mut TestAppContext) {
+    let probe = start_probe(
+        cx,
+        Launch { background: true },
+        OverlayPolicy::WaylandLayerShell,
+        FakeCore::new(),
+    );
+    probe.host.update(cx, |host, _| {
+        host.apply_settings(BTreeMap::from([(
+            "close_to_tray".to_string(),
+            "false".to_string(),
+        )]));
+    });
+    assert_eq!(
+        probe.core.settings_changes(),
+        vec![BTreeMap::from([(
+            "close_to_tray".to_string(),
+            "false".to_string()
+        )])]
+    );
+
+    let off = Settings {
+        close_to_tray: false,
+        ..Settings::default()
+    };
+    probe
+        .core
+        .push_update(CoreUpdate::SettingsApplied(SettingsApplyResult {
+            ok: true,
+            error: None,
+            note: Some("saved and applied".into()),
+            snapshot: Some(snapshot_of(&off)),
+        }));
+    pump(cx);
+    assert!(
+        !probe
+            .host
+            .read_with(cx, |host, _| host.settings().close_to_tray)
+    );
+    assert_eq!(
+        probe
+            .host
+            .read_with(cx, |host, _| host.settings_notice().map(str::to_string)),
+        Some("saved and applied".to_string())
+    );
+    assert!(
+        probe
+            .host
+            .read_with(cx, |host, _| host.settings_error().is_none())
+    );
+
+    // A rejected change leaves the running settings untouched and exposes
+    // the core's error for T30's inline message.
+    probe
+        .core
+        .push_update(CoreUpdate::SettingsApplied(SettingsApplyResult {
+            ok: false,
+            error: Some("close_to_tray must be a boolean".into()),
+            note: None,
+            snapshot: None,
+        }));
+    pump(cx);
+    assert!(
+        !probe
+            .host
+            .read_with(cx, |host, _| host.settings().close_to_tray)
+    );
+    assert_eq!(
+        probe
+            .host
+            .read_with(cx, |host, _| host.settings_error().map(str::to_string)),
+        Some("close_to_tray must be a boolean".to_string())
+    );
+}
+
+#[gpui_kit::gpui::test]
+fn tray_retry_resume_and_section_rows_reach_the_core_and_the_window(cx: &mut TestAppContext) {
+    let core = FakeCore::new();
+    core.set_snapshot(CoreSnapshot {
+        retry_available: true,
+        held_players: vec![HeldPlayer {
+            identity: "Spotify".into(),
+            mode: "paused".into(),
+        }],
+        ..Default::default()
+    });
+    let probe = start_probe(
+        cx,
+        Launch { background: true },
+        OverlayPolicy::WaylandLayerShell,
+        core,
+    );
+    assert!(probe.host.read_with(cx, |host, _| host.retry_available()));
+    assert_eq!(
+        probe
+            .host
+            .read_with(cx, |host, _| host.held_players().to_vec()),
+        vec![HeldPlayer {
+            identity: "Spotify".into(),
+            mode: "paused".into()
+        }]
+    );
+
+    probe.events.send(HostEvent::RetryLast).unwrap();
+    probe.events.send(HostEvent::MediaResume).unwrap();
+    pump(cx);
+    assert_eq!(probe.core.retries(), 1);
+    assert_eq!(probe.core.media_resumes(), 1);
+
+    probe.events.send(HostEvent::OpenSettings).unwrap();
+    pump(cx);
+    assert!(main_window(&probe, cx).is_some());
+    assert_eq!(
+        probe.host.read_with(cx, |host, _| host.section()),
+        MainSection::Settings
+    );
+    // A second open request raises the same window rather than opening a
+    // second one.
+    probe.events.send(HostEvent::Open).unwrap();
+    pump(cx);
+    assert_eq!(cx.update(|cx| cx.windows().len()), 1);
+    probe.events.send(HostEvent::OpenHistory).unwrap();
+    pump(cx);
+    assert_eq!(
+        probe.host.read_with(cx, |host, _| host.section()),
+        MainSection::History
+    );
+}
+
+// ---- T24: overlay state language, bands, timings and settings ----------
+
+#[gpui_kit::gpui::test]
+fn the_overlay_view_renders_listening_partial_and_thirteen_bands(cx: &mut TestAppContext) {
+    let core = FakeCore::new();
+    let probe = start_probe(
+        cx,
+        Launch { background: true },
+        OverlayPolicy::WaylandLayerShell,
+        core,
+    );
+    probe.core.set_phase(Phase::Recording);
+    probe
+        .core
+        .push_update(CoreUpdate::Partial(Some("…merhaba".into())));
+    probe.core.push_update(CoreUpdate::Level(LevelFrame {
+        level: 0.8,
+        bands: [0.7; 13],
+    }));
+    pump(cx);
+    assert_eq!(mode(&probe, cx), OverlayMode::Listening);
+    let overlay = overlay_window(&probe, cx).expect("listening shows the overlay");
+    let view = VisualTestContext::from_window(overlay, cx).into_mut();
+    view.run_until_parked();
+    view.update(|window, cx| drop(window.draw(cx)));
+    assert!(view.debug_bounds("scribe-overlay").is_some());
+    assert!(view.debug_bounds("scribe-overlay-heading").is_some());
+    assert!(view.debug_bounds("scribe-overlay-detail").is_some());
+    assert!(view.debug_bounds("scribe-overlay-bands").is_some());
+    let band_selectors = [
+        "scribe-overlay-band-0",
+        "scribe-overlay-band-1",
+        "scribe-overlay-band-2",
+        "scribe-overlay-band-3",
+        "scribe-overlay-band-4",
+        "scribe-overlay-band-5",
+        "scribe-overlay-band-6",
+        "scribe-overlay-band-7",
+        "scribe-overlay-band-8",
+        "scribe-overlay-band-9",
+        "scribe-overlay-band-10",
+        "scribe-overlay-band-11",
+        "scribe-overlay-band-12",
+    ];
+    for selector in band_selectors {
+        assert!(view.debug_bounds(selector).is_some(), "{selector} is drawn");
+    }
+}
+
+#[gpui_kit::gpui::test]
+fn overlay_bands_interpolate_for_motion_and_snap_with_reduce_motion(cx: &mut TestAppContext) {
+    let settings = Settings::default();
+    let core = FakeCore::new();
+    core.set_settings_snapshot(snapshot_of(&settings));
+    let probe = start_probe(
+        cx,
+        Launch { background: true },
+        OverlayPolicy::WaylandLayerShell,
+        core,
+    );
+    probe.core.set_phase(Phase::Recording);
+    pump(cx);
+    assert_eq!(mode(&probe, cx), OverlayMode::Listening);
+
+    probe.core.push_update(CoreUpdate::Level(LevelFrame {
+        level: 0.9,
+        bands: [0.8; 13],
+    }));
+    pump(cx);
+    let first = probe.host.read_with(cx, |host, _| host.displayed_bands());
+    assert!(
+        first[0] > 0.0 && first[0] < 0.8,
+        "motion eases toward the real frame: {}",
+        first[0]
+    );
+    assert_eq!(probe.host.read_with(cx, |host, _| host.level()), 0.9);
+    pump(cx);
+    let second = probe.host.read_with(cx, |host, _| host.displayed_bands());
+    assert!(
+        second[0] > first[0] && second[0] <= 0.8,
+        "the meter keeps moving toward the frame"
+    );
+
+    // Reduce motion, changed live, snaps the display to the latest real
+    // frame instead of animating toward it.
+    let reduced = Settings {
+        reduce_motion: true,
+        ..settings.clone()
+    };
+    probe
+        .core
+        .push_update(CoreUpdate::SettingsUpdated(snapshot_of(&reduced)));
+    pump(cx);
+    assert_eq!(
+        probe
+            .host
+            .read_with(cx, |host, _| host.displayed_bands()[0]),
+        0.8
+    );
+    probe.core.push_update(CoreUpdate::Level(LevelFrame {
+        level: 0.4,
+        bands: [0.25; 13],
+    }));
+    pump(cx);
+    assert_eq!(
+        probe
+            .host
+            .read_with(cx, |host, _| host.displayed_bands()[0]),
+        0.25,
+        "reduce-motion shows the new frame without easing"
+    );
+}
+
+#[gpui_kit::gpui::test]
+fn delivered_takes_choose_done_or_copied_from_last_outcome_and_dismiss(cx: &mut TestAppContext) {
+    let core = FakeCore::new();
+    let probe = start_probe(
+        cx,
+        Launch { background: true },
+        OverlayPolicy::WaylandLayerShell,
+        core,
+    );
+    probe.core.set_phase(Phase::Recording);
+    pump(cx);
+    assert!(overlay_window(&probe, cx).is_some());
+
+    // Committed: the delivered callback waits for idle, then reads
+    // last_outcome=committed and shows Done.
+    probe
+        .core
+        .push_update(CoreUpdate::Outcome(FinishOutcome::Delivered));
+    probe.core.set_snapshot(CoreSnapshot {
+        phase: Phase::Idle,
+        last_outcome: Some(InsertOutcome::Committed),
+        last_transcript: Some("hello".into()),
+        ..Default::default()
+    });
+    pump(cx);
+    assert_eq!(mode(&probe, cx), OverlayMode::Done);
+    assert!(overlay_window(&probe, cx).is_some());
+    advance(cx, Duration::from_millis(DONE_MS + 100));
+    assert_eq!(mode(&probe, cx), OverlayMode::Hidden);
+    assert!(overlay_window(&probe, cx).is_none());
+
+    // Copied: the same delivered callback reads last_outcome=copied.
+    probe.core.set_phase(Phase::Recording);
+    pump(cx);
+    assert_eq!(mode(&probe, cx), OverlayMode::Listening);
+    probe
+        .core
+        .push_update(CoreUpdate::Outcome(FinishOutcome::Delivered));
+    probe.core.set_snapshot(CoreSnapshot {
+        phase: Phase::Idle,
+        last_outcome: Some(InsertOutcome::Copied),
+        last_transcript: Some("hello".into()),
+        ..Default::default()
+    });
+    pump(cx);
+    assert_eq!(mode(&probe, cx), OverlayMode::Copied);
+    assert!(overlay_window(&probe, cx).is_some());
+    advance(cx, Duration::from_millis(COPIED_MS + 100));
+    assert_eq!(mode(&probe, cx), OverlayMode::Hidden);
+    assert!(overlay_window(&probe, cx).is_none());
+}
+
+#[gpui_kit::gpui::test]
+fn no_speech_and_error_cards_use_safe_text_and_the_old_timings(cx: &mut TestAppContext) {
+    let core = FakeCore::new();
+    let probe = start_probe(
+        cx,
+        Launch { background: true },
+        OverlayPolicy::WaylandLayerShell,
+        core,
+    );
+
+    probe
+        .core
+        .push_update(CoreUpdate::Outcome(FinishOutcome::NoSpeech));
+    pump(cx);
+    assert_eq!(mode(&probe, cx), OverlayMode::NoSpeech);
+    assert!(overlay_window(&probe, cx).is_some());
+    advance(cx, Duration::from_millis(NO_SPEECH_MS + 100));
+    assert_eq!(mode(&probe, cx), OverlayMode::Hidden);
+    assert!(overlay_window(&probe, cx).is_none());
+
+    probe
+        .core
+        .push_update(CoreUpdate::Outcome(FinishOutcome::Error {
+            message: "the\n microphone\tis unavailable".into(),
+        }));
+    pump(cx);
+    assert_eq!(
+        mode(&probe, cx),
+        OverlayMode::Error {
+            message: "the microphone is unavailable".into()
+        }
+    );
+    assert!(overlay_window(&probe, cx).is_some());
+    advance(cx, Duration::from_millis(ERROR_MS + 100));
+    assert_eq!(mode(&probe, cx), OverlayMode::Hidden);
+    assert!(overlay_window(&probe, cx).is_none());
+
+    // The snapshot-only error path (for example a failure without an effects
+    // callback) also shows the safe sentence and dismisses on the timer.
+    probe.core.set_snapshot(CoreSnapshot {
+        phase: Phase::Error,
+        last_error: Some("permission denied".into()),
+        ..Default::default()
+    });
+    pump(cx);
+    assert_eq!(
+        mode(&probe, cx),
+        OverlayMode::Error {
+            message: "permission denied".into()
+        }
+    );
+    assert!(overlay_window(&probe, cx).is_some());
+    advance(cx, Duration::from_millis(ERROR_MS + 100));
+    assert!(overlay_window(&probe, cx).is_none());
+}
+
+#[gpui_kit::gpui::test]
+fn a_new_take_replaces_a_finished_card_and_show_popup_off_suppresses_creation(
+    cx: &mut TestAppContext,
+) {
+    let core = FakeCore::new();
+    let probe = start_probe(
+        cx,
+        Launch { background: true },
+        OverlayPolicy::WaylandLayerShell,
+        core,
+    );
+    probe
+        .core
+        .push_update(CoreUpdate::Outcome(FinishOutcome::NoSpeech));
+    pump(cx);
+    assert_eq!(mode(&probe, cx), OverlayMode::NoSpeech);
+    let finished = overlay_window(&probe, cx).expect("finished card is visible");
+
+    // A new take replaces the finished card in the same overlay window.
+    probe.core.set_phase(Phase::Recording);
+    pump(cx);
+    assert_eq!(mode(&probe, cx), OverlayMode::Listening);
+    let active = overlay_window(&probe, cx).expect("the new take takes the overlay");
+    assert_eq!(active.window_id(), finished.window_id());
+    probe.core.set_phase(Phase::Idle);
+    pump(cx);
+    assert_eq!(mode(&probe, cx), OverlayMode::Hidden);
+    assert!(overlay_window(&probe, cx).is_none());
+
+    // show_popup=false suppresses the overlay for active, finished and error
+    // states; turning it back on live lets the current state show; turning it
+    // off again hides it.
+    let off = Settings {
+        show_popup: false,
+        ..Settings::default()
+    };
+    probe
+        .core
+        .push_update(CoreUpdate::SettingsUpdated(snapshot_of(&off)));
+    pump(cx);
+    probe.core.set_phase(Phase::Recording);
+    pump(cx);
+    assert!(overlay_window(&probe, cx).is_none());
+    assert!(probe.host.read_with(cx, |host, _| {
+        host.overlay_status_label().contains("show popup off")
+    }));
+    probe
+        .core
+        .push_update(CoreUpdate::Outcome(FinishOutcome::Error {
+            message: "the microphone is unavailable".into(),
+        }));
+    pump(cx);
+    assert!(overlay_window(&probe, cx).is_none());
+    assert!(matches!(mode(&probe, cx), OverlayMode::Error { .. }));
+
+    probe
+        .core
+        .push_update(CoreUpdate::SettingsUpdated(snapshot_of(
+            &Settings::default(),
+        )));
+    pump(cx);
+    assert!(overlay_window(&probe, cx).is_some());
+
+    probe
+        .core
+        .push_update(CoreUpdate::SettingsUpdated(snapshot_of(&off)));
+    pump(cx);
+    assert!(overlay_window(&probe, cx).is_none());
 }

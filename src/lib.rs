@@ -11,13 +11,16 @@
 //! through the narrow [`core_host::CoreBackend`] seam; the host never
 //! constructs a session itself.
 
+pub mod assets;
 pub mod core_host;
 pub mod core_link;
 pub mod host;
+pub mod hud;
 pub mod logging;
 pub mod overlay;
 pub mod theme;
 pub mod tray;
+pub mod tray_icon;
 pub mod ui;
 
 /// The support line shared with `warp-scribe-cli --version`.

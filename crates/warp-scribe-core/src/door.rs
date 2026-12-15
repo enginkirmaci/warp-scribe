@@ -35,6 +35,8 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::paths::{Paths, write_private_atomic};
 use crate::session::{Phase, Snapshot as SessionSnapshot};
+
+pub use crate::media::HeldPlayerSummary;
 use crate::settings::SettingsSnapshot;
 
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -181,10 +183,12 @@ pub enum Command {
     Open,
     SettingsGet,
     SettingsSet,
+    RetryLast,
+    MediaResume,
 }
 
 impl Command {
-    pub const ALL: [Command; 9] = [
+    pub const ALL: [Command; 11] = [
         Self::Ping,
         Self::Status,
         Self::Start,
@@ -194,6 +198,8 @@ impl Command {
         Self::Open,
         Self::SettingsGet,
         Self::SettingsSet,
+        Self::RetryLast,
+        Self::MediaResume,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -207,6 +213,8 @@ impl Command {
             Self::Open => "open",
             Self::SettingsGet => "settings_get",
             Self::SettingsSet => "settings_set",
+            Self::RetryLast => "retry_last",
+            Self::MediaResume => "media_resume",
         }
     }
 
@@ -302,6 +310,17 @@ pub struct StatusSnapshot {
     pub spool: Option<String>,
     #[serde(default)]
     pub live: LiveStatus,
+    /// Last completed stop outcome, stable strings: `committed`, `copied` or
+    /// `nothing` (from `inject::StopOutcome`). Absent before any completion and
+    /// cleared when a new take starts or fails/cancels.
+    #[serde(default)]
+    pub last_outcome: Option<String>,
+    /// True when a finalised failed WAV exists for `RetryLast`.
+    #[serde(default)]
+    pub retry_available: bool,
+    /// Players currently held by the MPRIS media driver (identity + mode).
+    #[serde(default)]
+    pub held_players: Vec<HeldPlayerSummary>,
 }
 
 impl StatusSnapshot {
@@ -318,6 +337,9 @@ impl StatusSnapshot {
                 .as_ref()
                 .map(|path| path.display().to_string()),
             live: live.clone(),
+            last_outcome: None,
+            retry_available: false,
+            held_players: Vec::new(),
         }
     }
 
@@ -430,6 +452,9 @@ struct StatusCacheInner {
     snapshot: SessionSnapshot,
     updated_at: Instant,
     live: LiveStatus,
+    last_outcome: Option<String>,
+    retry_available: bool,
+    held_players: Vec<HeldPlayerSummary>,
 }
 
 impl StatusCache {
@@ -439,6 +464,9 @@ impl StatusCache {
                 snapshot: snapshot.clone(),
                 updated_at: Instant::now(),
                 live,
+                last_outcome: None,
+                retry_available: false,
+                held_players: Vec::new(),
             }),
         }
     }
@@ -467,6 +495,50 @@ impl StatusCache {
             .clone()
     }
 
+    pub fn set_last_outcome(&self, outcome: Option<String>) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .last_outcome = outcome;
+    }
+
+    pub fn set_retry_available(&self, available: bool) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retry_available = available;
+    }
+
+    pub fn retry_available(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retry_available
+    }
+
+    pub fn last_outcome(&self) -> Option<String> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .last_outcome
+            .clone()
+    }
+
+    pub fn set_held_players(&self, players: Vec<HeldPlayerSummary>) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .held_players = players;
+    }
+
+    pub fn held_players(&self) -> Vec<HeldPlayerSummary> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .held_players
+            .clone()
+    }
+
     pub fn snapshot(&self) -> StatusSnapshot {
         let inner = self
             .inner
@@ -481,7 +553,11 @@ impl StatusCache {
             snapshot.elapsed = snapshot.elapsed.saturating_add(age);
             snapshot.phase_elapsed = snapshot.phase_elapsed.saturating_add(age);
         }
-        StatusSnapshot::new(&snapshot, &inner.live)
+        let mut status = StatusSnapshot::new(&snapshot, &inner.live);
+        status.last_outcome = inner.last_outcome.clone();
+        status.retry_available = inner.retry_available;
+        status.held_players = inner.held_players.clone();
+        status
     }
 }
 
@@ -642,6 +718,16 @@ impl DoorClient {
 
     pub fn settings_set(&self, changes: BTreeMap<String, String>) -> Result<Response, DoorError> {
         self.request(Command::SettingsSet, Some(changes))
+    }
+
+    /// Retry the newest failed recording through the running controller.
+    pub fn retry_last(&self) -> Result<Response, DoorError> {
+        self.request(Command::RetryLast, None)
+    }
+
+    /// Resume media held by the running controller immediately.
+    pub fn media_resume(&self) -> Result<Response, DoorError> {
+        self.request(Command::MediaResume, None)
     }
 }
 
@@ -912,7 +998,9 @@ async fn handle_connection(mut stream: TokioTcpStream, state: DoorState) -> io::
         | Command::Open
         | Command::Quit
         | Command::SettingsGet
-        | Command::SettingsSet => {
+        | Command::SettingsSet
+        | Command::RetryLast
+        | Command::MediaResume => {
             let (reply_tx, reply_rx) = oneshot::channel();
             let (finished_tx, finished_rx) = oneshot::channel();
             if state

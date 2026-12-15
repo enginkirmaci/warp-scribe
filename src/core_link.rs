@@ -13,13 +13,16 @@
 //!
 //! It adds no state machine, door, lock or session loop of its own.
 
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use warp_scribe_core::control::{
-    self, ControlError, CoreHandle, HostEvent as CoreHostEvent, HostRequest as CoreHostRequest,
-    LiveStatus, PreparedCore,
+    self, ControlConfig, ControlError, CoreHandle, HostEvent as CoreHostEvent, LiveStatus,
+    PreparedCore,
 };
+use warp_scribe_core::door::HostEvent as DoorHostEvent;
 use warp_scribe_core::fcitx::{AddonClient, AddonError, AddonFuture, ZbusAddonClient};
 use warp_scribe_core::history::{self, Entry, History};
 use warp_scribe_core::inject::WaylandClipboard;
@@ -31,37 +34,54 @@ use warp_scribe_core::paths::{Env, Paths};
 use warp_scribe_core::session::{
     PwRecordFactory, RealtimeConnector, Session, SessionConfig, SessionEffects,
 };
-use warp_scribe_core::settings::Settings;
+use warp_scribe_core::settings::{Settings, SettingsSnapshot};
 
-use crate::core_host::{CoreBackend, CoreCommand, CoreSnapshot, HostRequest};
+use crate::core_host::{
+    CoreBackend, CoreCommand, CoreSnapshot, CoreUpdate, FinishOutcome, HeldPlayer, HostRequest,
+    InsertOutcome, LevelFrame, SettingsApplyResult,
+};
+use crate::hud::{self, LevelMeter};
 
-/// The addon call timeout when dialing fcitx5. A missing fcitx5/daemon should
-/// fail fast rather than stall a key release.
-const ADDON_TIMEOUT: Duration = Duration::from_millis(500);
+/// The startup live-capability probe timeout. The per-take addon timeout is
+/// `settings.commit_timeout_ms`, shared live with the session effects.
+const LIVE_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// A lazily connected production fcitx5 addon client. The core session owns it
 /// on the core thread; it connects on the first take and reconnects after a
 /// lost fcitx5 service (the D-Bus connection is dropped on `fcitx_down`).
 #[derive(Clone)]
 struct AppAddon {
-    timeout: Duration,
+    /// `settings.commit_timeout_ms`, shared with `AppEffects`: a live
+    /// settings change on idle invalidates the cached D-Bus client on the
+    /// next addon call so the new timeout takes effect without a restart.
+    timeout_ms: Arc<AtomicU64>,
     client: Arc<tokio::sync::Mutex<Option<ZbusAddonClient>>>,
 }
 
 impl AppAddon {
-    fn new() -> Self {
+    fn new(timeout_ms: Arc<AtomicU64>) -> Self {
         Self {
-            timeout: ADDON_TIMEOUT,
+            timeout_ms,
             client: Arc::new(tokio::sync::Mutex::new(None)),
         }
     }
 
+    fn timeout(&self) -> Duration {
+        Duration::from_millis(self.timeout_ms.load(Ordering::SeqCst).max(1))
+    }
+
     async fn client(&self) -> Result<ZbusAddonClient, AddonError> {
+        let timeout = self.timeout();
         let mut guard = self.client.lock().await;
         if let Some(client) = guard.as_ref() {
-            return Ok(client.clone());
+            // `ZbusAddonClient` owns the timeout it was connected with; a
+            // changed `commit_timeout_ms` reconnects on the next call.
+            if client.timeout() == timeout {
+                return Ok(client.clone());
+            }
+            *guard = None;
         }
-        let client = ZbusAddonClient::connect(self.timeout).await?;
+        let client = ZbusAddonClient::connect(timeout).await?;
         *guard = Some(client.clone());
         Ok(client)
     }
@@ -217,10 +237,33 @@ impl Notifier for LogNotifier {
 /// Media pause, tones, overlays and notifications are T24/T27/T28.
 struct AppEffects {
     history: Arc<Mutex<History>>,
+    /// Live updates to the host's 40 ms pump: partial text, 13-band levels,
+    /// finish outcomes. The controller snapshot carries phase/status; these
+    /// are the session-effect side channel T24 needs.
+    updates: Arc<Mutex<Vec<CoreUpdate>>>,
+    commit_timeout_ms: Arc<AtomicU64>,
     model: String,
     language: String,
     retention_days: u64,
     retention_entries: usize,
+    meter: LevelMeter,
+    last_partial: Option<std::time::Instant>,
+    last_level: Option<std::time::Instant>,
+}
+
+impl AppEffects {
+    fn emit(&self, update: CoreUpdate) {
+        self.updates
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(update);
+    }
+
+    fn reset_signal(&mut self) {
+        self.meter.reset();
+        self.last_partial = None;
+        self.last_level = None;
+    }
 }
 
 impl SessionEffects for AppEffects {
@@ -229,15 +272,39 @@ impl SessionEffects for AppEffects {
         self.language = settings.language.clone();
         self.retention_days = settings.history_retention_days;
         self.retention_entries = settings.history_retention_entries;
+        // Shared with the addon client inside the router: the next addon call
+        // reconnects with this timeout when it changed.
+        self.commit_timeout_ms
+            .store(settings.commit_timeout_ms.max(1), Ordering::SeqCst);
     }
 
-    async fn listening(&mut self) {}
+    async fn listening(&mut self) {
+        self.reset_signal();
+    }
 
-    async fn partial(&mut self, _text: &str) {}
+    async fn partial(&mut self, text: &str) {
+        if text.trim().is_empty() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if !hud::partial_due(self.last_partial, now) {
+            return;
+        }
+        self.last_partial = Some(now);
+        // The old HUD showed the bounded tail of the live hypothesis, never
+        // the committed transcript; throttled to four cards per second.
+        self.emit(CoreUpdate::Partial(Some(hud::partial_tail(text))));
+    }
 
-    async fn transcribing(&mut self) {}
+    async fn transcribing(&mut self) {
+        self.reset_signal();
+        self.emit(CoreUpdate::Partial(None));
+    }
 
-    async fn done(&mut self) {}
+    async fn done(&mut self) {
+        self.reset_signal();
+        self.emit(CoreUpdate::Outcome(FinishOutcome::Delivered));
+    }
 
     async fn history(&mut self, text: &str, duration: Duration) {
         let now = history::now_ms();
@@ -259,11 +326,35 @@ impl SessionEffects for AppEffects {
         }
     }
 
-    async fn no_speech(&mut self) {}
+    async fn no_speech(&mut self) {
+        self.reset_signal();
+        self.emit(CoreUpdate::Outcome(FinishOutcome::NoSpeech));
+    }
 
-    async fn error(&mut self, _message: &str) {}
+    async fn error(&mut self, message: &str) {
+        self.reset_signal();
+        self.emit(CoreUpdate::Outcome(FinishOutcome::Error {
+            message: message.to_string(),
+        }));
+    }
 
     async fn heartbeat(&mut self) {}
+
+    async fn level(&mut self, chunk: &[i16]) {
+        let now = std::time::Instant::now();
+        let level = self.meter.push(chunk, now);
+        if self
+            .last_level
+            .is_some_and(|sent| now.saturating_duration_since(sent) < hud::LEVEL_INTERVAL)
+        {
+            return;
+        }
+        self.last_level = Some(now);
+        self.emit(CoreUpdate::Level(LevelFrame {
+            level,
+            bands: self.meter.bands(),
+        }));
+    }
 }
 
 type ProductionSession = Session<
@@ -280,9 +371,11 @@ fn build_session(
     paths: &Paths,
     env: &Env,
     history: Arc<Mutex<History>>,
+    updates: Arc<Mutex<Vec<CoreUpdate>>>,
 ) -> ProductionSession {
     let inject_settings = InjectSettings::from(settings);
-    let addon = AppAddon::new();
+    let commit_timeout_ms = Arc::new(AtomicU64::new(settings.commit_timeout_ms.max(1)));
+    let addon = AppAddon::new(Arc::clone(&commit_timeout_ms));
     let window = AppWindowProbe::connect();
     let clipboard = WaylandClipboard::from_settings(&inject_settings);
     let router = Router::new(addon, window, clipboard, LogNotifier, inject_settings);
@@ -295,10 +388,15 @@ fn build_session(
     let factory = PwRecordFactory::from_settings(settings);
     let effects = AppEffects {
         history,
+        updates,
+        commit_timeout_ms,
         model: settings.model.clone(),
         language: settings.language.clone(),
         retention_days: settings.history_retention_days,
         retention_entries: settings.history_retention_entries,
+        meter: LevelMeter::new(),
+        last_partial: None,
+        last_level: None,
     };
     let config = SessionConfig::from_settings(settings, paths);
     Session::new(factory, connector, router, effects, config)
@@ -307,16 +405,75 @@ fn build_session(
 /// The app's production `CoreBackend` over a started T19 `CoreHandle`.
 pub struct CoreLink {
     handle: Arc<CoreHandle>,
+    updates: Arc<Mutex<Vec<CoreUpdate>>>,
+    pending_requests: Arc<Mutex<Vec<HostRequest>>>,
+    settings: Arc<Mutex<Option<SettingsSnapshot>>>,
 }
 
 impl CoreLink {
+    /// Build an adapter over a handle with empty live-update/settings state
+    /// (used by probes that start a scripted session themselves).
     pub fn new(handle: Arc<CoreHandle>) -> Self {
-        Self { handle }
+        Self {
+            handle,
+            updates: Arc::new(Mutex::new(Vec::new())),
+            pending_requests: Arc::new(Mutex::new(Vec::new())),
+            settings: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn with_state(
+        handle: Arc<CoreHandle>,
+        updates: Arc<Mutex<Vec<CoreUpdate>>>,
+        settings: Arc<Mutex<Option<SettingsSnapshot>>>,
+    ) -> Self {
+        Self {
+            handle,
+            updates,
+            pending_requests: Arc::new(Mutex::new(Vec::new())),
+            settings,
+        }
     }
 
     /// The underlying handle, for probes and shutdown assertions.
     pub fn handle(&self) -> &Arc<CoreHandle> {
         &self.handle
+    }
+
+    fn push_request(&self, request: HostRequest) {
+        self.pending_requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(request);
+    }
+
+    /// Drain the door's host-event queue: Open/Quit become pending host
+    /// requests and a Settings event becomes a [`CoreUpdate::SettingsUpdated`]
+    /// while refreshing the cached settings snapshot. Called from both
+    /// `take_host_requests` and `take_updates`, so either order works.
+    fn collect_door_events(&self) -> Vec<CoreUpdate> {
+        let mut settings_updates = Vec::new();
+        for event in self.handle.drain_host_events() {
+            match event {
+                DoorHostEvent::Open => {
+                    self.push_request(HostRequest::Open);
+                }
+                DoorHostEvent::Quit => {
+                    self.push_request(HostRequest::Quit);
+                }
+                DoorHostEvent::Settings(snapshot) => {
+                    *self
+                        .settings
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(snapshot.clone());
+                    settings_updates.push(CoreUpdate::SettingsUpdated(snapshot));
+                }
+                DoorHostEvent::Status(_) => {
+                    // Status is polled from the cached snapshot.
+                }
+            }
+        }
+        settings_updates
     }
 }
 
@@ -329,10 +486,23 @@ impl CoreBackend for CoreLink {
             model: status.model,
             last_error: status.last_error,
             last_transcript: status.last_transcript,
-            // T19's status contract has no partial/level fields yet; the host
-            // adapter leaves them empty (T24/overlay states can extend this).
+            // Partial text and the 13-band level arrive as AppEffects updates
+            // through `take_updates`; the status cache has no such fields.
             partial: None,
             level: Vec::new(),
+            last_outcome: status
+                .last_outcome
+                .as_deref()
+                .and_then(InsertOutcome::from_wire),
+            retry_available: status.retry_available,
+            held_players: status
+                .held_players
+                .into_iter()
+                .map(|player| HeldPlayer {
+                    identity: player.identity,
+                    mode: player.mode,
+                })
+                .collect(),
         }
     }
 
@@ -341,6 +511,8 @@ impl CoreBackend for CoreLink {
             CoreCommand::Start => self.handle.start(),
             CoreCommand::Stop => self.handle.stop(),
             CoreCommand::Toggle => self.handle.toggle(),
+            CoreCommand::RetryLast => self.handle.retry_last(),
+            CoreCommand::MediaResume => self.handle.media_resume(),
         };
         if !delivered {
             tracing::warn!("core command {command:?} was refused (queue full or shutting down)");
@@ -348,18 +520,129 @@ impl CoreBackend for CoreLink {
     }
 
     fn take_host_requests(&self) -> Vec<HostRequest> {
-        self.handle
-            .take_host_requests()
-            .into_iter()
-            .map(|request| match request {
-                CoreHostRequest::Open => HostRequest::Open,
-                CoreHostRequest::Quit => HostRequest::Quit,
-            })
-            .collect()
+        let settings_updates = self.collect_door_events();
+        if !settings_updates.is_empty() {
+            self.updates
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .extend(settings_updates);
+        }
+        std::mem::take(
+            &mut *self
+                .pending_requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+
+    fn take_updates(&self) -> Vec<CoreUpdate> {
+        let door_updates = self.collect_door_events();
+        let mut updates = std::mem::take(
+            &mut *self
+                .updates
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        updates.extend(door_updates);
+        updates
     }
 
     fn shutdown(&self) {
         self.handle.shutdown();
+    }
+
+    fn settings_snapshot(&self) -> Option<SettingsSnapshot> {
+        self.settings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn set_settings(&self, changes: BTreeMap<String, String>) {
+        let handle = Arc::clone(&self.handle);
+        let settings = Arc::clone(&self.settings);
+        let updates = Arc::clone(&self.updates);
+        let spawn = std::thread::Builder::new()
+            .name("warp-scribe-settings-write".into())
+            .spawn(move || {
+                // The door is loopback and validates/writes through T10's
+                // apply_changes; this runs off the GPUI thread and the result
+                // is picked up by the 40 ms pump.
+                let result = match handle.door_client() {
+                    Ok(client) => match client.settings_set(changes) {
+                        Ok(response) if response.ok => {
+                            if let Some(snapshot) = response.settings.clone() {
+                                *settings
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                                    Some(snapshot.clone());
+                                SettingsApplyResult {
+                                    ok: true,
+                                    error: None,
+                                    note: response.note,
+                                    snapshot: Some(snapshot),
+                                }
+                            } else {
+                                SettingsApplyResult {
+                                    ok: true,
+                                    error: None,
+                                    note: response.note,
+                                    snapshot: None,
+                                }
+                            }
+                        }
+                        Ok(response) => SettingsApplyResult {
+                            ok: false,
+                            error: Some(
+                                response
+                                    .error
+                                    .unwrap_or_else(|| "the core rejected the settings".into()),
+                            ),
+                            note: response.note,
+                            snapshot: None,
+                        },
+                        Err(error) => SettingsApplyResult {
+                            ok: false,
+                            error: Some(error.to_string()),
+                            note: None,
+                            snapshot: None,
+                        },
+                    },
+                    Err(error) => SettingsApplyResult {
+                        ok: false,
+                        error: Some(error.to_string()),
+                        note: None,
+                        snapshot: None,
+                    },
+                };
+                updates
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(CoreUpdate::SettingsApplied(result));
+            });
+        if let Err(error) = spawn {
+            self.updates
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(CoreUpdate::SettingsApplied(SettingsApplyResult {
+                    ok: false,
+                    error: Some(format!("could not start the settings worker: {error}")),
+                    note: None,
+                    snapshot: None,
+                }));
+        }
+    }
+
+    fn history(&self) -> Option<Arc<Mutex<History>>> {
+        Some(self.handle.history())
+    }
+
+    fn retry_last(&self) -> bool {
+        self.handle.retry_last()
+    }
+
+    fn resume_media(&self) -> bool {
+        self.handle.media_resume()
     }
 }
 
@@ -375,11 +658,24 @@ pub fn start_prepared(
     let paths = prepared.paths.clone();
     let env = prepared.env.clone();
     let history = prepared.history.clone();
-    let session = build_session(&settings, &paths, &env, history);
-    let handle = control::start_prepared(session, prepared, host_events, live)?;
+    let key_present = key::load(&prepared.paths, &prepared.env).present();
+    let initial_settings = SettingsSnapshot::new(&settings, &paths.settings_file, key_present);
+    let updates = Arc::new(Mutex::new(Vec::new()));
+    let settings_cache = Arc::new(Mutex::new(Some(initial_settings)));
+    let session = build_session(&settings, &paths, &env, history, Arc::clone(&updates));
+    let mut config = ControlConfig::new(env.clone());
+    config.host_events = host_events;
+    config.live = live;
+    // Production MPRIS pause/resume, cue tones and failure notifications are
+    // opt-in in the controller; the standard backends are installed here and
+    // stay backend-free for fake-only probes. The controller owns the
+    // engage/release timing, cues, notifications and failure retry action;
+    // AppEffects stays history/overlay/partial/level only.
+    config = config.with_production_backends();
+    let handle = control::start_prepared_with_config(session, prepared, config)?;
     let handle = Arc::new(handle);
     spawn_live_probe(Arc::clone(&handle));
-    Ok(CoreLink::new(handle))
+    Ok(CoreLink::with_state(handle, updates, settings_cache))
 }
 
 /// Probe the user's fcitx5 addon once in the background and publish the live
@@ -416,7 +712,7 @@ fn probe_live() -> LiveStatus {
         }
     };
     runtime.block_on(async {
-        match ZbusAddonClient::connect(ADDON_TIMEOUT).await {
+        match ZbusAddonClient::connect(LIVE_PROBE_TIMEOUT).await {
             Ok(client) => match client.probe().await {
                 Ok(()) => LiveStatus {
                     addon_loaded: true,
@@ -449,12 +745,19 @@ mod tests {
         let path = dir.path().join("recordings/history.json");
         let (history, _) = History::open(&path);
         let history = Arc::new(Mutex::new(history));
+        let updates = Arc::new(Mutex::new(Vec::new()));
+        let commit_timeout_ms = Arc::new(AtomicU64::new(500));
         let mut effects = AppEffects {
             history: history.clone(),
+            updates,
+            commit_timeout_ms: Arc::clone(&commit_timeout_ms),
             model: "old-model".to_string(),
             language: "old-language".to_string(),
             retention_days: 30,
             retention_entries: 1000,
+            meter: LevelMeter::new(),
+            last_partial: None,
+            last_level: None,
         };
         let settings = Settings {
             model: "scribe_v2_realtime".to_string(),
@@ -469,6 +772,29 @@ mod tests {
         assert_eq!(effects.language, "tr");
         assert_eq!(effects.retention_days, 7);
         assert_eq!(effects.retention_entries, 1);
+        assert_eq!(
+            commit_timeout_ms.load(Ordering::SeqCst),
+            500,
+            "the timeout stays at the loaded setting until apply_settings changes it"
+        );
+
+        // T19 live settings also updates the fcitx5 addon timeout shared with
+        // the router's `AppAddon` (a changed value reconnects the cached
+        // client on its next call).
+        let faster = Settings {
+            commit_timeout_ms: 1_200,
+            ..settings.clone()
+        };
+        SessionEffects::apply_settings(&mut effects, &faster);
+        assert_eq!(commit_timeout_ms.load(Ordering::SeqCst), 1_200);
+        let addon = AppAddon::new(Arc::clone(&commit_timeout_ms));
+        assert_eq!(addon.timeout(), Duration::from_millis(1_200));
+        let faster_again = Settings {
+            commit_timeout_ms: 250,
+            ..settings.clone()
+        };
+        SessionEffects::apply_settings(&mut effects, &faster_again);
+        assert_eq!(addon.timeout(), Duration::from_millis(250));
 
         SessionEffects::history(&mut effects, "bir", Duration::from_secs(1)).await;
         tokio::time::sleep(Duration::from_millis(2)).await;
@@ -482,5 +808,84 @@ mod tests {
         assert_eq!(entries[0].text, "iki");
         assert_eq!(entries[0].model, "scribe_v2_realtime");
         assert_eq!(entries[0].language, "tr");
+    }
+
+    #[tokio::test]
+    async fn app_effects_publish_partial_level_and_finish_outcomes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recordings/history.json");
+        let (history, _) = History::open(&path);
+        let updates = Arc::new(Mutex::new(Vec::new()));
+        let mut effects = AppEffects {
+            history: Arc::new(Mutex::new(history)),
+            updates: Arc::clone(&updates),
+            commit_timeout_ms: Arc::new(AtomicU64::new(500)),
+            model: "scribe_v3_live".to_string(),
+            language: "auto".to_string(),
+            retention_days: 30,
+            retention_entries: 1_000,
+            meter: LevelMeter::new(),
+            last_partial: None,
+            last_level: None,
+        };
+
+        // Partial text is the old bounded, throttled tail: the first goes
+        // through, an immediate second one is dropped.
+        SessionEffects::partial(&mut effects, "merhaba dünya").await;
+        SessionEffects::partial(&mut effects, "merhaba dünya iki").await;
+        let first = updates.lock().unwrap().clone();
+        assert_eq!(
+            first,
+            vec![CoreUpdate::Partial(Some("…merhaba dünya".into()))],
+            "one throttled partial, bounded to the tail"
+        );
+        updates.lock().unwrap().clear();
+
+        // A real chunk produces the 13-band frame; an immediate second chunk
+        // is throttled to the old 80 ms level cadence.
+        let tone: Vec<i16> = (0..1600)
+            .map(|index| {
+                let phase = std::f32::consts::TAU * 500.0 * index as f32 / 16_000.0;
+                (0.5 * phase.sin() * 32767.0) as i16
+            })
+            .collect();
+        SessionEffects::level(&mut effects, &tone).await;
+        SessionEffects::level(&mut effects, &tone).await;
+        let frames = updates.lock().unwrap().clone();
+        assert_eq!(frames.len(), 1, "the 80 ms level cadence throttles");
+        let CoreUpdate::Level(frame) = &frames[0] else {
+            panic!("expected a level frame, got {:?}", frames[0]);
+        };
+        assert_eq!(frame.bands.len(), hud::BANDS);
+        assert!(frame.level > 0.5, "the meter follows the real chunk");
+        assert!(
+            frame.bands.iter().any(|band| *band > 0.2),
+            "the spectrum follows the 500 Hz tone: {:?}",
+            frame.bands
+        );
+        updates.lock().unwrap().clear();
+
+        // Finish callbacks become the overlay's finish outcomes.
+        SessionEffects::done(&mut effects).await;
+        SessionEffects::no_speech(&mut effects).await;
+        SessionEffects::error(&mut effects, "the microphone is unavailable").await;
+        assert_eq!(
+            updates.lock().unwrap().clone(),
+            vec![
+                CoreUpdate::Outcome(FinishOutcome::Delivered),
+                CoreUpdate::Outcome(FinishOutcome::NoSpeech),
+                CoreUpdate::Outcome(FinishOutcome::Error {
+                    message: "the microphone is unavailable".into()
+                }),
+            ]
+        );
+        // Audio after listening has reset must not advance the meter again.
+        SessionEffects::listening(&mut effects).await;
+        updates.lock().unwrap().clear();
+        SessionEffects::done(&mut effects).await;
+        assert_eq!(
+            updates.lock().unwrap().clone(),
+            vec![CoreUpdate::Outcome(FinishOutcome::Delivered)]
+        );
     }
 }

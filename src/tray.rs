@@ -1,5 +1,4 @@
-//! The StatusNotifier tray: the production transport, kept deliberately
-//! small for the T21 walking skeleton.
+//! The production StatusNotifier tray (T23).
 //!
 //! The tray runs on its own thread with a current-thread Tokio runtime; the
 //! GPUI thread never touches D-Bus. Menu and activation callbacks only send a
@@ -8,22 +7,27 @@
 //! pump polls the channel on a timer (this GPUI rev does not wake foreground
 //! tasks from other threads), so tray updates never block the UI thread.
 //!
-//! T23 owns the full tray: real phase icons from the T08 brand assets, the
-//! complete menu (History, Settings, status, Retry, Resume media), and the
-//! enable/disable rules. T21 wires left-click open, Start/Stop, the phase
-//! tooltip with a bounded last transcript, and Quit.
+//! T23 owns the full tray: phase icons rasterized from the T08 brand assets,
+//! the complete menu (Start/Stop, History, Settings, status, Retry failed
+//! take, Resume media, Quit) with enablement by phase/state, the bounded
+//! plain-text tooltip (never window titles or keys), left-click open, and
+//! recovery when the StatusNotifier host disappears (ksni retries; the tray
+//! thread reports offline/online without crashing).
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use gpui::Rgba;
 use ksni::menu::StandardItem;
-use ksni::{Category, Icon, MenuItem, Status, ToolTip, Tray, TrayMethods};
+use ksni::{Category, Icon, MenuItem, OfflineReason, Status, ToolTip, Tray, TrayMethods};
 use warp_scribe_core::session::Phase as CorePhase;
 use warpui_kit_core::palette;
 
 use crate::host::HostEvent;
+use crate::tray_icon;
 
 /// The largest plain-text detail the tooltip carries, in characters.
 pub const DETAIL_MAX_CHARS: usize = 160;
@@ -73,6 +77,10 @@ impl TrayPhase {
 pub struct TrayState {
     pub phase: TrayPhase,
     pub detail: String,
+    /// T26: a finalised failed take is available for retry.
+    pub retry_available: bool,
+    /// T27: identities of players currently held by the media pause ticket.
+    pub held_players: Vec<String>,
 }
 
 impl Default for TrayState {
@@ -80,6 +88,8 @@ impl Default for TrayState {
         Self {
             phase: TrayPhase::Idle,
             detail: "No transcript yet".into(),
+            retry_available: false,
+            held_players: Vec::new(),
         }
     }
 }
@@ -90,7 +100,24 @@ impl TrayState {
         Self {
             phase: TrayPhase::from_core(snapshot.phase),
             detail: snapshot.detail().to_string(),
+            retry_available: snapshot.retry_available,
+            held_players: snapshot
+                .held_players
+                .iter()
+                .filter(|player| player.is_held())
+                .map(|player| player.identity.clone())
+                .collect(),
         }
+    }
+
+    /// T27: whether the tray offers "Resume media" right now.
+    pub fn offers_resume_media(&self) -> bool {
+        !self.held_players.is_empty()
+    }
+
+    /// T26: whether the tray offers "Retry failed take" right now.
+    pub fn offers_retry(&self) -> bool {
+        self.retry_available
     }
 
     /// The tooltip description: the phase, then the bounded plain-text last
@@ -126,15 +153,24 @@ pub enum TrayCommand {
 pub struct ProbeTray {
     events: Sender<HostEvent>,
     state: TrayState,
+    online: Arc<AtomicBool>,
 }
 
 impl ProbeTray {
     /// Build the tray. Menu callbacks and activation forward to the GUI
     /// through `events`; nothing here blocks.
     pub fn new(events: Sender<HostEvent>) -> Self {
+        Self::with_online(events, Arc::new(AtomicBool::new(true)))
+    }
+
+    /// Build the tray with a shared watcher-online flag (the thread reads it
+    /// after the first registration attempt to avoid reporting a tray that
+    /// never reached a host as ready).
+    pub fn with_online(events: Sender<HostEvent>, online: Arc<AtomicBool>) -> Self {
         Self {
             events,
             state: TrayState::default(),
+            online,
         }
     }
 
@@ -151,6 +187,20 @@ impl ProbeTray {
     fn standard(label: &str, activate: impl Fn(&mut Self) + Send + 'static) -> MenuItem<Self> {
         StandardItem {
             label: label.to_string(),
+            activate: Box::new(activate),
+            ..Default::default()
+        }
+        .into()
+    }
+
+    fn standard_enabled(
+        label: &str,
+        enabled: bool,
+        activate: impl Fn(&mut Self) + Send + 'static,
+    ) -> MenuItem<Self> {
+        StandardItem {
+            label: label.to_string(),
+            enabled,
             activate: Box::new(activate),
             ..Default::default()
         }
@@ -197,20 +247,43 @@ impl Tray for ProbeTray {
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
         let open = self.events.clone();
+        let history = self.events.clone();
+        let settings = self.events.clone();
         let start = self.events.clone();
         let stop = self.events.clone();
+        let retry = self.events.clone();
+        let resume = self.events.clone();
         let quit = self.events.clone();
+        let active = self.state.phase != TrayPhase::Idle && self.state.phase != TrayPhase::Error;
         vec![
             Self::standard("Open Warp Scribe", move |_| {
                 let _ = open.send(HostEvent::Open);
             }),
             MenuItem::Separator,
-            Self::standard("Start dictation", move |_| {
+            Self::standard_enabled("Start dictation", !active, move |_| {
                 let _ = start.send(HostEvent::Start);
             }),
-            Self::standard("Stop dictation", move |_| {
+            Self::standard_enabled("Stop dictation", active, move |_| {
                 let _ = stop.send(HostEvent::Stop);
             }),
+            MenuItem::Separator,
+            Self::standard("History", move |_| {
+                let _ = history.send(HostEvent::OpenHistory);
+            }),
+            Self::standard("Settings", move |_| {
+                let _ = settings.send(HostEvent::OpenSettings);
+            }),
+            MenuItem::Separator,
+            Self::standard_enabled("Retry failed take", self.state.offers_retry(), move |_| {
+                let _ = retry.send(HostEvent::RetryLast);
+            }),
+            Self::standard_enabled(
+                "Resume media",
+                self.state.offers_resume_media(),
+                move |_| {
+                    let _ = resume.send(HostEvent::MediaResume);
+                },
+            ),
             MenuItem::Separator,
             StandardItem {
                 label: format!("Phase: {}", self.state.phase.label()),
@@ -224,6 +297,25 @@ impl Tray for ProbeTray {
             }),
         ]
     }
+
+    /// The StatusNotifier watcher went away. ksni keeps the tray object and
+    /// re-registers it when the watcher returns; returning `true` keeps the
+    /// service alive instead of closing it. The host shows the tray as
+    /// unavailable until `watcher_online` reports it back.
+    fn watcher_offline(&self, reason: OfflineReason) -> bool {
+        self.online.store(false, Ordering::SeqCst);
+        tracing::warn!("StatusNotifier host went offline ({reason:?}); retrying");
+        let _ = self.events.send(HostEvent::TrayFailed(
+            "StatusNotifier host unavailable; retrying".into(),
+        ));
+        true
+    }
+
+    fn watcher_online(&self) {
+        self.online.store(true, Ordering::SeqCst);
+        tracing::info!("StatusNotifier host is back; tray re-registered");
+        let _ = self.events.send(HostEvent::TrayReady);
+    }
 }
 
 fn rgb(color: Rgba) -> [u8; 3] {
@@ -234,50 +326,18 @@ fn rgb(color: Rgba) -> [u8; 3] {
     ]
 }
 
-/// The T21 tray glyph: a filled disc in the phase's colour with a dark
-/// five-bar voice mark. T23 replaces this with real phase icons derived from
-/// the T08 brand assets; the point here is that each phase has a distinct
-/// ARGB32 pixmap the SNI host can show.
+/// The T08 tray glyph for a phase, tinted with the live palette's phase
+/// colour and rasterized to a 32×32 ARGB32 pixmap for ksni.
 pub fn phase_icon(phase: TrayPhase) -> Icon {
     let ramp = palette::current_ramp();
-    let (fill, ink) = match phase {
-        TrayPhase::Idle => (rgb(ramp.text), rgb(ramp.well)),
-        TrayPhase::Recording => (rgb(ramp.accent), rgb(ramp.on_accent)),
-        TrayPhase::Transcribing => (rgb(palette::MARK_SECOND), rgb(ramp.well)),
-        TrayPhase::Error => (rgb(palette::DANGER), rgb(ramp.on_accent)),
+    let tint = match phase {
+        TrayPhase::Idle => rgb(ramp.text_muted),
+        TrayPhase::Recording => rgb(ramp.accent),
+        TrayPhase::Transcribing => rgb(palette::MARK_SECOND),
+        TrayPhase::Error => rgb(palette::DANGER),
     };
     let size = TRAY_ICON_SIZE;
-    let mut data = Vec::with_capacity(size * size * 4);
-    let center = size as f32 / 2.0;
-    let radius = center - 1.0;
-    // five bars: (x offset from centre, half height)
-    let bars = [
-        (-6.0_f32, 4.0_f32),
-        (-3.0, 7.0),
-        (0.0, 10.0),
-        (3.0, 7.0),
-        (6.0, 4.0),
-    ];
-    for y in 0..size {
-        for x in 0..size {
-            let dx = x as f32 + 0.5 - center;
-            let dy = y as f32 + 0.5 - center;
-            let in_disc = dx * dx + dy * dy <= radius * radius;
-            let in_bar = bars.iter().any(|(offset, half_height)| {
-                (dx - *offset).abs() <= 1.0 && dy.abs() <= *half_height
-            });
-            let [r, g, b] = if in_disc && in_bar {
-                ink
-            } else if in_disc {
-                fill
-            } else {
-                [0, 0, 0]
-            };
-            let alpha = if in_disc { 0xFF } else { 0x00 };
-            // ARGB32, network byte order.
-            data.extend_from_slice(&[alpha, r, g, b]);
-        }
-    }
+    let data = tray_icon::pixmap(phase, size, tint);
     Icon {
         width: size as i32,
         height: size as i32,
@@ -314,10 +374,19 @@ impl TrayLink {
                 match runtime {
                     Ok(runtime) => {
                         runtime.block_on(async move {
-                            let tray = ProbeTray::new(for_thread.clone());
+                            let online = Arc::new(AtomicBool::new(true));
+                            let tray_online = Arc::clone(&online);
+                            let tray = ProbeTray::with_online(for_thread.clone(), tray_online);
                             match tray.assume_sni_available(true).spawn().await {
                                 Ok(handle) => {
-                                    let _ = for_thread.send(HostEvent::TrayReady);
+                                    // If the watcher was missing during the
+                                    // first attempt, ksni called
+                                    // `watcher_offline` (which already
+                                    // reported the failure); don't overwrite
+                                    // that with a false Ready.
+                                    if online.load(Ordering::SeqCst) {
+                                        let _ = for_thread.send(HostEvent::TrayReady);
+                                    }
                                     while let Some(command) = command_rx.recv().await {
                                         match command {
                                             TrayCommand::SetState(state) => {
@@ -446,6 +515,10 @@ mod tests {
         assert!(labels.contains(&"Open Warp Scribe".to_string()));
         assert!(labels.contains(&"Start dictation".to_string()));
         assert!(labels.contains(&"Stop dictation".to_string()));
+        assert!(labels.contains(&"History".to_string()));
+        assert!(labels.contains(&"Settings".to_string()));
+        assert!(labels.contains(&"Retry failed take".to_string()));
+        assert!(labels.contains(&"Resume media".to_string()));
         assert!(labels.contains(&"Quit".to_string()));
         assert!(labels.iter().any(|label| label == "Phase: Idle"));
 
@@ -466,6 +539,34 @@ mod tests {
                             Ok(HostEvent::Stop)
                         ));
                     }
+                    "History" => {
+                        (standard.activate)(&mut tray);
+                        assert!(matches!(
+                            rx.recv_timeout(Duration::from_millis(200)),
+                            Ok(HostEvent::OpenHistory)
+                        ));
+                    }
+                    "Settings" => {
+                        (standard.activate)(&mut tray);
+                        assert!(matches!(
+                            rx.recv_timeout(Duration::from_millis(200)),
+                            Ok(HostEvent::OpenSettings)
+                        ));
+                    }
+                    "Retry failed take" => {
+                        (standard.activate)(&mut tray);
+                        assert!(matches!(
+                            rx.recv_timeout(Duration::from_millis(200)),
+                            Ok(HostEvent::RetryLast)
+                        ));
+                    }
+                    "Resume media" => {
+                        (standard.activate)(&mut tray);
+                        assert!(matches!(
+                            rx.recv_timeout(Duration::from_millis(200)),
+                            Ok(HostEvent::MediaResume)
+                        ));
+                    }
                     "Quit" => {
                         (standard.activate)(&mut tray);
                         assert!(matches!(
@@ -480,10 +581,96 @@ mod tests {
     }
 
     #[test]
+    fn menu_enablement_follows_phase_retry_and_held_media() {
+        let (tx, _rx) = mpsc::channel();
+        let mut tray = ProbeTray::new(tx.clone());
+
+        let enabled = |tray: &ProbeTray, label: &str| -> bool {
+            tray.menu()
+                .iter()
+                .find_map(|item| match item {
+                    MenuItem::Standard(standard) if standard.label == label => {
+                        Some(standard.enabled)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{label} row missing"))
+        };
+
+        // Idle: Start is available, Stop is not; no retry and nothing held.
+        assert!(enabled(&tray, "Start dictation"));
+        assert!(!enabled(&tray, "Stop dictation"));
+        assert!(!enabled(&tray, "Retry failed take"));
+        assert!(!enabled(&tray, "Resume media"));
+
+        // Recording with a failed take and a held player: Stop, Retry and
+        // Resume are enabled; Start is not. No label carries the transcript.
+        tray.set_state(TrayState {
+            phase: TrayPhase::Recording,
+            detail: "a secret transcript sentence".into(),
+            retry_available: true,
+            held_players: vec!["Spotify".into()],
+        });
+        assert!(!enabled(&tray, "Start dictation"));
+        assert!(enabled(&tray, "Stop dictation"));
+        assert!(enabled(&tray, "Retry failed take"));
+        assert!(enabled(&tray, "Resume media"));
+        for item in tray.menu() {
+            if let MenuItem::Standard(standard) = item {
+                assert!(
+                    !standard.label.contains("secret transcript"),
+                    "menu labels never carry transcript text: {}",
+                    standard.label
+                );
+            }
+        }
+        assert!(
+            tray.tool_tip()
+                .description
+                .contains("a secret transcript sentence")
+        );
+        assert!(tray.tool_tip().description.starts_with("Recording — "));
+
+        // After the media is released and the retry is gone, both rows are
+        // disabled again (the actions disappear functionally).
+        tray.set_state(TrayState {
+            phase: TrayPhase::Idle,
+            detail: "No transcript yet".into(),
+            retry_available: false,
+            held_players: Vec::new(),
+        });
+        assert!(enabled(&tray, "Start dictation"));
+        assert!(!enabled(&tray, "Stop dictation"));
+        assert!(!enabled(&tray, "Retry failed take"));
+        assert!(!enabled(&tray, "Resume media"));
+    }
+
+    #[test]
+    fn losing_the_sni_host_reports_unavailable_and_keeps_retrying() {
+        let (tx, rx) = mpsc::channel();
+        let tray = ProbeTray::new(tx);
+        assert!(
+            tray.watcher_offline(OfflineReason::No),
+            "the tray service must stay alive for the watcher to return"
+        );
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_millis(200)),
+            Ok(HostEvent::TrayFailed(reason)) if reason.contains("unavailable")
+        ));
+        tray.watcher_online();
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_millis(200)),
+            Ok(HostEvent::TrayReady)
+        ));
+    }
+
+    #[test]
     fn tooltip_is_phase_labeled_flat_and_bounded() {
         let state = TrayState {
             phase: TrayPhase::Recording,
             detail: format!("  hello\n\tworld  {}", "x".repeat(400)),
+            retry_available: false,
+            held_players: Vec::new(),
         };
         let description = state.tooltip_description();
         assert!(description.starts_with("Recording — hello world "));
@@ -499,12 +686,20 @@ mod tests {
         let snapshot = crate::core_host::CoreSnapshot {
             phase: CorePhase::Finalising,
             last_transcript: Some("hello".into()),
+            retry_available: true,
+            held_players: vec![crate::core_host::HeldPlayer {
+                identity: "Spotify".into(),
+                mode: "paused".into(),
+            }],
             ..Default::default()
         };
         let state = TrayState::from_snapshot(&snapshot);
         assert_eq!(state.phase, TrayPhase::Transcribing);
         assert_eq!(state.detail, "hello");
         assert_eq!(state.tooltip_description(), "Transcribing — hello");
+        assert!(state.offers_retry());
+        assert!(state.offers_resume_media());
+        assert_eq!(state.held_players, vec!["Spotify".to_string()]);
 
         let error = crate::core_host::CoreSnapshot {
             phase: CorePhase::Error,

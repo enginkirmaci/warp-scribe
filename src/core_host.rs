@@ -4,20 +4,83 @@
 //! `warp-scribe-core` (T19) and is reached through one implementation of
 //! [`CoreBackend`]; the headless host probes use a small fake snapshot behind
 //! the same trait. The host never constructs or drives a session itself: it
-//! only reads the cached snapshot, queues tray/window commands and drains
-//! host-level requests relayed by the door.
+//! only reads the cached snapshot, queues commands and drains the updates the
+//! core and the app's session effects publish.
 //!
 //! Everything on [`CoreBackend`] must be cheap and non-blocking except
 //! [`CoreBackend::shutdown`], which is the explicit-quit path and is allowed
 //! to wait for capture to stop, state to flush and the door/instance lock to
 //! be released.
+//!
+//! ## API exposed for T25 and T30–T32
+//!
+//! - **Status / commands:** [`CoreSnapshot`] is the cached status the tray,
+//!   overlay and window render; [`CoreCommand`] queues start/stop/toggle;
+//!   [`CoreBackend::retry_last`] and [`CoreBackend::resume_media`] queue the
+//!   T26 retry and T27 media-resume actions without blocking the UI.
+//! - **Settings:** [`CoreBackend::settings_snapshot`] is the latest
+//!   `SettingsSnapshot` (initial settings, then every door `Settings` update
+//!   or UI `SettingsApplied` result). [`CoreBackend::set_settings`] validates
+//!   and applies changes off the foreground thread; results arrive as
+//!   [`CoreUpdate::SettingsApplied`] carrying the core's note/error and the
+//!   refreshed snapshot. T30 writes settings through this pair.
+//! - **History:** [`CoreBackend::history`] returns the shared history handle
+//!   the controller and session effects write; T25 reads/deletes/clears
+//!   through the core's `History` API under its lock.
+//! - **Doctor:** read-only diagnostics stay headless in
+//!   `warp_scribe_core::doctor` (T29). T30 must call it from a background task
+//!   and never on the GPUI foreground thread; this seam does not run network
+//!   or key verification itself.
 
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use warp_scribe_core::history::History;
 use warp_scribe_core::session::Phase;
+use warp_scribe_core::settings::SettingsSnapshot;
+
+use crate::hud::BANDS;
+
+/// The result of the last take's insertion, as the core reports it when the
+/// phase returns to idle. This is the `committed` / `copied` / `nothing`
+/// contract; `None` means the take has not reported one yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InsertOutcome {
+    Committed,
+    Copied,
+    Nothing,
+}
+
+impl InsertOutcome {
+    /// Parse the core's stable wire strings.
+    pub fn from_wire(value: &str) -> Option<Self> {
+        match value {
+            "committed" => Some(Self::Committed),
+            "copied" => Some(Self::Copied),
+            "nothing" => Some(Self::Nothing),
+            _ => None,
+        }
+    }
+}
+
+/// A media player the core is currently holding (T27), as reported in the
+/// status snapshot. Only identity and mode cross this seam; never a title or
+/// device volume.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldPlayer {
+    pub identity: String,
+    pub mode: String,
+}
+
+impl HeldPlayer {
+    pub fn is_held(&self) -> bool {
+        !self.identity.trim().is_empty()
+    }
+}
 
 /// The app-level view of the core state used by the tray, the overlay and the
-/// placeholder main window. A snapshot is plain data and cheap to clone.
+/// main window. A snapshot is plain data and cheap to clone.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CoreSnapshot {
     pub phase: Phase,
@@ -25,11 +88,17 @@ pub struct CoreSnapshot {
     pub model: String,
     pub last_error: Option<String>,
     pub last_transcript: Option<String>,
-    /// Uncommitted live text from the current take, when the core reports it.
+    /// Uncommitted live text from the current take, when the host adapter has
+    /// a live update for it (T24: carried through `CoreUpdate::Partial`).
     pub partial: Option<String>,
-    /// Live voice-level bands for the overlay's display; empty when the core
-    /// has not reported any (the T21 placeholder draws a static marker).
+    /// Live 0..1 voice bands (T24: carried through `CoreUpdate::Level`).
     pub level: Vec<f32>,
+    /// The last take's insertion result (`committed` / `copied` / `nothing`).
+    pub last_outcome: Option<InsertOutcome>,
+    /// Whether the core has a finalised failed take available for retry.
+    pub retry_available: bool,
+    /// Players currently held by the media pause ticket.
+    pub held_players: Vec<HeldPlayer>,
 }
 
 impl Default for CoreSnapshot {
@@ -42,14 +111,16 @@ impl Default for CoreSnapshot {
             last_transcript: None,
             partial: None,
             level: Vec::new(),
+            last_outcome: None,
+            retry_available: false,
+            held_players: Vec::new(),
         }
     }
 }
 
 impl CoreSnapshot {
     /// Whether the core is in an active take (preparing, recording or
-    /// transcribing). The overlay is shown for exactly these phases in T21;
-    /// T24 expands the state language.
+    /// transcribing).
     pub fn is_active(&self) -> bool {
         matches!(
             self.phase,
@@ -57,9 +128,9 @@ impl CoreSnapshot {
         )
     }
 
-    /// The bounded plain-text detail for the tray tooltip and placeholder
-    /// status: the last transcript, else the last error, else a quiet default.
-    /// Never a window title or a key.
+    /// The bounded plain-text detail for the tray tooltip: the last
+    /// transcript, else the last error, else a quiet default. Never a window
+    /// title or a key.
     pub fn detail(&self) -> &str {
         if let Some(text) = self
             .last_transcript
@@ -74,10 +145,10 @@ impl CoreSnapshot {
         "No transcript yet"
     }
 
-    /// Whether two snapshots differ in something the T21 surfaces show.
+    /// Whether two snapshots differ in something the app surfaces show.
     /// Elapsed time advances on every read while a take is active and is
     /// deliberately ignored here so the pump does not repaint the tray every
-    /// 40 ms for a clock the placeholder surfaces do not draw.
+    /// 40 ms for a clock the surfaces do not draw.
     pub fn visible_change(&self, next: &Self) -> bool {
         self.phase != next.phase
             || self.model != next.model
@@ -85,6 +156,9 @@ impl CoreSnapshot {
             || self.last_transcript != next.last_transcript
             || self.partial != next.partial
             || self.level != next.level
+            || self.last_outcome != next.last_outcome
+            || self.retry_available != next.retry_available
+            || self.held_players != next.held_players
     }
 }
 
@@ -95,6 +169,10 @@ pub enum CoreCommand {
     Start,
     Stop,
     Toggle,
+    /// T26: retry the newest failed take.
+    RetryLast,
+    /// T27: release the media players held by the take.
+    MediaResume,
 }
 
 /// A host-level request relayed by the core door: a second normal launch
@@ -106,13 +184,59 @@ pub enum HostRequest {
     Quit,
 }
 
-/// A live update from the core between snapshots (partial text, level
-/// bands). The production adapter may leave these empty when the core folds
-/// the same values into its snapshot.
+/// One 80 ms voice frame for the overlay's thirteen-band display.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LevelFrame {
+    pub level: f32,
+    pub bands: [f32; BANDS],
+}
+
+impl Default for LevelFrame {
+    fn default() -> Self {
+        Self {
+            level: 0.0,
+            bands: [0.0; BANDS],
+        }
+    }
+}
+
+impl LevelFrame {
+    pub fn is_silent(&self) -> bool {
+        self.level <= f32::EPSILON && self.bands.iter().all(|band| *band <= f32::EPSILON)
+    }
+}
+
+/// The session's finish callbacks as they reach the overlay. `Delivered`
+/// means text was produced; the host decides between Done and Copied from the
+/// snapshot's `last_outcome` when the phase returns to idle.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FinishOutcome {
+    Delivered,
+    NoSpeech,
+    Error { message: String },
+}
+
+/// The result of a UI settings write: the core's note/error plus the refreshed
+/// settings snapshot when the change was accepted.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SettingsApplyResult {
+    pub ok: bool,
+    pub error: Option<String>,
+    pub note: Option<String>,
+    pub snapshot: Option<SettingsSnapshot>,
+}
+
+/// A live update from the core between snapshots: partial text, voice level,
+/// finish outcomes, and settings refreshes/results.
 #[derive(Clone, Debug, PartialEq)]
 pub enum CoreUpdate {
     Partial(Option<String>),
-    Level(Vec<f32>),
+    Level(LevelFrame),
+    Outcome(FinishOutcome),
+    /// Settings changed elsewhere (CLI/door `settings_set`): a fresh snapshot.
+    SettingsUpdated(SettingsSnapshot),
+    /// Result of [`CoreBackend::set_settings`].
+    SettingsApplied(SettingsApplyResult),
 }
 
 /// The one interface the GPUI host has to the headless core.
@@ -126,7 +250,8 @@ pub trait CoreBackend: Send + Sync + 'static {
     /// Drain the host requests relayed by the door since the last poll.
     fn take_host_requests(&self) -> Vec<HostRequest>;
 
-    /// Drain live updates (partial text, levels) since the last poll.
+    /// Drain live updates (partial text, levels, outcomes, settings) since
+    /// the last poll.
     fn take_updates(&self) -> Vec<CoreUpdate> {
         Vec::new()
     }
@@ -135,4 +260,34 @@ pub trait CoreBackend: Send + Sync + 'static {
     /// instance lock. Called once on the explicit-quit path; blocking until
     /// that cleanup completes is expected.
     fn shutdown(&self);
+
+    /// Latest cached settings snapshot, if the backend has one. The production
+    /// adapter seeds this from `PreparedCore` and refreshes it from door
+    /// `Settings` events and accepted UI writes.
+    fn settings_snapshot(&self) -> Option<SettingsSnapshot> {
+        None
+    }
+
+    /// Queue a settings change off the foreground thread. The result arrives
+    /// as [`CoreUpdate::SettingsApplied`]; rejected values leave the running
+    /// settings and file untouched.
+    fn set_settings(&self, _changes: BTreeMap<String, String>) {}
+
+    /// The shared history document the controller and session effects write,
+    /// for the T25 History view. Reading or mutating it is the caller's lock.
+    fn history(&self) -> Option<Arc<Mutex<History>>> {
+        None
+    }
+
+    /// Queue the T26 retry-last action. Returns false when the backend could
+    /// not accept the request (for example, a shutting-down core).
+    fn retry_last(&self) -> bool {
+        false
+    }
+
+    /// Queue the T27 media-resume action. Returns false when the backend could
+    /// not accept the request.
+    fn resume_media(&self) -> bool {
+        false
+    }
 }

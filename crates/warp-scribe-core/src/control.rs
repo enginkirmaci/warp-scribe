@@ -30,6 +30,7 @@ use std::collections::BTreeMap;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use thiserror::Error;
 use tokio::sync::{mpsc, watch};
@@ -39,15 +40,19 @@ use crate::history::History;
 use crate::import::{self, ImportOptions, ImportOutcome};
 use crate::inject::DictationVerb;
 use crate::instance::InstanceLock;
+use crate::media::{self, Media};
+use crate::notify;
 use crate::paths::{Env, Paths};
+use crate::recovery::{self, RetryAction, RetryResult};
 use crate::session::{Phase, Pump, SessionControl, SessionError, Snapshot as SessionSnapshot};
 use crate::settings::{self, Settings, SettingsSnapshot};
+use crate::tones::{self, Cue, TonePlayer};
 
 pub use crate::door::{
     Endpoint, HostEvent, HostRequest, LiveStatus, StatusSnapshot, endpoint, endpoint_in,
 };
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ControlConfig {
     /// The process environment snapshot (HOME/XDG/key env); tests pass a
     /// scratch one and never touch the real user tree.
@@ -60,6 +65,19 @@ pub struct ControlConfig {
     /// Explicitly allow replacing new settings with the old import; false is
     /// the first-use default and never overwrites an existing new file.
     pub confirm_import: bool,
+    /// Optional MPRIS player backend. `None` disables the media driver (safe
+    /// for fake-only tests/probes); production injects [`media::Mpris`].
+    pub media: Option<Arc<dyn media::Backend>>,
+    /// Verification delay after `Pause`; `None` uses [`media::PAUSE_VERIFY`].
+    pub media_verify: Option<Duration>,
+    /// Delay before a finished take gives paused media back; defaults to
+    /// [`media::MEDIA_RESUME_DELAY`] (2 s).
+    pub media_resume_delay: Duration,
+    /// Optional cue playback backend; `None` disables tones in the controller.
+    pub tones: Option<Arc<dyn tones::Playback>>,
+    /// Optional generic desktop notification backend; `None` disables the
+    /// controller's failure notification.
+    pub notifications: Option<Arc<dyn notify::Backend>>,
 }
 
 impl ControlConfig {
@@ -69,6 +87,11 @@ impl ControlConfig {
             host_events: None,
             live: LiveStatus::default(),
             confirm_import: false,
+            media: None,
+            media_verify: None,
+            media_resume_delay: media::MEDIA_RESUME_DELAY,
+            tones: None,
+            notifications: None,
         }
     }
 
@@ -89,6 +112,80 @@ impl ControlConfig {
     pub fn confirm_import(mut self) -> Self {
         self.confirm_import = true;
         self
+    }
+
+    /// Inject the MPRIS backend used by the controller's media driver.
+    pub fn with_media(mut self, backend: Arc<dyn media::Backend>) -> Self {
+        self.media = Some(backend);
+        self
+    }
+
+    /// Override the pause verification delay (tests use zero).
+    pub fn with_media_verify(mut self, delay: Duration) -> Self {
+        self.media_verify = Some(delay);
+        self
+    }
+
+    /// Override the media release delay (production is 2 s; tests use zero or
+    /// a short window).
+    pub fn with_media_resume_delay(mut self, delay: Duration) -> Self {
+        self.media_resume_delay = delay;
+        self
+    }
+
+    /// Inject the cue playback backend used by the controller.
+    pub fn with_tones(mut self, playback: Arc<dyn tones::Playback>) -> Self {
+        self.tones = Some(playback);
+        self
+    }
+
+    /// Inject the failure-notification backend.
+    pub fn with_notifications(mut self, backend: Arc<dyn notify::Backend>) -> Self {
+        self.notifications = Some(backend);
+        self
+    }
+
+    /// Enable the three production feedback backends at once: generic MPRIS
+    /// media control, `pw-play` cue playback and `notify-send` failure
+    /// notifications. This is the one-line helper an app's production wiring
+    /// uses; the constructor defaults stay backend-free so fake-only tests and
+    /// probes never touch a live session bus, audio server or notification
+    /// daemon.
+    pub fn with_production_backends(mut self) -> Self {
+        self.media = Some(Arc::new(media::Mpris::new()));
+        self.tones = Some(Arc::new(tones::SystemPlayback));
+        self.notifications = Some(Arc::new(notify::SystemNotifier::new()));
+        self
+    }
+
+    /// Process environment plus the production feedback backends.
+    pub fn production_from_process() -> Self {
+        Self::from_process().with_production_backends()
+    }
+}
+
+/// The production media, tone and notification backends collected from a
+/// [`ControlConfig`]. Keeping them in one in-crate value makes the app wiring
+/// minimal: `core_link` only passes the three standard backends, and the
+/// controller owns engage/release, cues and failure notifications.
+#[derive(Clone)]
+struct RuntimeBackends {
+    media: Option<Arc<dyn media::Backend>>,
+    media_verify: Duration,
+    media_resume_delay: Duration,
+    tones: Option<Arc<dyn tones::Playback>>,
+    notifications: Option<Arc<dyn notify::Backend>>,
+}
+
+impl RuntimeBackends {
+    fn from_config(config: &ControlConfig) -> Self {
+        Self {
+            media: config.media.clone(),
+            media_verify: config.media_verify.unwrap_or(media::PAUSE_VERIFY),
+            media_resume_delay: config.media_resume_delay,
+            tones: config.tones.clone(),
+            notifications: config.notifications.clone(),
+        }
     }
 }
 
@@ -215,7 +312,7 @@ where
     };
     let prepared = build_prepared(&config.env, &paths, config.confirm_import);
     let session = build(&prepared.settings, &prepared.paths, &prepared.env);
-    start_prepared_inner(session, prepared, config.host_events, config.live, lock)
+    start_prepared_inner(session, prepared, config, lock)
 }
 
 /// Start a core from a lock-first [`PreparedCore`]: takes over the instance
@@ -226,9 +323,27 @@ where
 /// called with confirmation.
 pub fn start_prepared<S>(
     session: S,
-    mut prepared: PreparedCore,
+    prepared: PreparedCore,
     host_events: Option<Sender<HostEvent>>,
     live: LiveStatus,
+) -> Result<CoreHandle, ControlError>
+where
+    S: SessionControl + Send + 'static,
+{
+    let mut config = ControlConfig::new(prepared.env.clone());
+    config.host_events = host_events;
+    config.live = live;
+    start_prepared_with_config(session, prepared, config)
+}
+
+/// Like [`start_prepared`], with a full [`ControlConfig`] so a production
+/// host can inject the MPRIS, tone and notification backends. The prepared
+/// core's carried instance lock is reused; the config's path/env fields are
+/// ignored because the prepared core already resolved them.
+pub fn start_prepared_with_config<S>(
+    session: S,
+    mut prepared: PreparedCore,
+    config: ControlConfig,
 ) -> Result<CoreHandle, ControlError>
 where
     S: SessionControl + Send + 'static,
@@ -238,14 +353,13 @@ where
             "the prepared core does not hold the instance lock; call prepare() first".to_string(),
         )
     })?;
-    start_prepared_inner(session, prepared, host_events, live, lock)
+    start_prepared_inner(session, prepared, config, lock)
 }
 
 fn start_prepared_inner<S>(
     session: S,
     prepared: PreparedCore,
-    host_events: Option<Sender<HostEvent>>,
-    live: LiveStatus,
+    config: ControlConfig,
     lock: InstanceLock,
 ) -> Result<CoreHandle, ControlError>
 where
@@ -261,6 +375,9 @@ where
         lock: _,
     } = prepared;
 
+    let runtime_backends = RuntimeBackends::from_config(&config);
+    let host_events = config.host_events;
+    let live = config.live;
     let initial = session.status();
     let cache = Arc::new(door::StatusCache::new(live, &initial));
     let host_queue = Arc::new(HostEventQueue::default());
@@ -304,6 +421,7 @@ where
                 shutdown_rx,
                 lock,
                 ready_tx,
+                runtime_backends,
             ));
         })
         .map_err(|error| ControlError::Startup(error.to_string()))?;
@@ -410,11 +528,44 @@ impl CoreHandle {
         self.enqueue(Command::Toggle)
     }
 
-    /// Enqueue a session command (`start`, `stop` or `toggle`). Other
-    /// commands are refused here; settings/open/quit go through the door or
+    /// Retry the newest failed recording (non-blocking; same serialized queue
+    /// as the door). Results are visible in the next status snapshot.
+    pub fn retry_last(&self) -> bool {
+        self.enqueue(Command::RetryLast)
+    }
+
+    /// Resume media held by the media driver immediately (non-blocking).
+    pub fn media_resume(&self) -> bool {
+        self.enqueue(Command::MediaResume)
+    }
+
+    /// Last completed stop outcome (`committed`/`copied`/`nothing`), if any.
+    pub fn last_outcome(&self) -> Option<String> {
+        self.snapshot().last_outcome
+    }
+
+    /// Whether a retryable failed WAV exists.
+    pub fn retry_available(&self) -> bool {
+        self.snapshot().retry_available
+    }
+
+    /// Players currently held by the media driver (identity + mode).
+    pub fn held_players(&self) -> Vec<door::HeldPlayerSummary> {
+        self.snapshot().held_players
+    }
+
+    /// Enqueue a controller command. Only session/feedback commands are
+    /// accepted here; settings/open/quit go through the door or
     /// [`CoreHandle::shutdown`].
     pub fn enqueue(&self, command: Command) -> bool {
-        if !matches!(command, Command::Start | Command::Stop | Command::Toggle) {
+        if !matches!(
+            command,
+            Command::Start
+                | Command::Stop
+                | Command::Toggle
+                | Command::RetryLast
+                | Command::MediaResume
+        ) {
             return false;
         }
         let (reply, reply_rx) = tokio::sync::oneshot::channel();
@@ -525,6 +676,7 @@ async fn core_thread_main<S: SessionControl>(
     shutdown_rx: watch::Receiver<bool>,
     lock: InstanceLock,
     ready_tx: std::sync::mpsc::Sender<Result<u16, ControlError>>,
+    backends: RuntimeBackends,
 ) {
     let listener = match tokio::net::TcpListener::bind(("127.0.0.1", 0)).await {
         Ok(listener) => listener,
@@ -545,6 +697,7 @@ async fn core_thread_main<S: SessionControl>(
         let _ = ready_tx.send(Err(ControlError::Publish(error.to_string())));
         return;
     }
+    let controller_commands = command_tx.clone();
     let state = DoorState {
         token: token.clone(),
         cache: cache.clone(),
@@ -552,9 +705,15 @@ async fn core_thread_main<S: SessionControl>(
         active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
     };
     let listener_task = door::spawn_accept_loop(listener, state);
-    let _ = ready_tx.send(Ok(port));
 
-    let controller = Controller {
+    let media = backends.media.as_ref().map(|backend| {
+        Media::with_backend_and_verify(&settings, &paths, backend.clone(), backends.media_verify)
+    });
+    let tones = backends
+        .tones
+        .as_ref()
+        .map(|playback| TonePlayer::new(&paths, settings.tones, playback.clone()));
+    let mut controller = Controller {
         env,
         paths,
         settings,
@@ -567,7 +726,20 @@ async fn core_thread_main<S: SessionControl>(
         port,
         token,
         last_status: None,
+        media,
+        media_engaged: false,
+        media_resume_delay: backends.media_resume_delay,
+        tones,
+        notifications: backends.notifications,
+        commands: controller_commands,
+        retry_available: false,
+        last_notified_failure: None,
     };
+    // Release a crash ticket, prune old recordings and compute the retry
+    // flag/held-player summaries before publishing ready to the host.
+    controller.startup_feedback().await;
+    let _ = controller.refresh_status();
+    let _ = ready_tx.send(Ok(port));
     controller.run(listener_task, command_rx, shutdown_rx).await;
 }
 
@@ -584,6 +756,14 @@ struct Controller<S: SessionControl> {
     port: u16,
     token: String,
     last_status: Option<StatusSnapshot>,
+    media: Option<Media>,
+    media_engaged: bool,
+    media_resume_delay: Duration,
+    tones: Option<TonePlayer>,
+    notifications: Option<Arc<dyn notify::Backend>>,
+    commands: mpsc::Sender<DoorCommand>,
+    retry_available: bool,
+    last_notified_failure: Option<String>,
 }
 
 impl<S: SessionControl> Controller<S> {
@@ -593,20 +773,24 @@ impl<S: SessionControl> Controller<S> {
         mut command_rx: mpsc::Receiver<DoorCommand>,
         mut shutdown_rx: watch::Receiver<bool>,
     ) {
-        let _ = self.refresh_status();
         let mut quit_requested = false;
+        let mut media_tick = tokio::time::interval(Duration::from_millis(200));
+        media_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        media_tick.tick().await;
         loop {
             let recording = self.session.phase() == Phase::Recording;
             enum Event {
                 Command(Option<DoorCommand>),
                 Pump(Result<Pump, SessionError>),
                 Shutdown,
+                MediaTick,
             }
             let event = tokio::select! {
                 biased;
                 _ = shutdown_rx.changed() => Event::Shutdown,
                 incoming = command_rx.recv() => Event::Command(incoming),
                 result = self.session.pump(), if recording => Event::Pump(result),
+                _ = media_tick.tick(), if self.media.is_some() => Event::MediaTick,
             };
             match event {
                 Event::Shutdown => break,
@@ -630,22 +814,36 @@ impl<S: SessionControl> Controller<S> {
                         break;
                     }
                 }
-                Event::Pump(Ok(_)) => {
+                Event::Pump(Ok(Pump::Finished)) => {
+                    // Natural clean source end: the session already stopped,
+                    // deleted/kept its WAV and entered Idle.
+                    self.finish_take_feedback(true).await;
+                    let _ = self.refresh_status();
+                }
+                Event::Pump(Ok(Pump::Continue)) => {
                     let _ = self.refresh_status();
                 }
                 Event::Pump(Err(error)) => {
                     tracing::warn!("dictation stopped: {error}");
+                    self.on_failure_feedback(&error.to_string()).await;
+                }
+                Event::MediaTick => {
+                    self.refresh_media_summaries().await;
                     let _ = self.refresh_status();
                 }
             }
         }
 
-        // Explicit quit already stopped capture, unpublished the endpoint and
-        // released the lock before replying. A host-side shutdown (or a drop)
-        // still needs that cleanup here.
+        // Explicit quit already stopped capture, released media, unpublished
+        // the endpoint and released the lock before replying. A host-side
+        // shutdown (or a drop) still needs that cleanup here.
         if self.lock.is_some() {
             let _ = self.session.stop().await;
         }
+        if let Some(media) = self.media.clone() {
+            let _ = media.release(None).await;
+        }
+        self.prune_recordings();
         listener_task.abort();
         let _ = listener_task.await;
         door::unpublish_endpoint_in(&self.paths.config_dir, self.port, &self.token);
@@ -661,9 +859,126 @@ impl<S: SessionControl> Controller<S> {
         }
     }
 
+    async fn startup_feedback(&mut self) {
+        if let Some(media) = self.media.clone() {
+            // Recovery is cleanup and runs even when pause_media is false.
+            let _ = media.recover().await;
+            self.media_engaged = media.engaged();
+        }
+        self.prune_recordings();
+        self.refresh_media_summaries().await;
+    }
+
+    fn prune_recordings(&mut self) {
+        if let Err(error) = recovery::prune_now(&self.paths.recordings_dir) {
+            tracing::warn!("could not prune recordings: {error}");
+        }
+    }
+
+    fn update_retry_available(&mut self) {
+        self.retry_available = recovery::retry_available(&self.paths.recordings_dir);
+        self.cache.set_retry_available(self.retry_available);
+    }
+
+    async fn refresh_media_summaries(&mut self) {
+        let summaries = match &self.media {
+            Some(media) => media.summaries().await,
+            None => Vec::new(),
+        };
+        self.cache.set_held_players(summaries);
+    }
+
+    async fn play_cue(&self, cue: Cue) {
+        if let Some(tones) = &self.tones {
+            tones.play_quiet(cue).await;
+        }
+    }
+
+    fn schedule_media_release(&mut self) {
+        if self.media_engaged {
+            if let Some(media) = &self.media {
+                media.release_after(self.media_resume_delay);
+            }
+            self.media_engaged = false;
+        }
+    }
+
+    async fn finish_take_feedback(&mut self, play_stop: bool) {
+        if play_stop {
+            self.play_cue(Cue::Stop).await;
+        }
+        self.schedule_media_release();
+        self.prune_recordings();
+        self.last_notified_failure = None;
+        self.refresh_media_summaries().await;
+    }
+
+    async fn on_failure_feedback(&mut self, message: &str) {
+        self.play_cue(Cue::Error).await;
+        self.schedule_media_release();
+        self.prune_recordings();
+        self.refresh_media_summaries().await;
+        let status = self.refresh_status();
+        self.maybe_notify_failure(message, &status);
+    }
+
+    fn maybe_notify_failure(&mut self, message: &str, status: &StatusSnapshot) {
+        let Some(backend) = self.notifications.clone() else {
+            return;
+        };
+        let key = match &status.spool {
+            Some(spool) => format!("spool:{spool}"),
+            None => format!("error:{}", message),
+        };
+        if self.last_notified_failure.as_deref() == Some(key.as_str()) {
+            return;
+        }
+        self.last_notified_failure = Some(key);
+        let commands = self.commands.clone();
+        let message = message.to_string();
+        tokio::spawn(async move {
+            let supported = backend.actions_supported().await;
+            let request = notify::Request::failure(&message, supported);
+            match backend.notify(&request).await {
+                Ok(notify::Outcome::Action(id)) if id == notify::RETRY_ACTION_ID => {
+                    let (reply, reply_rx) = tokio::sync::oneshot::channel();
+                    let (finished, finished_rx) = tokio::sync::oneshot::channel();
+                    let sent = commands
+                        .try_send(DoorCommand {
+                            command: Command::RetryLast,
+                            settings: None,
+                            reply,
+                            finished: finished_rx,
+                        })
+                        .is_ok();
+                    drop(reply_rx);
+                    drop(finished);
+                    if !sent {
+                        tracing::warn!("failure notification Retry action could not be queued");
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => tracing::warn!("failure notification skipped: {error}"),
+            }
+        });
+    }
+
     fn refresh_status(&mut self) -> StatusSnapshot {
         let snapshot = self.session.status();
         self.cache.update(&snapshot);
+        if !matches!(
+            snapshot.phase,
+            Phase::Connecting | Phase::Recording | Phase::Finalising
+        ) {
+            self.update_retry_available();
+        } else {
+            self.cache.set_retry_available(self.retry_available);
+        }
+        self.cache.set_last_outcome(
+            self.session
+                .last_outcome()
+                .map(|outcome| outcome.as_str().to_string()),
+        );
         let status = self.cache.snapshot();
         let changed = self
             .last_status
@@ -717,27 +1032,143 @@ impl<S: SessionControl> Controller<S> {
             Command::Quit => self.cmd_quit().await,
             Command::SettingsGet => door::Response::settings(self.settings_snapshot(), None),
             Command::SettingsSet => self.cmd_settings_set(settings.unwrap_or_default()).await,
+            Command::RetryLast => self.cmd_retry_last().await,
+            Command::MediaResume => self.cmd_media_resume().await,
         }
     }
 
     async fn cmd_start(&mut self, verb: DictationVerb) -> door::Response {
+        let phase = self.session.phase();
+        let starting = matches!(phase, Phase::Idle | Phase::Error);
+        if starting {
+            self.last_notified_failure = None;
+            // Pause media and wait (bounded) for the pause confirmation before
+            // capture starts, so the first words are not garbled.
+            if let Some(media) = self.media.clone() {
+                media.engage_and_wait(media::ENGAGE_WAIT).await;
+                self.media_engaged = media.engaged();
+                self.refresh_media_summaries().await;
+            }
+        }
         match self.session.start(verb).await {
-            Ok(()) => door::Response::ok(self.refresh_status()),
+            Ok(()) => {
+                if starting {
+                    self.play_cue(Cue::Start).await;
+                }
+                door::Response::ok(self.refresh_status())
+            }
             Err(error) => {
-                let _ = self.refresh_status();
+                let benign = matches!(error, SessionError::Busy | SessionError::NotStarted);
+                if starting && !benign {
+                    self.play_cue(Cue::Error).await;
+                    self.schedule_media_release();
+                    self.prune_recordings();
+                    self.refresh_media_summaries().await;
+                    let status = self.refresh_status();
+                    self.maybe_notify_failure(&error.to_string(), &status);
+                } else if starting {
+                    self.schedule_media_release();
+                    let _ = self.refresh_status();
+                } else {
+                    let _ = self.refresh_status();
+                }
                 door::Response::error(error.to_string())
             }
         }
     }
 
     async fn cmd_stop(&mut self) -> door::Response {
+        let phase = self.session.phase();
+        let active = matches!(
+            phase,
+            Phase::Connecting | Phase::Recording | Phase::Finalising
+        );
         match self.session.stop().await {
-            Ok(_) => door::Response::ok(self.refresh_status()),
+            Ok(_) => {
+                if active {
+                    self.play_cue(Cue::Stop).await;
+                    self.schedule_media_release();
+                    self.prune_recordings();
+                    self.last_notified_failure = None;
+                    self.refresh_media_summaries().await;
+                }
+                door::Response::ok(self.refresh_status())
+            }
             Err(error) => {
+                if active {
+                    self.play_cue(Cue::Error).await;
+                    self.schedule_media_release();
+                    self.prune_recordings();
+                    self.refresh_media_summaries().await;
+                    let status = self.refresh_status();
+                    self.maybe_notify_failure(&error.to_string(), &status);
+                }
                 let _ = self.refresh_status();
                 door::Response::error(error.to_string())
             }
         }
+    }
+
+    async fn cmd_retry_last(&mut self) -> door::Response {
+        if matches!(
+            self.session.phase(),
+            Phase::Connecting | Phase::Recording | Phase::Finalising
+        ) {
+            return door::Response::error("stop the current dictation before retrying a recording");
+        }
+        let result = self.session.retry_last().await;
+        if !result.text.trim().is_empty() {
+            self.record_retry_history(&result);
+        }
+        self.prune_recordings();
+        let status = self.refresh_status();
+        if result.action == RetryAction::Failed {
+            return door::Response::error(result.error.clone().unwrap_or_else(|| result.line()));
+        }
+        door::Response::ok(status).with_note(result.line())
+    }
+
+    fn record_retry_history(&self, result: &RetryResult) {
+        let now = crate::history::now_ms();
+        let model = result
+            .model
+            .clone()
+            .unwrap_or_else(|| self.settings.model.clone());
+        let entry = crate::history::Entry::finished(
+            model,
+            self.settings.language.clone(),
+            result.text.clone(),
+            result.duration,
+            now,
+        )
+        .recovered(recovery::RETRY_SOURCE);
+        let mut history = self
+            .history
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Err(error) = history.append_with(
+            entry,
+            self.settings.history_retention_days,
+            self.settings.history_retention_entries,
+            now,
+        ) {
+            tracing::warn!("could not write recovered history: {error}");
+        }
+    }
+
+    async fn cmd_media_resume(&mut self) -> door::Response {
+        let released = match &self.media {
+            Some(media) => media.release(None).await,
+            None => false,
+        };
+        self.media_engaged = false;
+        self.refresh_media_summaries().await;
+        let status = self.refresh_status();
+        door::Response::ok(status).with_note(if released {
+            "media resumed"
+        } else {
+            "no media is being held"
+        })
     }
 
     fn cmd_open(&mut self) -> door::Response {
@@ -749,6 +1180,14 @@ impl<S: SessionControl> Controller<S> {
 
     async fn cmd_quit(&mut self) -> door::Response {
         let stop_error = self.session.stop().await.err();
+        // Explicit app quit gives paused media back immediately and retires
+        // any crash ticket (even when pause_media is off).
+        if let Some(media) = self.media.clone() {
+            let _ = media.release(None).await;
+        }
+        self.media_engaged = false;
+        self.prune_recordings();
+        self.refresh_media_summaries().await;
         let status = self.refresh_status();
         // Make the quit visible before the reply: a client that just received
         // ok can rely on capture stopped, endpoint retired and lock released.
@@ -791,6 +1230,12 @@ impl<S: SessionControl> Controller<S> {
                     // max_session, router inject/hold/preedit/clipboard and
                     // effects history model/language/retention).
                     self.session.apply_settings(&self.settings);
+                    if let Some(media) = &mut self.media {
+                        media.set_enabled(self.settings.pause_media);
+                    }
+                    if let Some(tones) = &mut self.tones {
+                        tones.set_enabled(self.settings.tones);
+                    }
                     let _ = self.refresh_status();
                     "saved and applied"
                 };
@@ -812,6 +1257,9 @@ fn status_changed(previous: &StatusSnapshot, current: &StatusSnapshot) -> bool {
         || previous.last_transcript != current.last_transcript
         || previous.spool != current.spool
         || previous.live != current.live
+        || previous.last_outcome != current.last_outcome
+        || previous.retry_available != current.retry_available
+        || previous.held_players != current.held_players
 }
 
 /// Convenience for a test or headless tool: start a core around a session with

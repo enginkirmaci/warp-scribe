@@ -7,7 +7,9 @@
 
 pub mod addon_install;
 pub mod audio;
+pub mod autostart;
 pub mod control;
+pub mod doctor;
 pub mod door;
 pub mod fcitx;
 pub mod history;
@@ -15,12 +17,19 @@ pub mod import;
 pub mod inject;
 pub mod instance;
 pub mod key;
+pub mod media;
+pub mod notify;
+pub mod onboarding;
 pub mod paste_fallback;
 pub mod paths;
 pub mod provider;
+pub mod recovery;
 pub mod session;
 pub mod settings;
+pub mod snippet;
 pub mod spool;
+pub mod tones;
+pub mod transcribe;
 pub mod usage;
 
 /// The family support line:

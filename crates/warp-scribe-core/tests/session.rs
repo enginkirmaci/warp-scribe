@@ -17,12 +17,16 @@ use tokio::sync::mpsc;
 use warp_scribe_core::audio::{AudioError, AudioFuture, PwRecord, SoundSource};
 use warp_scribe_core::inject::{DictationVerb, InjectError, StartOutcome, StopOutcome};
 use warp_scribe_core::paths::Paths;
-use warp_scribe_core::provider::{ProviderError, ServerError, TranscriptEvent};
+use warp_scribe_core::provider::{
+    BatchError, BatchTranscript, ProviderError, ServerError, TranscriptEvent,
+};
+use warp_scribe_core::recovery::RetryAction;
 use warp_scribe_core::session::{
     Connector, Phase, Pump, PwRecordFactory, RealtimeConnector, Session, SessionConfig,
     SessionEffects, SessionError, SessionInjector, Snapshot, SourceFactory, Transcriber,
 };
 use warp_scribe_core::settings::{ClipboardMode, InjectMode, Settings};
+use warp_scribe_core::spool::Spool;
 
 type Chunk = Result<Option<Vec<i16>>, AudioError>;
 type Event = Result<TranscriptEvent, ProviderError>;
@@ -132,6 +136,7 @@ impl Connector for FakeConnector {
         }
         self.client
             .take()
+            .or_else(|| self.reconnect_clients.pop_front())
             .ok_or_else(|| ProviderError::Connect("the fake connector was used twice".to_string()))
     }
 
@@ -157,6 +162,17 @@ impl Connector for FakeConnector {
     fn apply_settings(&mut self, settings: &Settings) {
         self.applied.lock().unwrap().push(settings.clone());
     }
+
+    async fn transcribe_batch(
+        &mut self,
+        _file_name: &str,
+        _wav: &[u8],
+    ) -> Result<BatchTranscript, BatchError> {
+        Ok(BatchTranscript {
+            text: "retry metni".to_string(),
+            model: "scribe_v3".to_string(),
+        })
+    }
 }
 
 #[derive(Clone, Default)]
@@ -164,6 +180,10 @@ struct FakeInjector {
     calls: Arc<Mutex<Vec<String>>>,
     fail_commit: bool,
     applied: Arc<Mutex<Vec<Settings>>>,
+    deliveries: Arc<Mutex<Vec<String>>>,
+    stop_outcome: Arc<Mutex<Option<StopOutcome>>>,
+    delivery: Arc<Mutex<Option<StopOutcome>>>,
+    delivery_fails: bool,
 }
 
 impl FakeInjector {
@@ -193,7 +213,11 @@ impl SessionInjector for FakeInjector {
 
     async fn stop(&mut self) -> Result<StopOutcome, InjectError> {
         self.calls.lock().unwrap().push("stop".to_string());
-        Ok(StopOutcome::Committed)
+        Ok(self
+            .stop_outcome
+            .lock()
+            .unwrap()
+            .unwrap_or(StopOutcome::Committed))
     }
 
     async fn cancel(&mut self) {
@@ -207,6 +231,18 @@ impl SessionInjector for FakeInjector {
 
     fn apply_settings(&mut self, settings: &Settings) {
         self.applied.lock().unwrap().push(settings.clone());
+    }
+
+    async fn deliver_recovered(&mut self, text: &str) -> Result<StopOutcome, InjectError> {
+        self.deliveries.lock().unwrap().push(text.to_string());
+        if self.delivery_fails {
+            return Err(InjectError::Paste("no clipboard owner".to_string()));
+        }
+        Ok(self
+            .delivery
+            .lock()
+            .unwrap()
+            .unwrap_or(StopOutcome::Committed))
     }
 }
 
@@ -309,6 +345,7 @@ struct Options {
     reconnect_clients: usize,
     drain_hang: bool,
     fail_commit: bool,
+    delivery_fails: bool,
     drained: Vec<String>,
     drain_timeout: Duration,
 }
@@ -326,6 +363,7 @@ impl Default for Options {
             reconnect_clients: 1,
             drain_hang: false,
             fail_commit: false,
+            delivery_fails: false,
             drained: Vec::new(),
             drain_timeout: Duration::from_secs(4),
         }
@@ -360,6 +398,7 @@ fn harness(options: Options) -> Harness {
     let keyterms = Arc::new(Mutex::new(Vec::new()));
     let injector = FakeInjector {
         fail_commit: options.fail_commit,
+        delivery_fails: options.delivery_fails,
         ..FakeInjector::default()
     };
     let order = Arc::new(Mutex::new(Vec::new()));
@@ -1135,6 +1174,184 @@ async fn production_capture_and_connector_apply_settings_for_the_next_take() {
     assert_eq!(factory.max_session, Some(Duration::from_secs(600)));
     SourceFactory::apply_settings(&mut factory, &settings);
     assert_eq!(factory.max_session, Some(Duration::from_secs(123)));
+}
+
+#[tokio::test]
+async fn last_outcome_reports_copied_after_stop() {
+    let harness = harness(Options::default());
+    let injector = harness.injector.clone();
+    let events = harness.events.clone();
+    let chunks = harness.chunks.clone();
+    let mut session = harness.session;
+    assert_eq!(session.last_outcome(), None);
+    send_event(
+        &events,
+        TranscriptEvent::SessionStarted {
+            session_id: "s-1".to_string(),
+        },
+    );
+    session.start(DictationVerb::Toggle).await.unwrap();
+    push_chunk(&chunks, 1);
+    assert_eq!(session.pump().await.unwrap(), Pump::Continue);
+    send_event(&events, TranscriptEvent::Committed("merhaba".to_string()));
+    assert_eq!(session.pump().await.unwrap(), Pump::Continue);
+    *injector.stop_outcome.lock().unwrap() = Some(StopOutcome::Copied);
+    session.stop().await.unwrap();
+    assert_eq!(session.last_outcome(), Some(StopOutcome::Copied));
+    assert_eq!(session.status().phase, Phase::Idle);
+
+    // A subsequent start resets the outcome before its own attempt (this
+    // harness has only one source, so that attempt fails before connecting).
+    assert!(session.start(DictationVerb::Toggle).await.is_err());
+    assert_eq!(session.last_outcome(), None);
+}
+
+#[tokio::test]
+async fn last_outcome_reports_committed_after_stop() {
+    let harness = harness(Options::default());
+    let events = harness.events.clone();
+    let chunks = harness.chunks.clone();
+    let mut session = harness.session;
+    send_event(
+        &events,
+        TranscriptEvent::SessionStarted {
+            session_id: "s-1".to_string(),
+        },
+    );
+    session.start(DictationVerb::Toggle).await.unwrap();
+    push_chunk(&chunks, 1);
+    assert_eq!(session.pump().await.unwrap(), Pump::Continue);
+    send_event(&events, TranscriptEvent::Committed("merhaba".to_string()));
+    assert_eq!(session.pump().await.unwrap(), Pump::Continue);
+    session.stop().await.unwrap();
+    assert_eq!(session.last_outcome(), Some(StopOutcome::Committed));
+}
+
+#[tokio::test]
+async fn last_outcome_is_none_after_failure_and_cancel() {
+    let harness1 = harness(Options::default());
+    let events = harness1.events.clone();
+    let chunks = harness1.chunks.clone();
+    let mut session = harness1.session;
+    send_event(
+        &events,
+        TranscriptEvent::SessionStarted {
+            session_id: "s-1".to_string(),
+        },
+    );
+    session.start(DictationVerb::Toggle).await.unwrap();
+    push_chunk(&chunks, 1);
+    assert_eq!(session.pump().await.unwrap(), Pump::Continue);
+    events
+        .send(Err(ProviderError::Server(ServerError::new(
+            "quota_exceeded",
+        ))))
+        .unwrap();
+    assert!(session.pump().await.is_err());
+    assert_eq!(session.last_outcome(), None);
+    assert_eq!(session.phase(), Phase::Error);
+
+    let harness2 = harness(Options::default());
+    let events2 = harness2.events.clone();
+    let chunks2 = harness2.chunks.clone();
+    let mut session2 = harness2.session;
+    send_event(
+        &events2,
+        TranscriptEvent::SessionStarted {
+            session_id: "s-2".to_string(),
+        },
+    );
+    session2.start(DictationVerb::Toggle).await.unwrap();
+    push_chunk(&chunks2, 1);
+    assert_eq!(session2.pump().await.unwrap(), Pump::Continue);
+    session2.cancel().await;
+    assert_eq!(session2.last_outcome(), None);
+    assert_eq!(session2.phase(), Phase::Idle);
+}
+
+#[tokio::test]
+async fn retry_last_uses_the_connector_and_injector_seams_once() {
+    let harness = harness(Options::default());
+    let mut session = harness.session;
+    let recordings = harness._recordings.path().join("recordings");
+    std::fs::create_dir_all(&recordings).unwrap();
+    let mut spool = Spool::create(&recordings).unwrap();
+    spool.write(&chunk(4)).unwrap();
+    let take = spool.finish().unwrap();
+
+    let result = session.retry_last().await;
+    assert_eq!(result.action, RetryAction::Pasted);
+    assert_eq!(result.text, "retry metni");
+    assert_eq!(result.model.as_deref(), Some("scribe_v3"));
+    assert_eq!(result.take.as_deref(), Some(take.as_path()));
+    assert!(!take.exists(), "successful retry deletes the WAV");
+    assert_eq!(
+        std::fs::read_to_string(take.with_extension("txt")).unwrap(),
+        "retry metni
+"
+    );
+    assert_eq!(
+        *harness.injector.deliveries.lock().unwrap(),
+        vec!["retry metni"]
+    );
+    assert_eq!(session.last_outcome(), None);
+
+    let second = session.retry_last().await;
+    assert_eq!(second.action, RetryAction::NoTake);
+    assert_eq!(
+        harness.injector.deliveries.lock().unwrap().len(),
+        1,
+        "a second retry must not deliver again"
+    );
+}
+
+#[tokio::test]
+async fn retry_last_keeps_the_take_when_recovered_delivery_fails() {
+    let harness = harness(Options {
+        delivery_fails: true,
+        ..Options::default()
+    });
+    let mut session = harness.session;
+    let recordings = harness._recordings.path().join("recordings");
+    std::fs::create_dir_all(&recordings).unwrap();
+    let mut spool = Spool::create(&recordings).unwrap();
+    spool.write(&chunk(4)).unwrap();
+    let take = spool.finish().unwrap();
+
+    let failed = session.retry_last().await;
+    assert_eq!(failed.action, RetryAction::Failed);
+    assert!(take.exists());
+    assert!(take.with_extension("txt").exists());
+    assert!(
+        failed
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("the text is saved in")
+    );
+    let second = session.retry_last().await;
+    assert_eq!(second.action, RetryAction::NoTake);
+    assert_eq!(
+        harness.injector.deliveries.lock().unwrap().len(),
+        1,
+        "the finished marker prevents a second delivery attempt"
+    );
+}
+
+#[tokio::test]
+async fn retry_last_copies_when_direct_delivery_is_unavailable() {
+    let harness = harness(Options::default());
+    let mut session = harness.session;
+    *harness.injector.delivery.lock().unwrap() = Some(StopOutcome::Copied);
+    let recordings = harness._recordings.path().join("recordings");
+    std::fs::create_dir_all(&recordings).unwrap();
+    let mut spool = Spool::create(&recordings).unwrap();
+    spool.write(&chunk(4)).unwrap();
+    let take = spool.finish().unwrap();
+    let result = session.retry_last().await;
+    assert_eq!(result.action, RetryAction::Copied);
+    assert!(!take.exists());
+    assert_eq!(harness.injector.deliveries.lock().unwrap().len(), 1);
 }
 
 // ---------------------------------------------------------------------------
