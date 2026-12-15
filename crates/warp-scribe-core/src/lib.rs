@@ -15,6 +15,7 @@ pub mod key;
 pub mod paste_fallback;
 pub mod paths;
 pub mod provider;
+pub mod session;
 pub mod settings;
 pub mod spool;
 pub mod usage;

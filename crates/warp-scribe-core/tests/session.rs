@@ -1,0 +1,1322 @@
+//! T17: the dictation session state machine with a fake microphone, provider
+//! connector, injector and effects, plus a scripted process failure smoke
+//! test. No live API, microphone, fcitx5 or compositor is used.
+//!
+//! Ported from omarchy-scribe's `tests/session.rs` and `tests/session_failures.rs`
+//! (MIT; see NOTICE), adapted to the new provider/router/spool seams.
+
+use std::collections::VecDeque;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::sync::mpsc;
+
+use warp_scribe_core::audio::{AudioError, AudioFuture, PwRecord, SoundSource};
+use warp_scribe_core::inject::{DictationVerb, InjectError, StartOutcome, StopOutcome};
+use warp_scribe_core::paths::Paths;
+use warp_scribe_core::provider::{ProviderError, ServerError, TranscriptEvent};
+use warp_scribe_core::session::{
+    Connector, Phase, Pump, PwRecordFactory, RealtimeConnector, Session, SessionConfig,
+    SessionEffects, SessionError, SessionInjector, Snapshot, SourceFactory, Transcriber,
+};
+use warp_scribe_core::settings::Settings;
+
+type Chunk = Result<Option<Vec<i16>>, AudioError>;
+type Event = Result<TranscriptEvent, ProviderError>;
+
+struct ChannelSource {
+    chunks: mpsc::UnboundedReceiver<Chunk>,
+}
+
+impl SoundSource for ChannelSource {
+    fn next_chunk<'a>(&'a mut self) -> AudioFuture<'a, Result<Option<Vec<i16>>, AudioError>> {
+        Box::pin(async move {
+            match self.chunks.recv().await {
+                Some(chunk) => chunk,
+                None => Ok(None),
+            }
+        })
+    }
+
+    fn stop<'a>(&'a mut self) -> AudioFuture<'a, ()> {
+        Box::pin(async move {})
+    }
+}
+
+struct ChannelFactory {
+    source: Option<ChannelSource>,
+    open_error: Option<AudioError>,
+    order: Arc<Mutex<Vec<String>>>,
+}
+
+impl SourceFactory for ChannelFactory {
+    type Source = ChannelSource;
+
+    fn open(&mut self) -> Result<Self::Source, AudioError> {
+        self.order.lock().unwrap().push("open".to_string());
+        if let Some(error) = &self.open_error {
+            return Err(error.clone());
+        }
+        self.source.take().ok_or(AudioError::Missing)
+    }
+}
+
+struct FakeClient {
+    events: mpsc::UnboundedReceiver<Event>,
+    sent: Arc<Mutex<Vec<Vec<i16>>>>,
+    keyterms: Arc<Mutex<Vec<Vec<String>>>>,
+    drained: Vec<String>,
+    drain_hang: bool,
+    drain_started: Option<mpsc::UnboundedSender<()>>,
+}
+
+impl Transcriber for FakeClient {
+    async fn send_audio(&mut self, samples: &[i16]) -> Result<(), ProviderError> {
+        self.sent.lock().unwrap().push(samples.to_vec());
+        Ok(())
+    }
+
+    async fn next_event(&mut self) -> Result<Option<TranscriptEvent>, ProviderError> {
+        match self.events.recv().await {
+            Some(Ok(event)) => Ok(Some(event)),
+            Some(Err(error)) => Err(error),
+            None => Ok(None),
+        }
+    }
+
+    async fn stop_and_drain(&mut self) -> Result<Vec<String>, ProviderError> {
+        if let Some(started) = &self.drain_started {
+            let _ = started.send(());
+        }
+        if self.drain_hang {
+            std::future::pending::<()>().await;
+        }
+        Ok(std::mem::take(&mut self.drained))
+    }
+
+    async fn update_keyterms(&mut self, keyterms: &[String]) -> Result<(), ProviderError> {
+        self.keyterms.lock().unwrap().push(keyterms.to_vec());
+        Ok(())
+    }
+
+    async fn close(&mut self) {}
+}
+
+struct FakeConnector {
+    client: Option<FakeClient>,
+    reconnect_clients: VecDeque<FakeClient>,
+    reconnects: Arc<Mutex<Vec<Option<String>>>>,
+    delay: Duration,
+    reconnect_delay: Duration,
+    fail: bool,
+    reconnect_fail: bool,
+    reconnect_started: Option<mpsc::UnboundedSender<()>>,
+}
+
+impl Connector for FakeConnector {
+    type Client = FakeClient;
+
+    async fn connect(&mut self) -> Result<Self::Client, ProviderError> {
+        tokio::time::sleep(self.delay).await;
+        if self.fail {
+            return Err(ProviderError::Connect("no network".to_string()));
+        }
+        self.client
+            .take()
+            .ok_or_else(|| ProviderError::Connect("the fake connector was used twice".to_string()))
+    }
+
+    async fn reconnect(
+        &mut self,
+        previous_text: Option<String>,
+    ) -> Result<Self::Client, ProviderError> {
+        self.reconnects.lock().unwrap().push(previous_text);
+        if let Some(started) = &self.reconnect_started {
+            let _ = started.send(());
+        }
+        tokio::time::sleep(self.reconnect_delay).await;
+        if self.reconnect_fail {
+            return Err(ProviderError::Connect(
+                "the fake connector does not reconnect".to_string(),
+            ));
+        }
+        self.reconnect_clients
+            .pop_front()
+            .ok_or_else(|| ProviderError::Connect("no reconnect client".to_string()))
+    }
+}
+
+#[derive(Clone, Default)]
+struct FakeInjector {
+    calls: Arc<Mutex<Vec<String>>>,
+    fail_commit: bool,
+}
+
+impl FakeInjector {
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl SessionInjector for FakeInjector {
+    async fn start(&mut self, verb: DictationVerb) -> Result<StartOutcome, InjectError> {
+        self.calls.lock().unwrap().push(format!("start:{verb:?}"));
+        Ok(StartOutcome::Live)
+    }
+
+    async fn partial(&mut self, text: &str) -> Result<(), InjectError> {
+        self.calls.lock().unwrap().push(format!("partial:{text}"));
+        Ok(())
+    }
+
+    async fn commit(&mut self, text: &str) -> Result<(), InjectError> {
+        self.calls.lock().unwrap().push(format!("commit:{text}"));
+        if self.fail_commit {
+            return Err(InjectError::FocusLost);
+        }
+        Ok(())
+    }
+
+    async fn stop(&mut self) -> Result<StopOutcome, InjectError> {
+        self.calls.lock().unwrap().push("stop".to_string());
+        Ok(StopOutcome::Committed)
+    }
+
+    async fn cancel(&mut self) {
+        self.calls.lock().unwrap().push("cancel".to_string());
+    }
+
+    async fn abort(&mut self) -> Result<(), InjectError> {
+        self.calls.lock().unwrap().push("abort".to_string());
+        Ok(())
+    }
+}
+
+#[derive(Clone, Default)]
+struct FakeEffects {
+    calls: Arc<Mutex<Vec<String>>>,
+    panels: Arc<Mutex<Vec<String>>>,
+    histories: Arc<Mutex<Vec<(String, u128)>>>,
+    /// The order of the calls that bracket the microphone, shared with the
+    /// source factory so one list shows "pause, open, listening".
+    order: Arc<Mutex<Vec<String>>>,
+}
+
+impl FakeEffects {
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+
+    fn panels(&self) -> Vec<String> {
+        self.panels.lock().unwrap().clone()
+    }
+
+    fn histories(&self) -> Vec<(String, u128)> {
+        self.histories.lock().unwrap().clone()
+    }
+}
+
+impl SessionEffects for FakeEffects {
+    async fn before_recording(&mut self) {
+        self.calls
+            .lock()
+            .unwrap()
+            .push("before_recording".to_string());
+        self.order
+            .lock()
+            .unwrap()
+            .push("before_recording".to_string());
+    }
+
+    async fn listening(&mut self) {
+        self.calls.lock().unwrap().push("listening".to_string());
+        self.order.lock().unwrap().push("listening".to_string());
+    }
+
+    async fn partial(&mut self, text: &str) {
+        self.calls.lock().unwrap().push(format!("partial:{text}"));
+    }
+
+    async fn transcribing(&mut self) {
+        self.calls.lock().unwrap().push("transcribing".to_string());
+    }
+
+    async fn done(&mut self) {
+        self.calls.lock().unwrap().push("done".to_string());
+    }
+
+    async fn history(&mut self, text: &str, duration: Duration) {
+        self.calls.lock().unwrap().push(format!("history:{text}"));
+        self.histories
+            .lock()
+            .unwrap()
+            .push((text.to_string(), duration.as_millis()));
+    }
+
+    async fn no_speech(&mut self) {
+        self.calls.lock().unwrap().push("no_speech".to_string());
+    }
+
+    async fn error(&mut self, message: &str) {
+        self.calls.lock().unwrap().push(format!("error:{message}"));
+    }
+
+    async fn heartbeat(&mut self) {
+        self.calls.lock().unwrap().push("heartbeat".to_string());
+    }
+
+    async fn panel(&mut self, snapshot: &Snapshot) {
+        self.panels.lock().unwrap().push(format!(
+            "{}:{:?}",
+            snapshot.phase.as_str(),
+            snapshot.last_transcript
+        ));
+    }
+}
+
+#[derive(Clone)]
+struct Options {
+    connect_delay: Duration,
+    reconnect_delay: Duration,
+    fail_connect: bool,
+    reconnect_fail: bool,
+    open_error: Option<AudioError>,
+    reconnect_context: bool,
+    heartbeat: Duration,
+    reconnect_clients: usize,
+    drain_hang: bool,
+    fail_commit: bool,
+    drained: Vec<String>,
+    drain_timeout: Duration,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            connect_delay: Duration::ZERO,
+            reconnect_delay: Duration::ZERO,
+            fail_connect: false,
+            reconnect_fail: false,
+            open_error: None,
+            reconnect_context: true,
+            heartbeat: Duration::from_secs(60),
+            reconnect_clients: 1,
+            drain_hang: false,
+            fail_commit: false,
+            drained: Vec::new(),
+            drain_timeout: Duration::from_secs(4),
+        }
+    }
+}
+
+struct Harness {
+    session: Session<ChannelFactory, FakeConnector, FakeInjector, FakeEffects>,
+    chunks: mpsc::UnboundedSender<Chunk>,
+    events: mpsc::UnboundedSender<Event>,
+    reconnect_events: Vec<mpsc::UnboundedSender<Event>>,
+    reconnects: Arc<Mutex<Vec<Option<String>>>>,
+    sent: Arc<Mutex<Vec<Vec<i16>>>>,
+    reconnect_sent: Vec<Arc<Mutex<Vec<Vec<i16>>>>>,
+    keyterms: Arc<Mutex<Vec<Vec<String>>>>,
+    reconnect_started: Option<mpsc::UnboundedReceiver<()>>,
+    drain_started: Option<mpsc::UnboundedReceiver<()>>,
+    injector: FakeInjector,
+    effects: FakeEffects,
+    order: Arc<Mutex<Vec<String>>>,
+    _recordings: tempfile::TempDir,
+}
+
+fn harness(options: Options) -> Harness {
+    let recordings = tempfile::TempDir::new().unwrap();
+    let (chunk_tx, chunk_rx) = mpsc::unbounded_channel();
+    let (event_tx, event_rx) = mpsc::unbounded_channel();
+    let reconnects = Arc::new(Mutex::new(Vec::new()));
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let keyterms = Arc::new(Mutex::new(Vec::new()));
+    let injector = FakeInjector {
+        fail_commit: options.fail_commit,
+        ..FakeInjector::default()
+    };
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let effects = FakeEffects {
+        order: order.clone(),
+        ..FakeEffects::default()
+    };
+    let (drain_tx, drain_rx) = if options.drain_hang {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
+    let client = FakeClient {
+        events: event_rx,
+        sent: sent.clone(),
+        keyterms: keyterms.clone(),
+        drained: options.drained,
+        drain_hang: options.drain_hang,
+        drain_started: drain_tx,
+    };
+    let source = ChannelSource { chunks: chunk_rx };
+
+    let (reconnect_started_tx, reconnect_started_rx) = mpsc::unbounded_channel();
+    let mut reconnect_clients = VecDeque::new();
+    let mut reconnect_events = Vec::new();
+    let mut reconnect_sent = Vec::new();
+    for _ in 0..options.reconnect_clients {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let client_sent = Arc::new(Mutex::new(Vec::new()));
+        reconnect_clients.push_back(FakeClient {
+            events: rx,
+            sent: client_sent.clone(),
+            keyterms: keyterms.clone(),
+            drained: Vec::new(),
+            drain_hang: false,
+            drain_started: None,
+        });
+        reconnect_events.push(tx);
+        reconnect_sent.push(client_sent);
+    }
+
+    let session = Session::new(
+        ChannelFactory {
+            source: Some(source),
+            open_error: options.open_error,
+            order: order.clone(),
+        },
+        FakeConnector {
+            client: Some(client),
+            reconnect_clients,
+            reconnects: reconnects.clone(),
+            delay: options.connect_delay,
+            reconnect_delay: options.reconnect_delay,
+            fail: options.fail_connect,
+            reconnect_fail: options.reconnect_fail,
+            reconnect_started: Some(reconnect_started_tx),
+        },
+        injector.clone(),
+        effects.clone(),
+        SessionConfig {
+            model: "scribe_v3_live".to_string(),
+            reconnect_context: options.reconnect_context,
+            recordings_dir: recordings.path().join("recordings"),
+            heartbeat: options.heartbeat,
+            drain_timeout: options.drain_timeout,
+        },
+    );
+
+    Harness {
+        session,
+        chunks: chunk_tx,
+        events: event_tx,
+        reconnect_events,
+        reconnects,
+        sent,
+        reconnect_sent,
+        keyterms,
+        reconnect_started: Some(reconnect_started_rx),
+        drain_started: drain_rx,
+        injector,
+        effects,
+        order,
+        _recordings: recordings,
+    }
+}
+
+fn chunk(first: i16) -> Vec<i16> {
+    let mut chunk = vec![0i16; 1_600];
+    chunk[0] = first;
+    chunk
+}
+
+fn started(harness: &Harness) {
+    harness
+        .events
+        .send(Ok(TranscriptEvent::SessionStarted {
+            session_id: "s-1".to_string(),
+        }))
+        .unwrap();
+}
+
+fn send_event(events: &mpsc::UnboundedSender<Event>, event: TranscriptEvent) {
+    events.send(Ok(event)).unwrap();
+}
+
+fn push_chunk(chunks: &mpsc::UnboundedSender<Chunk>, first: i16) {
+    chunks.send(Ok(Some(chunk(first)))).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// State-machine behaviour
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn the_media_is_stopped_before_the_microphone_opens() {
+    let harness = harness(Options::default());
+    started(&harness);
+
+    let mut session = harness.session;
+    session.start(DictationVerb::Toggle).await.unwrap();
+
+    assert_eq!(
+        harness.order.lock().unwrap().clone(),
+        vec!["before_recording", "open", "listening"],
+        "the pause must be confirmed before capture and before the card"
+    );
+}
+
+#[tokio::test]
+async fn pre_roll_is_capped_and_flushed_before_live_audio() {
+    let harness = harness(Options {
+        connect_delay: Duration::from_millis(30),
+        drained: vec!["son".to_string()],
+        ..Options::default()
+    });
+    for index in 0..25 {
+        push_chunk(&harness.chunks, index);
+    }
+    started(&harness);
+
+    let mut session = harness.session;
+    session.start(DictationVerb::Toggle).await.unwrap();
+    assert_eq!(session.status().phase, Phase::Recording);
+
+    {
+        let sent = harness.sent.lock().unwrap();
+        assert_eq!(sent.len(), 20, "pre-roll is capped at two seconds");
+        assert_eq!(sent[0][0], 5);
+        assert_eq!(sent[19][0], 24);
+    }
+
+    let spool_before_stop = session.status().spool.clone().unwrap();
+    assert!(spool_before_stop.exists());
+
+    send_event(&harness.events, TranscriptEvent::Partial("mer".to_string()));
+    send_event(
+        &harness.events,
+        TranscriptEvent::Committed("merhaba".to_string()),
+    );
+    send_event(
+        &harness.events,
+        TranscriptEvent::Committed("dünya".to_string()),
+    );
+    assert_eq!(session.pump().await.unwrap(), Pump::Continue);
+    assert_eq!(session.pump().await.unwrap(), Pump::Continue);
+    assert_eq!(session.pump().await.unwrap(), Pump::Continue);
+
+    let snapshot = session.stop().await.unwrap();
+    assert_eq!(snapshot.phase, Phase::Idle);
+    assert_eq!(
+        snapshot.last_transcript.as_deref(),
+        Some("merhaba dünya son")
+    );
+    assert!(!spool_before_stop.exists());
+    assert!(snapshot.spool.is_none());
+
+    assert_eq!(
+        harness.injector.calls(),
+        vec![
+            "start:Toggle".to_string(),
+            "partial:mer".to_string(),
+            "commit:merhaba".to_string(),
+            "commit:dünya".to_string(),
+            "commit:son".to_string(),
+            "stop".to_string(),
+        ]
+    );
+    assert_eq!(
+        harness.effects.calls(),
+        vec![
+            "before_recording".to_string(),
+            "listening".to_string(),
+            "partial:mer".to_string(),
+            "transcribing".to_string(),
+            "history:merhaba dünya son".to_string(),
+            "done".to_string(),
+        ]
+    );
+    let histories = harness.effects.histories();
+    assert_eq!(histories.len(), 1);
+    assert_eq!(histories[0].0, "merhaba dünya son");
+    assert!(histories[0].1 > 0);
+
+    let panels = harness.effects.panels();
+    assert_eq!(panels.first().map(String::as_str), Some("connecting:None"));
+    assert!(panels.iter().any(|panel| panel == "recording:None"));
+    assert!(
+        panels
+            .iter()
+            .any(|panel| panel == "idle:Some(\"merhaba dünya son\")"),
+        "{panels:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_dropped_socket_reconnects_with_the_transcript_tail() {
+    let harness = harness(Options::default());
+    started(&harness);
+    send_event(
+        &harness.events,
+        TranscriptEvent::Committed("merhaba dünya".to_string()),
+    );
+    send_event(
+        &harness.events,
+        TranscriptEvent::Partial("bugün".to_string()),
+    );
+
+    let mut session = harness.session;
+    session.start(DictationVerb::Toggle).await.unwrap();
+    session.pump().await.unwrap();
+    session.pump().await.unwrap();
+    assert_eq!(
+        session.status().last_transcript.as_deref(),
+        Some("merhaba dünya")
+    );
+
+    // The server hangs up: the event channel closes, `recv` returns None.
+    drop(harness.events);
+    send_event(
+        &harness.reconnect_events[0],
+        TranscriptEvent::SessionStarted {
+            session_id: "s-2".to_string(),
+        },
+    );
+
+    session.pump().await.unwrap();
+    assert_eq!(session.status().phase, Phase::Recording);
+    assert_eq!(
+        harness.reconnects.lock().unwrap().clone(),
+        vec![Some("merhaba dünya bugün".to_string())],
+        "the reconnected session must get the committed tail plus the partial"
+    );
+
+    push_chunk(&harness.chunks, 7);
+    session.pump().await.unwrap();
+    assert_eq!(
+        harness.reconnect_sent[0].lock().unwrap().last().unwrap()[0],
+        7,
+        "live audio after reconnect goes to the new socket"
+    );
+}
+
+#[tokio::test]
+async fn reconnect_context_can_be_disabled() {
+    let harness = harness(Options {
+        reconnect_context: false,
+        ..Options::default()
+    });
+    started(&harness);
+    send_event(
+        &harness.events,
+        TranscriptEvent::Committed("merhaba".to_string()),
+    );
+    let mut session = harness.session;
+    session.start(DictationVerb::Toggle).await.unwrap();
+    session.pump().await.unwrap();
+    drop(harness.events);
+    send_event(
+        &harness.reconnect_events[0],
+        TranscriptEvent::SessionStarted {
+            session_id: "s-2".to_string(),
+        },
+    );
+    session.pump().await.unwrap();
+    assert_eq!(harness.reconnects.lock().unwrap().clone(), vec![None]);
+}
+
+#[tokio::test]
+async fn reconnect_gap_replay_is_capped_and_starts_after_session_started() {
+    let harness = harness(Options {
+        reconnect_delay: Duration::from_millis(40),
+        ..Options::default()
+    });
+    started(&harness);
+    let mut session = harness.session;
+    session.start(DictationVerb::Toggle).await.unwrap();
+    drop(harness.events);
+    send_event(
+        &harness.reconnect_events[0],
+        TranscriptEvent::SessionStarted {
+            session_id: "s-2".to_string(),
+        },
+    );
+    let mut reconnect_started = harness.reconnect_started.unwrap();
+    let mut pump = Box::pin(session.pump());
+    tokio::select! {
+        result = &mut pump => panic!("pump finished too early: {result:?}"),
+        _ = reconnect_started.recv() => {}
+    }
+    for index in 0..25 {
+        push_chunk(&harness.chunks, index);
+    }
+    assert_eq!(pump.await.unwrap(), Pump::Continue);
+    let sent = harness.reconnect_sent[0].lock().unwrap();
+    assert_eq!(sent.len(), 20, "gap replay is capped at two seconds");
+    assert_eq!(sent[0][0], 5);
+    assert_eq!(sent[19][0], 24);
+}
+
+#[tokio::test]
+async fn repeated_drops_fail_the_take_and_keep_the_spool() {
+    let harness = harness(Options {
+        reconnect_clients: 2,
+        ..Options::default()
+    });
+    started(&harness);
+    let mut session = harness.session;
+    let mut reconnect_events = harness.reconnect_events;
+    session.start(DictationVerb::Toggle).await.unwrap();
+    let spool = session.status().spool.unwrap();
+    drop(harness.events);
+
+    send_event(
+        &reconnect_events[0],
+        TranscriptEvent::SessionStarted {
+            session_id: "s-2".to_string(),
+        },
+    );
+    session.pump().await.unwrap();
+    drop(reconnect_events.remove(0));
+    send_event(
+        &reconnect_events[0],
+        TranscriptEvent::SessionStarted {
+            session_id: "s-3".to_string(),
+        },
+    );
+    session.pump().await.unwrap();
+    drop(reconnect_events.remove(0));
+
+    let error = session.pump().await.unwrap_err();
+    assert!(
+        matches!(error, SessionError::Closed),
+        "expected the reconnect limit to fail the take, got {error:?}"
+    );
+    assert_eq!(session.phase(), Phase::Error);
+    assert!(
+        session
+            .status()
+            .last_error
+            .as_deref()
+            .unwrap()
+            .contains("closed before it started")
+    );
+    assert!(spool.exists(), "the WAV stays for retry-last");
+    assert!(harness.injector.calls().contains(&"abort".to_string()));
+}
+
+#[tokio::test]
+async fn a_successful_take_deletes_its_wav_and_writes_no_sidecar() {
+    let harness = harness(Options {
+        drained: vec!["son".to_string()],
+        ..Options::default()
+    });
+    started(&harness);
+    send_event(
+        &harness.events,
+        TranscriptEvent::Committed("tamam".to_string()),
+    );
+    let mut session = harness.session;
+    session.start(DictationVerb::Toggle).await.unwrap();
+    assert_eq!(session.pump().await.unwrap(), Pump::Continue);
+    let path = session.status().spool.clone().unwrap();
+    assert!(path.exists());
+    let snapshot = session.stop().await.unwrap();
+    assert_eq!(snapshot.phase, Phase::Idle);
+    assert!(snapshot.spool.is_none());
+    assert!(!path.exists(), "successful audio is not retained");
+    assert!(
+        !path.with_extension("txt").exists(),
+        "no transcript sidecar is retained"
+    );
+    assert_eq!(snapshot.last_transcript.as_deref(), Some("tamam son"));
+}
+
+#[tokio::test]
+async fn a_partial_never_commits_text() {
+    let harness = harness(Options::default());
+    started(&harness);
+    send_event(
+        &harness.events,
+        TranscriptEvent::Partial("yarım".to_string()),
+    );
+    let mut session = harness.session;
+    session.start(DictationVerb::Toggle).await.unwrap();
+    assert_eq!(session.pump().await.unwrap(), Pump::Continue);
+    assert!(
+        !harness
+            .injector
+            .calls()
+            .iter()
+            .any(|call| call.starts_with("commit:"))
+    );
+    assert!(session.status().last_transcript.is_none());
+}
+
+#[tokio::test]
+async fn a_quiet_session_heartbeats_the_current_card() {
+    let harness = harness(Options {
+        heartbeat: Duration::from_millis(20),
+        ..Options::default()
+    });
+    started(&harness);
+    let mut session = harness.session;
+    session.start(DictationVerb::Toggle).await.unwrap();
+    assert_eq!(session.pump().await.unwrap(), Pump::Continue);
+    assert!(harness.effects.calls().contains(&"heartbeat".to_string()));
+}
+
+#[tokio::test]
+async fn repeated_start_while_recording_is_idempotent() {
+    let harness = harness(Options::default());
+    started(&harness);
+    let mut session = harness.session;
+    session.start(DictationVerb::Toggle).await.unwrap();
+    session.start(DictationVerb::Toggle).await.unwrap();
+    assert_eq!(
+        harness
+            .injector
+            .calls()
+            .iter()
+            .filter(|call| call.starts_with("start:"))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn stop_is_idempotent() {
+    let harness = harness(Options::default());
+    started(&harness);
+    send_event(
+        &harness.events,
+        TranscriptEvent::Committed("metin".to_string()),
+    );
+    let mut session = harness.session;
+    session.start(DictationVerb::Toggle).await.unwrap();
+    session.pump().await.unwrap();
+    session.stop().await.unwrap();
+    session.stop().await.unwrap();
+    let calls = harness.effects.calls();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.as_str() == "transcribing")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn start_while_finalizing_is_busy_without_aborting_the_take() {
+    let harness = harness(Options {
+        drain_hang: true,
+        ..Options::default()
+    });
+    started(&harness);
+    let mut session = harness.session;
+    let mut drain_started = harness.drain_started.unwrap();
+    session.start(DictationVerb::Toggle).await.unwrap();
+    let spool = session.status().spool.unwrap();
+    {
+        let stop = session.stop();
+        tokio::pin!(stop);
+        tokio::select! {
+            result = &mut stop => panic!("stop finished unexpectedly: {result:?}"),
+            _ = drain_started.recv() => {}
+        }
+    }
+    assert_eq!(session.phase(), Phase::Finalising);
+    let error = session.start(DictationVerb::Toggle).await.unwrap_err();
+    assert!(matches!(error, SessionError::Busy), "{error:?}");
+    assert!(error.to_string().contains("already running"));
+    assert_eq!(session.phase(), Phase::Finalising);
+    assert_eq!(session.status().last_error, None);
+    assert!(spool.exists());
+}
+
+#[tokio::test]
+async fn a_hanging_drain_is_bounded_and_keeps_the_spool() {
+    let harness = harness(Options {
+        drain_hang: true,
+        drain_timeout: Duration::from_millis(50),
+        ..Options::default()
+    });
+    started(&harness);
+    let mut session = harness.session;
+    session.start(DictationVerb::Toggle).await.unwrap();
+    let spool = session.status().spool.unwrap();
+    let started = std::time::Instant::now();
+    let error = session.stop().await.unwrap_err();
+    assert!(
+        matches!(error, SessionError::DrainTimeout(_)),
+        "expected DrainTimeout, got {error:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "stop was not bounded: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(session.phase(), Phase::Error);
+    assert!(session.status().last_error.unwrap().contains("drain"));
+    assert!(spool.exists(), "the WAV stays for retry-last");
+    assert!(harness.injector.calls().contains(&"abort".to_string()));
+}
+
+#[tokio::test]
+async fn cancel_deletes_the_spool_and_resets_the_phase() {
+    let harness = harness(Options::default());
+    started(&harness);
+    let mut session = harness.session;
+    session.start(DictationVerb::Toggle).await.unwrap();
+    let spool = session.status().spool.unwrap();
+    assert!(spool.exists());
+    session.cancel().await;
+    let snapshot = session.status();
+    assert_eq!(snapshot.phase, Phase::Idle);
+    assert!(snapshot.spool.is_none());
+    assert!(snapshot.elapsed.is_zero());
+    assert!(!spool.exists());
+    assert!(harness.injector.calls().contains(&"cancel".to_string()));
+}
+
+#[tokio::test]
+async fn update_keyterms_reaches_the_live_client() {
+    let harness = harness(Options::default());
+    started(&harness);
+    let mut session = harness.session;
+    session.start(DictationVerb::Toggle).await.unwrap();
+    session
+        .update_keyterms(&["Warp".to_string(), "Scribe".to_string()])
+        .await
+        .unwrap();
+    assert_eq!(
+        harness.keyterms.lock().unwrap().clone(),
+        vec![vec!["Warp".to_string(), "Scribe".to_string()]]
+    );
+}
+
+#[tokio::test]
+async fn session_config_and_factories_come_from_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::for_home(dir.path());
+    let mut settings = Settings::default();
+    settings.model = "scribe_v2_realtime".to_string();
+    settings.reconnect_context = false;
+    settings.max_session_secs = 120;
+
+    let config = SessionConfig::from_settings(&settings, &paths);
+    assert_eq!(config.model, "scribe_v2_realtime");
+    assert!(!config.reconnect_context);
+    assert_eq!(config.recordings_dir, paths.recordings_dir);
+    assert_eq!(config.heartbeat, Duration::from_secs(2));
+    assert_eq!(
+        config.drain_timeout,
+        warp_scribe_core::provider::DRAIN_TIMEOUT + warp_scribe_core::session::DRAIN_GRACE
+    );
+
+    let factory = PwRecordFactory::from_settings(&settings);
+    assert_eq!(factory.max_session, Some(Duration::from_secs(120)));
+
+    let mut connector = RealtimeConnector::scribe(&settings, None);
+    assert_eq!(connector.options().model, "scribe_v2_realtime");
+    connector.set_keyterms(&["Warp".to_string()]);
+    assert_eq!(connector.options().keyterms, vec!["Warp"]);
+}
+
+// ---------------------------------------------------------------------------
+// Failure semantics (ported from old session_failures.rs)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_connect_failure_keeps_the_spool_and_sets_error() {
+    let harness = harness(Options {
+        connect_delay: Duration::from_millis(20),
+        fail_connect: true,
+        ..Options::default()
+    });
+    push_chunk(&harness.chunks, 1);
+
+    let mut session = harness.session;
+    let error = session.start(DictationVerb::Toggle).await.unwrap_err();
+    assert!(error.to_string().contains("no network"));
+    let snapshot = session.status();
+    assert_eq!(snapshot.phase, Phase::Error);
+    assert!(snapshot.last_error.unwrap().contains("no network"));
+    assert!(snapshot.spool.unwrap().exists());
+    assert!(harness.injector.calls().contains(&"abort".to_string()));
+    assert!(
+        harness
+            .effects
+            .calls()
+            .iter()
+            .any(|call| call.starts_with("error:"))
+    );
+}
+
+#[tokio::test]
+async fn a_server_error_sets_error_keeps_the_spool_and_aborts_injection() {
+    let harness = harness(Options::default());
+    started(&harness);
+    harness
+        .events
+        .send(Err(ProviderError::Server(ServerError::new(
+            "quota_exceeded",
+        ))))
+        .unwrap();
+
+    let mut session = harness.session;
+    session.start(DictationVerb::Toggle).await.unwrap();
+    let spool = session.status().spool.unwrap();
+    let error = session.pump().await.unwrap_err();
+
+    assert!(error.to_string().contains("quota"));
+    assert_eq!(session.phase(), Phase::Error);
+    assert!(session.status().last_error.unwrap().contains("quota"));
+    assert!(spool.exists());
+    assert!(harness.injector.calls().contains(&"abort".to_string()));
+    assert!(
+        harness
+            .effects
+            .calls()
+            .iter()
+            .any(|call| call.starts_with("error:"))
+    );
+}
+
+#[tokio::test]
+async fn a_microphone_failure_before_connect_keeps_the_spool() {
+    let harness = harness(Options {
+        open_error: Some(AudioError::Exited("no target node".to_string())),
+        ..Options::default()
+    });
+    let mut session = harness.session;
+    let error = session.start(DictationVerb::Toggle).await.unwrap_err();
+    assert!(error.to_string().contains("no target node"));
+    assert_eq!(session.phase(), Phase::Error);
+    assert!(session.status().spool.unwrap().exists());
+    assert!(harness.injector.calls().contains(&"abort".to_string()));
+}
+
+#[tokio::test]
+async fn a_microphone_failure_mid_session_keeps_the_spool() {
+    let harness = harness(Options::default());
+    started(&harness);
+    let mut session = harness.session;
+    session.start(DictationVerb::Toggle).await.unwrap();
+    let spool = session.status().spool.unwrap();
+    harness
+        .chunks
+        .send(Err(AudioError::Exited("pipe broke".to_string())))
+        .unwrap();
+
+    assert!(session.pump().await.is_err());
+    assert_eq!(session.phase(), Phase::Error);
+    assert!(spool.exists());
+}
+
+#[tokio::test]
+async fn an_empty_session_deletes_the_spool_and_says_no_speech() {
+    let harness = harness(Options::default());
+    started(&harness);
+    let mut session = harness.session;
+    session.start(DictationVerb::Toggle).await.unwrap();
+    let spool = session.status().spool.unwrap();
+
+    let snapshot = session.stop().await.unwrap();
+    assert_eq!(snapshot.phase, Phase::Idle);
+    assert!(snapshot.last_transcript.is_none());
+    assert!(snapshot.spool.is_none());
+    assert!(!spool.exists());
+    assert!(harness.effects.calls().contains(&"no_speech".to_string()));
+    assert!(harness.effects.histories().is_empty());
+}
+
+#[tokio::test]
+async fn a_commit_failure_aborts_without_panicking() {
+    let harness = harness(Options {
+        fail_commit: true,
+        ..Options::default()
+    });
+    started(&harness);
+    send_event(
+        &harness.events,
+        TranscriptEvent::Committed("metin".to_string()),
+    );
+
+    let mut session = harness.session;
+    session.start(DictationVerb::Toggle).await.unwrap();
+    let spool = session.status().spool.unwrap();
+    assert!(session.pump().await.is_err());
+    assert_eq!(session.phase(), Phase::Error);
+    assert!(spool.exists());
+    assert!(harness.injector.calls().contains(&"abort".to_string()));
+}
+
+#[tokio::test]
+async fn auth_quota_and_rate_errors_all_end_in_error_with_the_spool() {
+    for code in ["auth_error", "quota_exceeded", "rate_limited"] {
+        let harness = harness(Options::default());
+        started(&harness);
+        harness
+            .events
+            .send(Err(ProviderError::Server(ServerError::new(code))))
+            .unwrap();
+
+        let mut session = harness.session;
+        session.start(DictationVerb::Toggle).await.unwrap();
+        let spool = session.status().spool.unwrap();
+        let error = session.pump().await.unwrap_err();
+        assert!(error.to_string().len() > 10, "no sentence for {code}");
+        assert_eq!(session.phase(), Phase::Error, "wrong phase for {code}");
+        assert!(spool.exists(), "spool deleted for {code}");
+    }
+}
+
+#[tokio::test]
+async fn a_source_that_ends_cleanly_stops_and_reports_no_speech() {
+    let harness = harness(Options::default());
+    started(&harness);
+    let mut session = harness.session;
+    session.start(DictationVerb::Toggle).await.unwrap();
+    let spool = session.status().spool.unwrap();
+    harness.chunks.send(Ok(None)).unwrap();
+
+    assert_eq!(session.pump().await.unwrap(), Pump::Finished);
+    assert_eq!(session.phase(), Phase::Idle);
+    assert!(!spool.exists());
+    assert!(harness.effects.calls().contains(&"no_speech".to_string()));
+    assert!(harness.effects.histories().is_empty());
+}
+
+#[tokio::test]
+async fn stopping_while_connecting_drops_the_start_future_cleanly() {
+    let harness = harness(Options {
+        connect_delay: Duration::from_secs(10),
+        ..Options::default()
+    });
+    let mut session = harness.session;
+
+    {
+        let start = session.start(DictationVerb::Toggle);
+        tokio::pin!(start);
+        tokio::select! {
+            result = &mut start => panic!("start finished unexpectedly: {result:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+        }
+    }
+
+    session.abort_connecting().await;
+    assert_eq!(session.phase(), Phase::Idle);
+    assert!(harness.injector.calls().contains(&"abort".to_string()));
+    assert!(session.status().spool.unwrap().exists());
+}
+
+#[tokio::test]
+async fn a_failed_reconnect_keeps_the_spool_and_sets_error() {
+    let harness = harness(Options {
+        reconnect_fail: true,
+        ..Options::default()
+    });
+    started(&harness);
+    let mut session = harness.session;
+    session.start(DictationVerb::Toggle).await.unwrap();
+    let spool = session.status().spool.unwrap();
+    drop(harness.events);
+
+    let error = session.pump().await.unwrap_err();
+    assert!(error.to_string().contains("does not reconnect"), "{error}");
+    assert_eq!(session.phase(), Phase::Error);
+    assert!(spool.exists());
+    assert!(harness.injector.calls().contains(&"abort".to_string()));
+}
+
+#[tokio::test]
+async fn a_missing_key_is_a_readable_connect_error() {
+    let mut connector = RealtimeConnector::scribe(&Settings::default(), None);
+    let error = match connector.connect().await {
+        Ok(_) => panic!("expected a missing key"),
+        Err(error) => error,
+    };
+    assert!(
+        error.to_string().contains("no ElevenLabs API key"),
+        "{error}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Scripted process smoke tests (no real pw-record, no microphone)
+// ---------------------------------------------------------------------------
+
+struct ProcessFactory {
+    program: PathBuf,
+    pid_file: PathBuf,
+    max_session: Option<Duration>,
+}
+
+impl SourceFactory for ProcessFactory {
+    type Source = PwRecord;
+
+    fn open(&mut self) -> Result<Self::Source, AudioError> {
+        let mut command = tokio::process::Command::new(&self.program);
+        command.env("PIDFILE", &self.pid_file);
+        PwRecord::from_command(command, self.max_session)
+    }
+}
+
+fn process_factory(
+    dir: &std::path::Path,
+    script_body: &str,
+    max_session: Option<Duration>,
+) -> (ProcessFactory, PathBuf) {
+    let program = dir.join("pw-record");
+    fs::write(&program, format!("#!/bin/sh\n{script_body}\n")).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    let pid_file = dir.join("pw-record.pid");
+    (
+        ProcessFactory {
+            program,
+            pid_file: pid_file.clone(),
+            max_session,
+        },
+        pid_file,
+    )
+}
+
+fn read_pid(pid_file: &std::path::Path) -> u32 {
+    fs::read_to_string(pid_file)
+        .unwrap_or_default()
+        .trim()
+        .parse()
+        .unwrap_or(0)
+}
+
+async fn wait_for_pid(pid_file: &std::path::Path) -> u32 {
+    for _ in 0..200 {
+        let pid = read_pid(pid_file);
+        if pid > 0 {
+            return pid;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("the scripted pw-record did not write its pid file");
+}
+
+async fn wait_for_gone(pid: u32) {
+    for _ in 0..200 {
+        if !std::path::Path::new(&format!("/proc/{pid}")).exists() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("scripted pw-record child {pid} is still alive (orphan)");
+}
+
+struct ProcessHarness {
+    session: Session<ProcessFactory, FakeConnector, FakeInjector, FakeEffects>,
+    events: mpsc::UnboundedSender<Event>,
+    effects: FakeEffects,
+    _recordings: tempfile::TempDir,
+}
+
+fn process_harness(max_session: Option<Duration>) -> (ProcessHarness, PathBuf) {
+    let recordings = tempfile::TempDir::new().unwrap();
+    let (factory, pid_file) = process_factory(
+        recordings.path(),
+        "echo $$ > \"$PIDFILE\"; exec sleep 30",
+        max_session,
+    );
+    let (event_tx, event_rx) = mpsc::unbounded_channel();
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let keyterms = Arc::new(Mutex::new(Vec::new()));
+    let client = FakeClient {
+        events: event_rx,
+        sent,
+        keyterms,
+        drained: Vec::new(),
+        drain_hang: false,
+        drain_started: None,
+    };
+    let effects = FakeEffects::default();
+    let session = Session::new(
+        factory,
+        FakeConnector {
+            client: Some(client),
+            reconnect_clients: VecDeque::new(),
+            reconnects: Arc::new(Mutex::new(Vec::new())),
+            delay: Duration::ZERO,
+            reconnect_delay: Duration::ZERO,
+            fail: false,
+            reconnect_fail: false,
+            reconnect_started: None,
+        },
+        FakeInjector::default(),
+        effects.clone(),
+        SessionConfig {
+            model: "scribe_v3_live".to_string(),
+            reconnect_context: true,
+            recordings_dir: recordings.path().join("recordings"),
+            heartbeat: Duration::from_secs(60),
+            drain_timeout: Duration::from_secs(4),
+        },
+    );
+    (
+        ProcessHarness {
+            session,
+            events: event_tx,
+            effects,
+            _recordings: recordings,
+        },
+        pid_file,
+    )
+}
+
+#[tokio::test]
+async fn a_scripted_capture_failure_leaves_no_orphan_pw_record_child() {
+    let (mut harness, pid_file) = process_harness(None);
+    harness
+        .events
+        .send(Ok(TranscriptEvent::SessionStarted {
+            session_id: "s-1".to_string(),
+        }))
+        .unwrap();
+    harness.session.start(DictationVerb::Toggle).await.unwrap();
+    let spool = harness.session.status().spool.unwrap();
+    let pid = wait_for_pid(&pid_file).await;
+    assert!(std::path::Path::new(&format!("/proc/{pid}")).exists());
+
+    harness
+        .events
+        .send(Err(ProviderError::Server(ServerError::new(
+            "quota_exceeded",
+        ))))
+        .unwrap();
+    assert!(harness.session.pump().await.is_err());
+    assert_eq!(harness.session.phase(), Phase::Error);
+    assert!(spool.exists(), "the failed take keeps its WAV for retry");
+    wait_for_gone(pid).await;
+}
+
+#[tokio::test]
+async fn a_max_session_take_stops_cleanly_without_an_orphan_or_error() {
+    let (mut harness, pid_file) = process_harness(Some(Duration::from_millis(50)));
+    harness
+        .events
+        .send(Ok(TranscriptEvent::SessionStarted {
+            session_id: "s-1".to_string(),
+        }))
+        .unwrap();
+    harness.session.start(DictationVerb::Toggle).await.unwrap();
+    let spool = harness.session.status().spool.unwrap();
+    let pid = wait_for_pid(&pid_file).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    assert_eq!(harness.session.pump().await.unwrap(), Pump::Finished);
+    assert_eq!(harness.session.phase(), Phase::Idle);
+    assert!(harness.session.status().last_error.is_none());
+    assert!(harness.session.status().spool.is_none());
+    assert!(!spool.exists());
+    assert!(harness.effects.calls().contains(&"no_speech".to_string()));
+    wait_for_gone(pid).await;
+}

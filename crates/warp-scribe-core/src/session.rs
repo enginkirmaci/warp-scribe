@@ -1,0 +1,951 @@
+// SPDX-License-Identifier: MIT
+//
+// Portions of this module are derived from omarchy-scribe's session state
+// machine (MIT, Copyright (c) 2026 Scribe contributors); see LICENSE/NOTICE.
+//! The dictation state machine.
+//!
+//! One session: open the microphone, connect, flush up to two seconds of
+//! pre-roll, stream chunks, inject committed text in order, drain on stop, and
+//! delete (or keep, on failure) the private WAV spool. No IPC here; the
+//! controller drives [`Session::pump`] until `stop` is requested. Effects
+//! (media, history, UI, tones) are [`SessionEffects`] hooks so tests run
+//! headless.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use thiserror::Error;
+
+use crate::audio::{AudioError, PRE_ROLL_CHUNKS, PreRoll, PwRecord, SoundSource};
+use crate::fcitx::AddonClient;
+use crate::inject::{
+    DictationVerb, InjectError, Notifier, PasteSink, Router, StartOutcome, StopOutcome, WindowProbe,
+};
+use crate::key::ApiKey;
+use crate::paths::Paths;
+use crate::provider::{
+    LiveOptions, LiveSession, ProviderError, ScribeProvider, TranscriptEvent, TranscriptionProvider,
+};
+use crate::settings::Settings;
+use crate::spool::{Spool, SpoolError, TakeOutcome, settle_path};
+
+/// The cap on the pre-roll window (and the reconnect gap replay): two seconds
+/// of 100 ms chunks.
+pub const MAX_PRE_ROLL_CHUNKS: usize = PRE_ROLL_CHUNKS;
+/// How many times one take may re-open its socket before it gives up.
+pub const MAX_RECONNECTS: usize = 2;
+/// How long one reconnect (connect + `session_started`) may take.
+pub const RECONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Audio captured while the socket is down, replayed after it returns.
+pub const GAP_CHUNKS: usize = PRE_ROLL_CHUNKS;
+/// `previous_text` works best under 50 characters, per the API docs.
+pub const CONTEXT_CHARS: usize = crate::provider::RECONNECT_CONTEXT_CHARS;
+/// The extra second the session allows on top of the provider's own bounded
+/// drain before it declares the drain timed out and keeps the WAV for retry.
+pub const DRAIN_GRACE: Duration = Duration::from_secs(1);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    Idle,
+    Connecting,
+    Recording,
+    Finalising,
+    Error,
+}
+
+impl Phase {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Connecting => "connecting",
+            Self::Recording => "recording",
+            Self::Finalising => "finalising",
+            Self::Error => "error",
+        }
+    }
+}
+
+impl std::fmt::Display for Phase {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// The snapshot the CLI/UI/door read. `spool` is the path of a take whose WAV
+/// is still on disk: the current take while recording, or a failed take kept
+/// for `retry-last`. Successful and empty takes clear it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Snapshot {
+    pub phase: Phase,
+    pub elapsed: Duration,
+    pub phase_elapsed: Duration,
+    pub model: String,
+    pub last_error: Option<String>,
+    pub last_transcript: Option<String>,
+    pub spool: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pump {
+    Continue,
+    Finished,
+}
+
+#[derive(Debug, Error)]
+pub enum SessionError {
+    #[error("a dictation session is already running")]
+    Busy,
+    #[error("no session is running")]
+    NotStarted,
+    #[error(transparent)]
+    Spool(#[from] SpoolError),
+    #[error(transparent)]
+    Audio(#[from] AudioError),
+    #[error(transparent)]
+    Provider(#[from] ProviderError),
+    #[error(transparent)]
+    Inject(#[from] InjectError),
+    #[error("the realtime connection closed before it started")]
+    Closed,
+    #[error("the realtime drain did not finish within {0:?}")]
+    DrainTimeout(Duration),
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionConfig {
+    pub model: String,
+    /// Send the last 50 characters as `previous_text` when reconnecting.
+    pub reconnect_context: bool,
+    pub recordings_dir: PathBuf,
+    pub heartbeat: Duration,
+    /// Hard bound on the provider drain at stop; a timeout fails the take and
+    /// keeps its WAV for retry instead of hanging the session.
+    pub drain_timeout: Duration,
+}
+
+impl SessionConfig {
+    pub fn from_settings(settings: &Settings, paths: &Paths) -> Self {
+        Self {
+            model: settings.model.clone(),
+            reconnect_context: settings.reconnect_context,
+            recordings_dir: paths.recordings_dir.clone(),
+            heartbeat: Duration::from_secs(2),
+            drain_timeout: crate::provider::DRAIN_TIMEOUT + DRAIN_GRACE,
+        }
+    }
+}
+
+pub trait SourceFactory {
+    type Source: SoundSource;
+    fn open(&mut self) -> Result<Self::Source, AudioError>;
+}
+
+/// The production PipeWire source. `max_session` is passed to `pw-record`'s
+/// wrapper so a long take ends at the configured limit even if the key was
+/// not released.
+pub struct PwRecordFactory {
+    pub max_session: Option<Duration>,
+}
+
+impl PwRecordFactory {
+    pub fn new(max_session: Option<Duration>) -> Self {
+        Self { max_session }
+    }
+
+    pub fn from_settings(settings: &Settings) -> Self {
+        Self {
+            max_session: Some(Duration::from_secs(settings.max_session_secs.max(1))),
+        }
+    }
+}
+
+impl SourceFactory for PwRecordFactory {
+    type Source = PwRecord;
+
+    fn open(&mut self) -> Result<Self::Source, AudioError> {
+        PwRecord::spawn(self.max_session)
+    }
+}
+
+#[allow(async_fn_in_trait)]
+pub trait Transcriber {
+    async fn send_audio(&mut self, samples: &[i16]) -> Result<(), ProviderError>;
+    async fn next_event(&mut self) -> Result<Option<TranscriptEvent>, ProviderError>;
+    async fn stop_and_drain(&mut self) -> Result<Vec<String>, ProviderError>;
+    /// Replace the keyterm list of a live session, without reconnecting.
+    async fn update_keyterms(&mut self, keyterms: &[String]) -> Result<(), ProviderError>;
+    async fn close(&mut self);
+}
+
+impl Transcriber for Box<dyn LiveSession> {
+    async fn send_audio(&mut self, samples: &[i16]) -> Result<(), ProviderError> {
+        LiveSession::send_audio(self.as_mut(), samples).await
+    }
+
+    async fn next_event(&mut self) -> Result<Option<TranscriptEvent>, ProviderError> {
+        LiveSession::next_event(self.as_mut()).await
+    }
+
+    async fn stop_and_drain(&mut self) -> Result<Vec<String>, ProviderError> {
+        LiveSession::stop_and_drain(self.as_mut()).await
+    }
+
+    async fn update_keyterms(&mut self, keyterms: &[String]) -> Result<(), ProviderError> {
+        LiveSession::update_keyterms(self.as_mut(), keyterms).await
+    }
+
+    async fn close(&mut self) {
+        LiveSession::close(self.as_mut()).await;
+    }
+}
+
+#[allow(async_fn_in_trait)]
+pub trait Connector {
+    type Client: Transcriber;
+    async fn connect(&mut self) -> Result<Self::Client, ProviderError>;
+    /// Re-open the socket with the tail of the transcript as context.
+    async fn reconnect(
+        &mut self,
+        previous_text: Option<String>,
+    ) -> Result<Self::Client, ProviderError>;
+    /// Keep the settings a later reconnect would use in step with a live
+    /// `keyterms` edit.
+    fn set_keyterms(&mut self, _keyterms: &[String]) {}
+}
+
+/// The production connector over the provider seam. It holds an
+/// `Arc<dyn TranscriptionProvider>` so tests and future providers inject the
+/// same way; the session never sees Scribe wire types.
+pub struct RealtimeConnector {
+    provider: Arc<dyn TranscriptionProvider>,
+    options: LiveOptions,
+    key: Option<ApiKey>,
+}
+
+impl RealtimeConnector {
+    pub fn new(
+        provider: Arc<dyn TranscriptionProvider>,
+        options: LiveOptions,
+        key: Option<ApiKey>,
+    ) -> Self {
+        Self {
+            provider,
+            options,
+            key,
+        }
+    }
+
+    pub fn with_provider<P: TranscriptionProvider + 'static>(
+        provider: P,
+        options: LiveOptions,
+        key: Option<ApiKey>,
+    ) -> Self {
+        Self::new(Arc::new(provider), options, key)
+    }
+
+    pub fn from_settings(
+        settings: &Settings,
+        provider: Arc<dyn TranscriptionProvider>,
+        key: Option<ApiKey>,
+    ) -> Self {
+        Self::new(provider, LiveOptions::from_settings(settings), key)
+    }
+
+    pub fn from_settings_with_provider<P: TranscriptionProvider + 'static>(
+        settings: &Settings,
+        provider: P,
+        key: Option<ApiKey>,
+    ) -> Self {
+        Self::with_provider(provider, LiveOptions::from_settings(settings), key)
+    }
+
+    /// The production Scribe connector for a settings document.
+    pub fn scribe(settings: &Settings, key: Option<ApiKey>) -> Self {
+        Self::with_provider(
+            ScribeProvider::new(),
+            LiveOptions::from_settings(settings),
+            key,
+        )
+    }
+
+    pub fn options(&self) -> &LiveOptions {
+        &self.options
+    }
+
+    fn key(&self) -> Result<&ApiKey, ProviderError> {
+        self.key.as_ref().ok_or_else(|| {
+            ProviderError::Connect(
+                "no ElevenLabs API key; run `warp-scribe-cli config check`".to_string(),
+            )
+        })
+    }
+}
+
+impl Connector for RealtimeConnector {
+    type Client = Box<dyn LiveSession>;
+
+    async fn connect(&mut self) -> Result<Self::Client, ProviderError> {
+        let key = self.key()?;
+        self.provider.connect_live(&self.options, key, None).await
+    }
+
+    async fn reconnect(
+        &mut self,
+        previous_text: Option<String>,
+    ) -> Result<Self::Client, ProviderError> {
+        let key = self.key()?;
+        self.provider
+            .connect_live(&self.options, key, previous_text)
+            .await
+    }
+
+    fn set_keyterms(&mut self, keyterms: &[String]) {
+        self.options.keyterms = keyterms.to_vec();
+    }
+}
+
+#[allow(async_fn_in_trait)]
+pub trait SessionInjector {
+    async fn start(&mut self, verb: DictationVerb) -> Result<StartOutcome, InjectError>;
+    async fn partial(&mut self, text: &str) -> Result<(), InjectError>;
+    async fn commit(&mut self, text: &str) -> Result<(), InjectError>;
+    async fn stop(&mut self) -> Result<StopOutcome, InjectError>;
+    async fn cancel(&mut self);
+    async fn abort(&mut self) -> Result<(), InjectError>;
+}
+
+impl<A, W, P, N> SessionInjector for Router<A, W, P, N>
+where
+    A: AddonClient,
+    W: WindowProbe,
+    P: PasteSink,
+    N: Notifier,
+{
+    async fn start(&mut self, verb: DictationVerb) -> Result<StartOutcome, InjectError> {
+        Router::start(self, verb).await
+    }
+
+    async fn partial(&mut self, text: &str) -> Result<(), InjectError> {
+        Router::partial(self, text).await
+    }
+
+    async fn commit(&mut self, text: &str) -> Result<(), InjectError> {
+        Router::commit(self, text).await
+    }
+
+    async fn stop(&mut self) -> Result<StopOutcome, InjectError> {
+        Router::stop(self).await
+    }
+
+    async fn cancel(&mut self) {
+        Router::cancel(self).await;
+    }
+
+    async fn abort(&mut self) -> Result<(), InjectError> {
+        Router::abort(self).await
+    }
+}
+
+#[allow(async_fn_in_trait)]
+pub trait SessionEffects {
+    async fn listening(&mut self);
+    /// Called once before the microphone opens: stop whatever would bleed into
+    /// the first words (media pause). The default does nothing.
+    async fn before_recording(&mut self) {}
+    async fn partial(&mut self, text: &str);
+    async fn transcribing(&mut self);
+    async fn done(&mut self);
+    /// Record a finished dictation in history, when it is enabled.
+    ///
+    /// Called once per session that produced text, before `done`. A fake
+    /// effects value has no history, so the default is a no-op.
+    async fn history(&mut self, _text: &str, _duration: Duration) {}
+    async fn no_speech(&mut self);
+    async fn error(&mut self, message: &str);
+    async fn heartbeat(&mut self);
+    /// Fold one captured chunk into the animated overlay's voice meter.
+    /// A fake effects value has no meter, so the default is a no-op.
+    async fn level(&mut self, _chunk: &[i16]) {}
+    /// Push the UI state after a phase or transcript change. A fake effects
+    /// value has no surface, so the default is a no-op.
+    async fn panel(&mut self, _snapshot: &Snapshot) {}
+}
+
+/// The object the controller/daemon drives. Implemented by [`Session`] for
+/// production and by a small fake in controller tests.
+#[allow(async_fn_in_trait)]
+pub trait SessionControl {
+    async fn start(&mut self, verb: DictationVerb) -> Result<(), SessionError>;
+    async fn pump(&mut self) -> Result<Pump, SessionError>;
+    async fn stop(&mut self) -> Result<Snapshot, SessionError>;
+    async fn update_keyterms(&mut self, keyterms: &[String]) -> Result<(), SessionError>;
+    async fn cancel(&mut self);
+    async fn abort_connecting(&mut self);
+    fn status(&self) -> Snapshot;
+    fn phase(&self) -> Phase;
+}
+
+impl<F, C, I, E> SessionControl for Session<F, C, I, E>
+where
+    F: SourceFactory,
+    C: Connector,
+    I: SessionInjector,
+    E: SessionEffects,
+{
+    async fn start(&mut self, verb: DictationVerb) -> Result<(), SessionError> {
+        Session::start(self, verb).await
+    }
+
+    async fn pump(&mut self) -> Result<Pump, SessionError> {
+        Session::pump(self).await
+    }
+
+    async fn stop(&mut self) -> Result<Snapshot, SessionError> {
+        Session::stop(self).await
+    }
+
+    async fn update_keyterms(&mut self, keyterms: &[String]) -> Result<(), SessionError> {
+        Session::update_keyterms(self, keyterms).await
+    }
+
+    async fn cancel(&mut self) {
+        Session::cancel(self).await;
+    }
+
+    async fn abort_connecting(&mut self) {
+        Session::abort_connecting(self).await;
+    }
+
+    fn status(&self) -> Snapshot {
+        Session::status(self)
+    }
+
+    fn phase(&self) -> Phase {
+        Session::phase(self)
+    }
+}
+
+pub struct Session<F, C, I, E>
+where
+    F: SourceFactory,
+    C: Connector,
+    I: SessionInjector,
+    E: SessionEffects,
+{
+    factory: F,
+    connector: C,
+    injector: I,
+    effects: E,
+    config: SessionConfig,
+    phase: Phase,
+    started: Option<Instant>,
+    phase_started: Instant,
+    last_error: Option<String>,
+    last_transcript: Option<String>,
+    spool_path: Option<PathBuf>,
+    source: Option<F::Source>,
+    client: Option<C::Client>,
+    spool: Option<Spool>,
+    last_heartbeat: tokio::time::Instant,
+    /// The uncommitted tail the server had shown; context for a reconnect.
+    last_partial: Option<String>,
+    reconnects: usize,
+}
+
+impl<F, C, I, E> Session<F, C, I, E>
+where
+    F: SourceFactory,
+    C: Connector,
+    I: SessionInjector,
+    E: SessionEffects,
+{
+    pub fn new(factory: F, connector: C, injector: I, effects: E, config: SessionConfig) -> Self {
+        Self {
+            factory,
+            connector,
+            injector,
+            effects,
+            config,
+            phase: Phase::Idle,
+            started: None,
+            phase_started: Instant::now(),
+            last_error: None,
+            last_transcript: None,
+            spool_path: None,
+            source: None,
+            client: None,
+            spool: None,
+            last_heartbeat: tokio::time::Instant::now(),
+            last_partial: None,
+            reconnects: 0,
+        }
+    }
+
+    pub fn status(&self) -> Snapshot {
+        Snapshot {
+            phase: self.phase,
+            elapsed: self
+                .started
+                .map(|start| start.elapsed())
+                .unwrap_or_default(),
+            phase_elapsed: self.phase_started.elapsed(),
+            model: self.config.model.clone(),
+            last_error: self.last_error.clone(),
+            last_transcript: self.last_transcript.clone(),
+            spool: self.spool_path.clone(),
+        }
+    }
+
+    pub fn phase(&self) -> Phase {
+        self.phase
+    }
+
+    pub async fn start(&mut self, verb: DictationVerb) -> Result<(), SessionError> {
+        // A start while a stop is still finalising is busy, not a failure: it
+        // must not abort the finalising take or turn the phase into Error.
+        if self.phase == Phase::Finalising {
+            return Err(SessionError::Busy);
+        }
+        match self.start_inner(verb).await {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.fail(&error).await;
+                Err(error)
+            }
+        }
+    }
+
+    async fn start_inner(&mut self, verb: DictationVerb) -> Result<(), SessionError> {
+        match self.phase {
+            Phase::Recording | Phase::Connecting => return Ok(()),
+            Phase::Finalising => return Err(SessionError::Busy),
+            Phase::Idle | Phase::Error => {}
+        }
+        self.reset_for_start();
+        self.set_phase(Phase::Connecting);
+        self.started = Some(Instant::now());
+        let snapshot = self.status();
+        self.effects.panel(&snapshot).await;
+
+        self.injector.start(verb).await?;
+
+        // Stop the media before capture begins, not after: a pause that lands
+        // during the first chunks becomes a garbled first word.
+        self.effects.before_recording().await;
+        let mut spool = Spool::create(&self.config.recordings_dir)?;
+        self.spool_path = Some(spool.path().to_path_buf());
+        let mut source = self.factory.open()?;
+        self.effects.listening().await;
+        let mut pre_roll = PreRoll::new();
+
+        let connector = &mut self.connector;
+        let mut connect = Box::pin(connector.connect());
+        let mut client = loop {
+            tokio::select! {
+                result = &mut connect => break result?,
+                chunk = source.next_chunk() => {
+                    let Some(chunk) = chunk? else {
+                        return Err(SessionError::Audio(AudioError::Exited(
+                            "the microphone ended while connecting".to_string(),
+                        )));
+                    };
+                    spool.write(&chunk)?;
+                    pre_roll.push(chunk);
+                }
+            }
+        };
+        drop(connect);
+
+        loop {
+            tokio::select! {
+                event = client.next_event() => {
+                    match event? {
+                        Some(TranscriptEvent::SessionStarted { .. }) => break,
+                        Some(_) => {}
+                        None => return Err(SessionError::Closed),
+                    }
+                }
+                chunk = source.next_chunk() => {
+                    let Some(chunk) = chunk? else {
+                        return Err(SessionError::Audio(AudioError::Exited(
+                            "the microphone ended while connecting".to_string(),
+                        )));
+                    };
+                    spool.write(&chunk)?;
+                    pre_roll.push(chunk);
+                }
+            }
+        }
+
+        for chunk in pre_roll.into_chunks() {
+            client.send_audio(&chunk).await?;
+        }
+
+        self.spool = Some(spool);
+        self.source = Some(source);
+        self.client = Some(client);
+        self.set_phase(Phase::Recording);
+        let snapshot = self.status();
+        self.effects.panel(&snapshot).await;
+        self.last_heartbeat = tokio::time::Instant::now();
+        Ok(())
+    }
+
+    /// One step of the recording loop. The controller calls this until it
+    /// returns `Finished` or `stop` is requested.
+    pub async fn pump(&mut self) -> Result<Pump, SessionError> {
+        match self.pump_inner().await {
+            Ok(pump) => Ok(pump),
+            Err(error) => {
+                self.fail(&error).await;
+                Err(error)
+            }
+        }
+    }
+
+    async fn pump_inner(&mut self) -> Result<Pump, SessionError> {
+        if self.phase != Phase::Recording {
+            return Ok(Pump::Finished);
+        }
+        enum Step {
+            Source(Result<Option<Vec<i16>>, AudioError>),
+            Event(Result<Option<TranscriptEvent>, ProviderError>),
+            Heartbeat,
+        }
+
+        let source = self.source.as_mut().ok_or(SessionError::NotStarted)?;
+        let client = self.client.as_mut().ok_or(SessionError::NotStarted)?;
+        let step = tokio::select! {
+            result = source.next_chunk() => Step::Source(result),
+            result = client.next_event() => Step::Event(result),
+            _ = tokio::time::sleep_until(self.last_heartbeat + self.config.heartbeat) => Step::Heartbeat,
+        };
+
+        match step {
+            Step::Source(Ok(Some(chunk))) => {
+                self.spool
+                    .as_mut()
+                    .ok_or(SessionError::NotStarted)?
+                    .write(&chunk)?;
+                self.client
+                    .as_mut()
+                    .ok_or(SessionError::NotStarted)?
+                    .send_audio(&chunk)
+                    .await?;
+                self.effects.level(&chunk).await;
+                Ok(Pump::Continue)
+            }
+            Step::Source(Ok(None)) => {
+                let _ = self.stop().await;
+                Ok(Pump::Finished)
+            }
+            Step::Source(Err(error)) => Err(SessionError::Audio(error)),
+            Step::Event(Ok(Some(TranscriptEvent::Partial(text)))) => {
+                // An empty partial is a keepalive, not a transcript.
+                if text.is_empty() {
+                    return Ok(Pump::Continue);
+                }
+                self.last_partial = Some(text.clone());
+                self.effects.partial(&text).await;
+                self.injector.partial(&text).await?;
+                Ok(Pump::Continue)
+            }
+            Step::Event(Ok(Some(TranscriptEvent::Committed(text)))) => {
+                self.last_partial = None;
+                self.injector.commit(&text).await?;
+                self.append_transcript(&text);
+                let snapshot = self.status();
+                self.effects.panel(&snapshot).await;
+                Ok(Pump::Continue)
+            }
+            Step::Event(Ok(Some(TranscriptEvent::SessionStarted { .. }))) => Ok(Pump::Continue),
+            Step::Event(Ok(None)) => {
+                self.recover().await?;
+                Ok(Pump::Continue)
+            }
+            Step::Event(Err(ProviderError::Transport(_))) => {
+                self.recover().await?;
+                Ok(Pump::Continue)
+            }
+            Step::Event(Err(error)) => Err(SessionError::Provider(error)),
+            Step::Heartbeat => {
+                self.effects.heartbeat().await;
+                self.last_heartbeat = tokio::time::Instant::now();
+                Ok(Pump::Continue)
+            }
+        }
+    }
+
+    pub async fn stop(&mut self) -> Result<Snapshot, SessionError> {
+        match self.stop_inner().await {
+            Ok(()) => Ok(self.status()),
+            Err(error) => {
+                self.fail(&error).await;
+                Err(error)
+            }
+        }
+    }
+
+    async fn stop_inner(&mut self) -> Result<(), SessionError> {
+        if matches!(self.phase, Phase::Idle | Phase::Finalising | Phase::Error) {
+            return Ok(());
+        }
+        if self.phase == Phase::Connecting {
+            return Err(SessionError::NotStarted);
+        }
+        self.set_phase(Phase::Finalising);
+        let snapshot = self.status();
+        self.effects.panel(&snapshot).await;
+        self.effects.transcribing().await;
+
+        if let Some(source) = self.source.as_mut() {
+            source.stop().await;
+        }
+        self.source = None;
+
+        let drain_timeout = self.config.drain_timeout;
+        let tail = match self.client.as_mut() {
+            Some(client) => {
+                match tokio::time::timeout(drain_timeout, client.stop_and_drain()).await {
+                    Ok(result) => result?,
+                    Err(_) => return Err(SessionError::DrainTimeout(drain_timeout)),
+                }
+            }
+            None => Vec::new(),
+        };
+        self.client = None;
+        for text in tail {
+            self.injector.commit(&text).await?;
+            self.append_transcript(&text);
+        }
+        self.injector.stop().await?;
+
+        let has_text = self
+            .last_transcript
+            .as_deref()
+            .is_some_and(|text| !text.trim().is_empty());
+        if has_text {
+            let text = self.last_transcript.clone().unwrap_or_default();
+            let duration = self
+                .started
+                .map(|start| start.elapsed())
+                .unwrap_or_default();
+            self.effects.history(&text, duration).await;
+            self.effects.done().await;
+        } else {
+            self.effects.no_speech().await;
+        }
+
+        // Successful and empty takes delete their WAV; the old keep_audio
+        // setting is gone and no sidecar is written for a successful take. A
+        // failed take (see `fail`) keeps the spool for retry-last.
+        let outcome = if has_text {
+            TakeOutcome::Success
+        } else {
+            TakeOutcome::Empty
+        };
+        if let Some(spool) = self.spool.take() {
+            let _ = spool.settle(outcome)?;
+        } else if let Some(path) = self.spool_path.clone() {
+            let _ = settle_path(&path, outcome)?;
+        }
+        self.spool_path = None;
+        self.set_phase(Phase::Idle);
+        self.started = None;
+        let snapshot = self.status();
+        self.effects.panel(&snapshot).await;
+        Ok(())
+    }
+
+    pub async fn cancel(&mut self) {
+        if let Some(source) = self.source.as_mut() {
+            source.stop().await;
+        }
+        if let Some(client) = self.client.as_mut() {
+            client.close().await;
+        }
+        self.source = None;
+        self.client = None;
+        self.injector.cancel().await;
+        if let Some(spool) = self.spool.take() {
+            let _ = spool.settle(TakeOutcome::Empty);
+        }
+        if let Some(path) = self.spool_path.clone() {
+            let _ = settle_path(&path, TakeOutcome::Empty);
+        }
+        self.spool_path = None;
+        self.set_phase(Phase::Idle);
+        self.started = None;
+        let snapshot = self.status();
+        self.effects.panel(&snapshot).await;
+    }
+
+    /// A `keyterms` edit while a take is running: the server replaces the
+    /// list it holds, so the next segment is biased with the new vocabulary
+    /// and no restart interrupts the dictation. With no live socket there is
+    /// nothing to tell; the saved settings apply to the next take.
+    pub async fn update_keyterms(&mut self, keyterms: &[String]) -> Result<(), SessionError> {
+        self.connector.set_keyterms(keyterms);
+        let Some(client) = self.client.as_mut() else {
+            return Ok(());
+        };
+        client
+            .update_keyterms(keyterms)
+            .await
+            .map_err(SessionError::Provider)
+    }
+
+    /// Called by the controller when a `start` future was cancelled while it
+    /// was still connecting. The local source and spool were dropped by the
+    /// cancelled future; the WAV stays on disk for `retry-last`.
+    pub async fn abort_connecting(&mut self) {
+        if self.phase != Phase::Connecting {
+            return;
+        }
+        let _ = self.injector.abort().await;
+        self.set_phase(Phase::Idle);
+        self.started = None;
+        let snapshot = self.status();
+        self.effects.panel(&snapshot).await;
+    }
+
+    /// Re-open the socket after it dropped, without losing the take.
+    ///
+    /// The microphone keeps running: its chunks are spooled and buffered (up
+    /// to two seconds) and replayed once the new session is live, so speech
+    /// from the gap still reaches the transcript. The new session gets the
+    /// tail of what was already said as `previous_text`, which keeps the
+    /// sentence in context. A second drop is allowed once more; after that
+    /// the take fails and the spool stays for `retry-last`.
+    async fn recover(&mut self) -> Result<(), SessionError> {
+        if self.reconnects >= MAX_RECONNECTS {
+            return Err(SessionError::Closed);
+        }
+        self.reconnects += 1;
+        if let Some(client) = self.client.as_mut() {
+            client.close().await;
+        }
+        self.client = None;
+
+        let context = self.context_tail();
+        let deadline = tokio::time::Instant::now() + RECONNECT_TIMEOUT;
+        let mut gap = PreRoll::new();
+
+        let mut client = {
+            let connector = &mut self.connector;
+            let mut connect = Box::pin(connector.reconnect(context));
+            let spool = self.spool.as_mut().ok_or(SessionError::NotStarted)?;
+            let source = self.source.as_mut().ok_or(SessionError::NotStarted)?;
+            loop {
+                tokio::select! {
+                    result = &mut connect => break result?,
+                    chunk = source.next_chunk() => {
+                        let Some(chunk) = chunk? else {
+                            return Err(SessionError::Audio(AudioError::Exited(
+                                "the microphone ended while reconnecting".to_string(),
+                            )));
+                        };
+                        spool.write(&chunk)?;
+                        gap.push(chunk);
+                    }
+                    _ = tokio::time::sleep_until(deadline) => return Err(SessionError::Closed),
+                }
+            }
+        };
+
+        // Audio may only be sent after the new session announces itself.
+        {
+            let spool = self.spool.as_mut().ok_or(SessionError::NotStarted)?;
+            let source = self.source.as_mut().ok_or(SessionError::NotStarted)?;
+            loop {
+                tokio::select! {
+                    event = client.next_event() => match event? {
+                        Some(TranscriptEvent::SessionStarted { .. }) => break,
+                        Some(_) => {}
+                        None => return Err(SessionError::Closed),
+                    },
+                    chunk = source.next_chunk() => {
+                        let Some(chunk) = chunk? else {
+                            return Err(SessionError::Audio(AudioError::Exited(
+                                "the microphone ended while reconnecting".to_string(),
+                            )));
+                        };
+                        spool.write(&chunk)?;
+                        gap.push(chunk);
+                    }
+                    _ = tokio::time::sleep_until(deadline) => return Err(SessionError::Closed),
+                }
+            }
+        }
+
+        for chunk in gap.into_chunks() {
+            client.send_audio(&chunk).await?;
+        }
+        self.client = Some(client);
+        Ok(())
+    }
+
+    /// The last 50 characters the server had shown, committed text plus the
+    /// uncommitted partial, for `previous_text`.
+    fn context_tail(&self) -> Option<String> {
+        if !self.config.reconnect_context {
+            return None;
+        }
+        crate::provider::context_tail(
+            self.last_transcript.as_deref(),
+            self.last_partial.as_deref(),
+        )
+    }
+
+    async fn fail(&mut self, error: &SessionError) {
+        self.set_phase(Phase::Error);
+        self.last_error = Some(error.to_string());
+        if let Some(source) = self.source.as_mut() {
+            source.stop().await;
+        }
+        if let Some(client) = self.client.as_mut() {
+            client.close().await;
+        }
+        self.source = None;
+        self.client = None;
+        let _ = self.injector.abort().await;
+        if let Some(spool) = self.spool.take() {
+            // Keep the WAV for retry-last: finalise the header, never delete.
+            let _ = spool.settle(TakeOutcome::Failure);
+        }
+        self.effects.error(&error.to_string()).await;
+        let snapshot = self.status();
+        self.effects.panel(&snapshot).await;
+    }
+
+    fn append_transcript(&mut self, text: &str) {
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        match &mut self.last_transcript {
+            Some(existing) => {
+                existing.push(' ');
+                existing.push_str(text);
+            }
+            None => self.last_transcript = Some(text.to_string()),
+        }
+    }
+
+    fn reset_for_start(&mut self) {
+        self.last_error = None;
+        self.last_transcript = None;
+        self.last_partial = None;
+        self.reconnects = 0;
+        self.spool_path = None;
+        self.source = None;
+        self.client = None;
+        self.spool = None;
+    }
+
+    fn set_phase(&mut self, phase: Phase) {
+        self.phase = phase;
+        self.phase_started = Instant::now();
+    }
+}
