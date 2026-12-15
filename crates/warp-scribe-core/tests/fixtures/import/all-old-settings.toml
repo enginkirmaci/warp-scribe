@@ -1,0 +1,26 @@
+# Every key the old omarchy-scribe config.toml knew.
+model = "scribe_v2_realtime"
+language = "tr"
+commit = "manual"
+vad_silence_threshold_secs = 1.5
+keyterms = ["Warp Scribe", "ElevenLabs", "  DeepSeek  "]
+filter_background_audio = true
+multilang_mode = true
+secondary_languages = ["EN", "de", "fr"]
+keepalive_interval_ms = 2500
+reconnect_context = false
+inject = "deferred"
+live_preedit = false
+hold_live = false
+commit_timeout_ms = 1200
+clipboard = "restore"
+paste_settle_ms = 75
+osd = false
+tones = false
+pause_media = false
+max_session_secs = 120
+keep_audio = true
+history = false
+history_retention_days = 14
+history_retention_entries = 250
+key_file = "custom-key"

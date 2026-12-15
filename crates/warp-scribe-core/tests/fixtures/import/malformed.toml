@@ -1,0 +1,3 @@
+model = "scribe_v3_live"
+unknown_secret = "sk_fixture_secret_do_not_echo"
+inject = [

@@ -1,0 +1,2 @@
+model = "scribe_v3_live"
+key_file = "@ABSOLUTE_KEY_FILE@"

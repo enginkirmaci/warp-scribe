@@ -1,0 +1,12 @@
+# Valid TOML with one unknown field and several known-but-unusable values.
+model = "scribe_v3_live"
+mystery_field = "value-that-must-not-import"
+commit = "turnpredict"
+vad_silence_threshold_secs = 10.0
+keepalive_interval_ms = 42
+tones = "yes"
+language = "turkish"
+keyterms = ["ok", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"]
+secondary_languages = "tr"
+history_retention_days = 99999
+max_session_secs = 0
