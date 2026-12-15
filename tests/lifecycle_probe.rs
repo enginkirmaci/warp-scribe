@@ -318,7 +318,14 @@ fn a_stale_endpoint_file_does_not_prevent_a_fresh_start() {
                 let replaced = std::fs::read_to_string(&paths.ipc_token_file)
                     .map(|token| token.trim() != "stale-token")
                     .unwrap_or(false);
-                (replaced && endpoint_ready(&paths)) || !primary.is_running()
+                // The stale port file may still exist for a moment after the
+                // token is replaced: only a successful ping proves the new
+                // listener has published and is serving.
+                (replaced
+                    && DoorClient::from_paths(&paths)
+                        .map(|client| client.ping().map(|response| response.ok).unwrap_or(false))
+                        .unwrap_or(false))
+                    || !primary.is_running()
             },
             Duration::from_secs(20)
         ),
@@ -355,7 +362,6 @@ fn a_crashed_instance_leaves_recoverable_endpoints_and_a_fresh_start_replaces_th
     );
     assert!(crashed.is_running());
     let stale_token = std::fs::read_to_string(&paths.ipc_token_file).unwrap();
-    let stale_port = std::fs::read_to_string(&paths.ipc_port_file).unwrap();
 
     // SIGKILL: no graceful shutdown, so the endpoint files and lock file are
     // left behind and the kernel releases the lock with the process.
@@ -371,15 +377,25 @@ fn a_crashed_instance_leaves_recoverable_endpoints_and_a_fresh_start_replaces_th
                 let replaced = std::fs::read_to_string(&paths.ipc_token_file)
                     .map(|token| token != stale_token)
                     .unwrap_or(false);
-                (replaced && endpoint_ready(&paths)) || !fresh.is_running()
+                (replaced
+                    && DoorClient::from_paths(&paths)
+                        .map(|client| client.ping().map(|response| response.ok).unwrap_or(false))
+                        .unwrap_or(false))
+                    || !fresh.is_running()
             },
             Duration::from_secs(20)
         ),
         "a fresh start replaces the crashed endpoint"
     );
     assert!(fresh.is_running());
-    let fresh_port = std::fs::read_to_string(&paths.ipc_port_file).unwrap();
-    assert_ne!(fresh_port, stale_port, "the fresh door binds a new port");
+    // The kernel may hand the same ephemeral port back to the fresh listener;
+    // the new token and a serving door are the recovery contract, not a
+    // different port number.
+    assert_ne!(
+        std::fs::read_to_string(&paths.ipc_token_file).unwrap(),
+        stale_token,
+        "the fresh door publishes a new token"
+    );
     assert!(door::forward_ping(&paths.config_dir));
     let client = DoorClient::from_paths(&paths).expect("the fresh endpoint works");
     assert!(client.status().expect("status answers").ok);
