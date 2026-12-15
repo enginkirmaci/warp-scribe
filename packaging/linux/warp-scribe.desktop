@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Warp Scribe
+Comment=Live dictation at the cursor with ElevenLabs Scribe
+Exec=__WARP_SUITE_BIN__/warp-scribe
+Icon=warpscribe
+Terminal=false
+Categories=Utility;
+StartupWMClass=warp-scribe

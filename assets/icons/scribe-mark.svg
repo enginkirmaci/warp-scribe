@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">
+  <!-- the studio microphone capsule -->
+  <g transform="translate(12 12) scale(0.1831) translate(-64 -64) translate(0 3)" fill="currentColor">
+    <rect x="36" y="12" width="56" height="66" rx="20"/>
+  </g>
+</svg>

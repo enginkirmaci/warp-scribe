@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">
+  <!-- the grille slots, shock mount and stand -->
+  <g transform="translate(12 12) scale(0.1831) translate(-64 -64) translate(0 3)">
+    <g fill="currentColor">
+      <rect x="46" y="24" width="36" height="8" rx="4"/>
+      <rect x="46" y="36" width="36" height="8" rx="4"/>
+      <rect x="46" y="48" width="36" height="8" rx="4"/>
+      <rect x="42" y="100" width="44" height="10" rx="5"/>
+    </g>
+    <g fill="none" stroke="currentColor" stroke-width="8" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M26 52 V62 C26 80 43 90 64 90 C85 90 102 80 102 62 V52"/>
+      <path d="M64 90 V102"/>
+    </g>
+  </g>
+</svg>
