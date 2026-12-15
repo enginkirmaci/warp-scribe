@@ -104,9 +104,8 @@ async fn a_fake_pw_record_executable_receives_the_command_and_audio_flows() {
     // executing a file this process just wrote. Forking other test commands
     // while a write fd to that file is briefly open can make exec return
     // ETXTBSY ("Text file busy") on a busy CI runner.
-    let mut command = script(
-        "printf '%s\\n' \"$@\" > \"$SCRIBE_ARGS_LOG\"\ncat \"$SCRIBE_TEST_DATA\"\n",
-    );
+    let mut command =
+        script("printf '%s\\n' \"$@\" > \"$SCRIBE_ARGS_LOG\"\ncat \"$SCRIBE_TEST_DATA\"\n");
     command.arg("pw-record");
     command.args(PW_RECORD_ARGS);
     command.env("SCRIBE_ARGS_LOG", &args_log);
