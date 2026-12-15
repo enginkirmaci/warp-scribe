@@ -5,7 +5,9 @@
 //! must never depend on GPUI or on the application library; the GUI host and
 //! the console client both build on this boundary.
 
+pub mod addon_install;
 pub mod audio;
+pub mod fcitx;
 pub mod history;
 pub mod import;
 pub mod key;
