@@ -7,7 +7,7 @@
 
 [package]
 name = "warp-scribe"
-version = "0.1.14"
+version = "0.1.15"
 edition = "2024"
 description = "Warp Scribe — live dictation at the cursor with ElevenLabs Scribe"
 license = "MIT"
@@ -19,8 +19,8 @@ default-run = "warp-scribe"
 warp-scribe-core = { path = "crates/warp-scribe-core" }
 
 # kit line: pinned by tag, patched to kits/ by warp-suite's local build
-warpui-kit-core = { git = "https://github.com/enginkirmaci/warp-suite", tag = "kits-v0.2.189", package = "warpui-kit-core" }
-warpui-kit-platform = { git = "https://github.com/enginkirmaci/warp-suite", tag = "kits-v0.2.189", package = "warpui-kit-platform" }
+warpui-kit-core = { git = "https://github.com/enginkirmaci/warp-suite", tag = "kits-v0.2.193", package = "warpui-kit-core" }
+warpui-kit-platform = { git = "https://github.com/enginkirmaci/warp-suite", tag = "kits-v0.2.193", package = "warpui-kit-platform" }
 
 # the gpui stack, pinned here because the app builds standalone
 gpui = { package = "gpui-pre", version = "=0.3.11" }
@@ -48,7 +48,7 @@ gpui-kit = { version = "0.9", features = ["test-support"] }
 tempfile = "3"
 
 [build-dependencies]
-warpui-kit-build = { git = "https://github.com/enginkirmaci/warp-suite", tag = "kits-v0.2.189", package = "warpui-kit-build" }
+warpui-kit-build = { git = "https://github.com/enginkirmaci/warp-suite", tag = "kits-v0.2.193", package = "warpui-kit-build" }
 
 # Dev/test profile: line tables only, matching warp-suite's root profile so the
 # linked build shares artifacts instead of compiling the graph twice.

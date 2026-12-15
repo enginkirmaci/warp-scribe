@@ -2,7 +2,7 @@
 
 [package]
 name = "warp-scribe-core"
-version = "0.1.14"
+version = "0.1.15"
 edition = "2024"
 description = "Headless dictation core for Warp Scribe — settings, capture, provider and input routing"
 license = "MIT"
@@ -11,7 +11,7 @@ publish = false
 
 [dependencies]
 # kit plumbing only; the io/config halves have no gpui dependency
-warpui-kit-platform = { git = "https://github.com/enginkirmaci/warp-suite", tag = "kits-v0.2.189", package = "warpui-kit-platform", default-features = false }
+warpui-kit-platform = { git = "https://github.com/enginkirmaci/warp-suite", tag = "kits-v0.2.193", package = "warpui-kit-platform", default-features = false }
 
 # third-party
 anyhow = "1"
@@ -42,4 +42,4 @@ wayland-protocols-wlr = "0.3"
 xkbcommon = "0.8"
 
 [build-dependencies]
-warpui-kit-build = { git = "https://github.com/enginkirmaci/warp-suite", tag = "kits-v0.2.189", package = "warpui-kit-build" }
+warpui-kit-build = { git = "https://github.com/enginkirmaci/warp-suite", tag = "kits-v0.2.193", package = "warpui-kit-build" }
