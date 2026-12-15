@@ -111,26 +111,30 @@ WarpScribeCommitModule::WarpScribeCommitModule(Instance *instance)
     }
     service_ = std::move(service);
 
-    focusOutHandler_ =
-        instance_->watchEvent<EventType::InputContextFocusOut>(
-            EventWatcherPhase::Default, [this](FocusOutEvent &event) {
-                InputContext *ic = event.inputContext();
-                if (preeditIc_.get() == ic) {
-                    clearPreedit();
-                }
-                focusTokens_.forget(ic);
-            });
+    // Use the non-template watchEvent overload so the addon builds against
+    // every fcitx5 5.1.x header set (the templated overload is newer than
+    // 5.1.7, which the CI distribution ships).
+    focusOutHandler_ = instance_->watchEvent(
+        EventType::InputContextFocusOut, EventWatcherPhase::Default,
+        [this](Event &raw) {
+            auto &event = static_cast<FocusOutEvent &>(raw);
+            InputContext *ic = event.inputContext();
+            if (preeditIc_.get() == ic) {
+                clearPreedit();
+            }
+            focusTokens_.forget(ic);
+        });
 
-    destroyedHandler_ =
-        instance_->watchEvent<EventType::InputContextDestroyed>(
-            EventWatcherPhase::Default,
-            [this](InputContextDestroyedEvent &event) {
-                InputContext *ic = event.inputContext();
-                if (preeditIc_.get() == ic) {
-                    preeditIc_.unwatch();
-                }
-                focusTokens_.forget(ic);
-            });
+    destroyedHandler_ = instance_->watchEvent(
+        EventType::InputContextDestroyed, EventWatcherPhase::Default,
+        [this](Event &raw) {
+            auto &event = static_cast<InputContextDestroyedEvent &>(raw);
+            InputContext *ic = event.inputContext();
+            if (preeditIc_.get() == ic) {
+                preeditIc_.unwatch();
+            }
+            focusTokens_.forget(ic);
+        });
 
     WARP_SCRIBE_COMMIT_DEBUG() << "exported " << kInterface << " at "
                               << kObjectPath << " version "
@@ -320,4 +324,8 @@ public:
 
 } // namespace fcitx
 
+#ifdef FCITX_ADDON_FACTORY_V2
 FCITX_ADDON_FACTORY_V2(warp_scribe_commit, fcitx::WarpScribeCommitFactory);
+#else
+FCITX_ADDON_FACTORY(fcitx::WarpScribeCommitFactory);
+#endif
