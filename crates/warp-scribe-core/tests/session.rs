@@ -27,6 +27,7 @@ use warp_scribe_core::session::{
 };
 use warp_scribe_core::settings::{ClipboardMode, InjectMode, Settings};
 use warp_scribe_core::spool::Spool;
+use warp_scribe_core::tones::{PlayFuture, Playback as CuePlayback, TonePlayer};
 
 type Chunk = Result<Option<Vec<i16>>, AudioError>;
 type Event = Result<TranscriptEvent, ProviderError>;
@@ -124,6 +125,7 @@ struct FakeConnector {
     reconnect_fail: bool,
     reconnect_started: Option<mpsc::UnboundedSender<()>>,
     applied: Arc<Mutex<Vec<Settings>>>,
+    batch_text: String,
 }
 
 impl Connector for FakeConnector {
@@ -169,7 +171,7 @@ impl Connector for FakeConnector {
         _wav: &[u8],
     ) -> Result<BatchTranscript, BatchError> {
         Ok(BatchTranscript {
-            text: "retry metni".to_string(),
+            text: self.batch_text.clone(),
             model: "scribe_v3".to_string(),
         })
     }
@@ -346,6 +348,7 @@ struct Options {
     drain_hang: bool,
     fail_commit: bool,
     delivery_fails: bool,
+    batch_text: Option<String>,
     drained: Vec<String>,
     drain_timeout: Duration,
 }
@@ -364,6 +367,7 @@ impl Default for Options {
             drain_hang: false,
             fail_commit: false,
             delivery_fails: false,
+            batch_text: None,
             drained: Vec::new(),
             drain_timeout: Duration::from_secs(4),
         }
@@ -460,6 +464,10 @@ fn harness(options: Options) -> Harness {
             reconnect_fail: options.reconnect_fail,
             reconnect_started: Some(reconnect_started_tx),
             applied: connector_applied.clone(),
+            batch_text: options
+                .batch_text
+                .clone()
+                .unwrap_or_else(|| "retry metni".to_string()),
         },
         injector.clone(),
         effects.clone(),
@@ -469,6 +477,7 @@ fn harness(options: Options) -> Harness {
             recordings_dir: recordings.path().join("recordings"),
             heartbeat: options.heartbeat,
             drain_timeout: options.drain_timeout,
+            cue_player: None,
         },
     );
 
@@ -490,6 +499,37 @@ fn harness(options: Options) -> Harness {
         connector_applied,
         _recordings: recordings,
     }
+}
+
+struct RecordingCues {
+    cues: mpsc::UnboundedSender<String>,
+}
+
+impl CuePlayback for RecordingCues {
+    fn play<'a>(&'a self, path: &'a std::path::Path) -> PlayFuture<'a> {
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let cues = self.cues.clone();
+        Box::pin(async move {
+            let _ = cues.send(name);
+            Ok(())
+        })
+    }
+}
+
+fn tone_player(
+    dir: &std::path::Path,
+    enabled: bool,
+) -> (TonePlayer, mpsc::UnboundedReceiver<String>) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let player = TonePlayer::at(
+        dir.join("cues"),
+        enabled,
+        Arc::new(RecordingCues { cues: tx }),
+    );
+    (player, rx)
 }
 
 fn chunk(first: i16) -> Vec<i16> {
@@ -1065,6 +1105,19 @@ async fn session_config_and_factories_come_from_settings() {
     assert!(!config.reconnect_context);
     assert_eq!(config.recordings_dir, paths.recordings_dir);
     assert_eq!(config.heartbeat, Duration::from_secs(2));
+    assert!(
+        config
+            .cue_player
+            .as_ref()
+            .is_some_and(|player| player.enabled()),
+        "from_settings installs a cue player following tones"
+    );
+    let mut tones_off = Settings::default();
+    tones_off.tones = false;
+    config.apply_settings(&tones_off);
+    assert!(!config.cue_player.as_ref().unwrap().enabled());
+    config.apply_settings(&settings);
+    assert!(config.cue_player.as_ref().unwrap().enabled());
     let recordings_before = config.recordings_dir.clone();
     let mut next = Settings::default();
     next.model = "scribe_v3_live".to_string();
@@ -1286,9 +1339,9 @@ async fn retry_last_uses_the_connector_and_injector_seams_once() {
     assert_eq!(result.take.as_deref(), Some(take.as_path()));
     assert!(!take.exists(), "successful retry deletes the WAV");
     assert_eq!(
-        std::fs::read_to_string(take.with_extension("txt")).unwrap(),
-        "retry metni
-"
+        fs::read(take.with_extension("txt")).unwrap(),
+        b"",
+        "the finished marker is empty/metadata-only"
     );
     assert_eq!(
         *harness.injector.deliveries.lock().unwrap(),
@@ -1302,6 +1355,81 @@ async fn retry_last_uses_the_connector_and_injector_seams_once() {
         harness.injector.deliveries.lock().unwrap().len(),
         1,
         "a second retry must not deliver again"
+    );
+}
+
+#[tokio::test]
+async fn failed_take_preserves_spool_until_retry_then_clears_after_success() {
+    let harness = harness(Options::default());
+    let events = harness.events.clone();
+    let chunks = harness.chunks.clone();
+    let mut session = harness.session;
+    send_event(
+        &events,
+        TranscriptEvent::SessionStarted {
+            session_id: "s-1".to_string(),
+        },
+    );
+    session.start(DictationVerb::Toggle).await.unwrap();
+    push_chunk(&chunks, 1);
+    assert_eq!(session.pump().await.unwrap(), Pump::Continue);
+    events
+        .send(Err(ProviderError::Server(ServerError::new(
+            "quota_exceeded",
+        ))))
+        .unwrap();
+    assert!(session.pump().await.is_err());
+    let spool = session
+        .status()
+        .spool
+        .clone()
+        .expect("failed take keeps its spool path");
+    assert!(spool.exists());
+
+    let result = session.retry_last().await;
+    assert_eq!(result.action, RetryAction::Pasted);
+    assert!(!spool.exists());
+    assert_eq!(
+        session.status().spool,
+        None,
+        "a successful retry clears the stale Snapshot.spool"
+    );
+}
+
+#[tokio::test]
+async fn empty_retry_clears_the_stale_spool_snapshot() {
+    let harness = harness(Options {
+        batch_text: Some("   ".to_string()),
+        ..Options::default()
+    });
+    let events = harness.events.clone();
+    let chunks = harness.chunks.clone();
+    let mut session = harness.session;
+    send_event(
+        &events,
+        TranscriptEvent::SessionStarted {
+            session_id: "s-1".to_string(),
+        },
+    );
+    session.start(DictationVerb::Toggle).await.unwrap();
+    push_chunk(&chunks, 1);
+    assert_eq!(session.pump().await.unwrap(), Pump::Continue);
+    events
+        .send(Err(ProviderError::Server(ServerError::new(
+            "quota_exceeded",
+        ))))
+        .unwrap();
+    assert!(session.pump().await.is_err());
+    let spool = session.status().spool.clone().unwrap();
+    assert!(spool.exists());
+
+    let result = session.retry_last().await;
+    assert_eq!(result.action, RetryAction::NoSpeech);
+    assert!(!spool.exists());
+    assert_eq!(
+        session.status().spool,
+        None,
+        "an empty retry clears the stale Snapshot.spool"
     );
 }
 
@@ -1321,13 +1449,13 @@ async fn retry_last_keeps_the_take_when_recovered_delivery_fails() {
     let failed = session.retry_last().await;
     assert_eq!(failed.action, RetryAction::Failed);
     assert!(take.exists());
-    assert!(take.with_extension("txt").exists());
+    assert_eq!(fs::read(take.with_extension("txt")).unwrap(), b"");
     assert!(
         failed
             .error
             .as_deref()
             .unwrap()
-            .contains("the text is saved in")
+            .contains("the text is saved in history")
     );
     let second = session.retry_last().await;
     assert_eq!(second.action, RetryAction::NoTake);
@@ -1352,6 +1480,172 @@ async fn retry_last_copies_when_direct_delivery_is_unavailable() {
     assert_eq!(result.action, RetryAction::Copied);
     assert!(!take.exists());
     assert_eq!(harness.injector.deliveries.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn start_cue_plays_at_listening_before_the_provider_connect() {
+    let harness = harness(Options {
+        connect_delay: Duration::from_millis(200),
+        ..Options::default()
+    });
+    let events = harness.events.clone();
+    let (player, mut cues) = tone_player(harness._recordings.path(), true);
+    let mut session = harness.session;
+    session.set_tone_player(player);
+    send_event(
+        &events,
+        TranscriptEvent::SessionStarted {
+            session_id: "s-1".to_string(),
+        },
+    );
+    let mut start = Box::pin(session.start(DictationVerb::Toggle));
+    let cue = tokio::select! {
+        cue = tokio::time::timeout(Duration::from_millis(100), cues.recv()) => {
+            cue.expect("start cue must play before the provider connect completes")
+                .unwrap()
+        }
+        result = &mut start => panic!("start finished before the start cue: {result:?}"),
+    };
+    assert_eq!(cue, "start.wav");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), &mut start)
+            .await
+            .is_err(),
+        "the provider connect must still be pending when the cue plays"
+    );
+    tokio::time::timeout(Duration::from_millis(800), start)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(cues.try_recv().is_err(), "the start cue must not repeat");
+}
+
+#[tokio::test]
+async fn stop_cue_precedes_a_blocked_drain_and_error_cue_follows_failure() {
+    let harness = harness(Options {
+        drain_hang: true,
+        drain_timeout: Duration::from_millis(160),
+        ..Options::default()
+    });
+    let events = harness.events.clone();
+    let chunks = harness.chunks.clone();
+    let (player, mut cues) = tone_player(harness._recordings.path(), true);
+    let mut session = harness.session;
+    session.set_tone_player(player);
+    send_event(
+        &events,
+        TranscriptEvent::SessionStarted {
+            session_id: "s-1".to_string(),
+        },
+    );
+    session.start(DictationVerb::Toggle).await.unwrap();
+    assert_eq!(cues.recv().await.unwrap(), "start.wav");
+    push_chunk(&chunks, 1);
+    assert_eq!(session.pump().await.unwrap(), Pump::Continue);
+
+    let mut stop = Box::pin(session.stop());
+    let stop_cue = tokio::select! {
+        cue = tokio::time::timeout(Duration::from_millis(80), cues.recv()) => {
+            cue.expect("stop cue must play when Finalising begins, before the blocked drain")
+                .unwrap()
+        }
+        result = &mut stop => panic!("stop finished before the stop cue: {result:?}"),
+    };
+    assert_eq!(stop_cue, "stop.wav");
+    let error = tokio::time::timeout(Duration::from_secs(1), stop)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(error, SessionError::DrainTimeout(_)), "{error:?}");
+    assert_eq!(
+        cues.recv().await.unwrap(),
+        "error.wav",
+        "a failed drain plays the error cue after the stop cue"
+    );
+    assert!(cues.try_recv().is_err(), "no duplicate error cue");
+}
+
+#[tokio::test]
+async fn natural_source_end_plays_stop_once_and_connect_failure_plays_error() {
+    let harness1 = harness(Options::default());
+    let events = harness1.events.clone();
+    let chunks = harness1.chunks.clone();
+    let (player, mut cues) = tone_player(harness1._recordings.path(), true);
+    let mut session = harness1.session;
+    session.set_tone_player(player);
+    send_event(
+        &events,
+        TranscriptEvent::SessionStarted {
+            session_id: "s-1".to_string(),
+        },
+    );
+    session.start(DictationVerb::Toggle).await.unwrap();
+    assert_eq!(cues.recv().await.unwrap(), "start.wav");
+    chunks.send(Ok(None)).unwrap();
+    assert_eq!(session.pump().await.unwrap(), Pump::Finished);
+    assert_eq!(
+        cues.recv().await.unwrap(),
+        "stop.wav",
+        "natural source end enters Finalising and plays the stop cue"
+    );
+    assert_eq!(session.pump().await.unwrap(), Pump::Finished);
+    assert!(cues.try_recv().is_err(), "the stop cue must not repeat");
+
+    let harness2 = harness(Options {
+        fail_connect: true,
+        ..Options::default()
+    });
+    let events = harness2.events.clone();
+    let (player, mut cues) = tone_player(harness2._recordings.path(), true);
+    let mut session = harness2.session;
+    session.set_tone_player(player);
+    send_event(
+        &events,
+        TranscriptEvent::SessionStarted {
+            session_id: "s-2".to_string(),
+        },
+    );
+    assert!(session.start(DictationVerb::Toggle).await.is_err());
+    assert_eq!(cues.recv().await.unwrap(), "start.wav");
+    assert_eq!(cues.recv().await.unwrap(), "error.wav");
+    assert!(cues.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn tones_false_silences_cues_and_live_apply_settings_toggles_them() {
+    let harness = harness(Options::default());
+    let events = harness.events.clone();
+    let chunks = harness.chunks.clone();
+    let (player, mut cues) = tone_player(harness._recordings.path(), false);
+    let probe = player.clone();
+    let mut session = harness.session;
+    session.set_tone_player(player);
+    send_event(
+        &events,
+        TranscriptEvent::SessionStarted {
+            session_id: "s-1".to_string(),
+        },
+    );
+    session.start(DictationVerb::Toggle).await.unwrap();
+    push_chunk(&chunks, 1);
+    assert_eq!(session.pump().await.unwrap(), Pump::Continue);
+    session.stop().await.unwrap();
+    assert!(cues.try_recv().is_err(), "tones=false must silence cues");
+
+    let mut on = Settings::default();
+    on.tones = true;
+    session.apply_settings(&on);
+    assert!(
+        probe.enabled(),
+        "settings_set tones=true enables the cue player"
+    );
+    let mut off = Settings::default();
+    off.tones = false;
+    session.apply_settings(&off);
+    assert!(
+        !probe.enabled(),
+        "settings_set tones=false disables cues live"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1680,6 +1974,7 @@ fn process_harness(max_session: Option<Duration>) -> (ProcessHarness, PathBuf) {
             reconnect_fail: false,
             reconnect_started: None,
             applied: Arc::new(Mutex::new(Vec::new())),
+            batch_text: "retry metni".to_string(),
         },
         FakeInjector::default(),
         effects.clone(),
@@ -1689,6 +1984,7 @@ fn process_harness(max_session: Option<Duration>) -> (ProcessHarness, PathBuf) {
             recordings_dir: recordings.path().join("recordings"),
             heartbeat: Duration::from_secs(60),
             drain_timeout: Duration::from_secs(4),
+            cue_player: None,
         },
     );
     (

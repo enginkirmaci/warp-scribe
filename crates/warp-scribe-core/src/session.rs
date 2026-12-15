@@ -20,7 +20,8 @@ use thiserror::Error;
 use crate::audio::{AudioError, PRE_ROLL_CHUNKS, PreRoll, PwRecord, SoundSource};
 use crate::fcitx::AddonClient;
 use crate::inject::{
-    DictationVerb, InjectError, Notifier, PasteSink, Router, StartOutcome, StopOutcome, WindowProbe,
+    DictationVerb, InjectError, Notifier, PasteHistoryResult, PasteSink, Router, StartOutcome,
+    StopOutcome, WindowProbe,
 };
 use crate::key::ApiKey;
 use crate::paths::Paths;
@@ -28,9 +29,10 @@ use crate::provider::{
     BatchError, BatchOptions, BatchTranscript, LiveOptions, LiveSession, ProviderError,
     ScribeProvider, TranscriptEvent, TranscriptionProvider,
 };
-use crate::recovery::{Delivery, RetryBackend, RetryOptions, RetryResult};
+use crate::recovery::{Delivery, RetryAction, RetryBackend, RetryOptions, RetryResult};
 use crate::settings::Settings;
 use crate::spool::{Spool, SpoolError, TakeOutcome, settle_path};
+use crate::tones::{Cue, TonePlayer};
 
 /// The cap on the pre-roll window (and the reconnect gap replay): two seconds
 /// of 100 ms chunks.
@@ -124,6 +126,11 @@ pub struct SessionConfig {
     /// Hard bound on the provider drain at stop; a timeout fails the take and
     /// keeps its WAV for retry instead of hanging the session.
     pub drain_timeout: Duration,
+    /// Cue player owned by the session so start/stop/error play at the old
+    /// lifecycle points (start after the source opens before provider connect,
+    /// stop on entering Finalising before the drain, error on failure).
+    /// `None` disables cues (fake sessions/tests).
+    pub cue_player: Option<TonePlayer>,
 }
 
 impl SessionConfig {
@@ -134,15 +141,23 @@ impl SessionConfig {
             recordings_dir: paths.recordings_dir.clone(),
             heartbeat: Duration::from_secs(2),
             drain_timeout: crate::provider::DRAIN_TIMEOUT + DRAIN_GRACE,
+            cue_player: Some(TonePlayer::new(
+                paths,
+                settings.tones,
+                Arc::new(crate::tones::SystemPlayback),
+            )),
         }
     }
 
     /// Apply live settings without changing where recordings are spooled or
-    /// the heartbeat cadence.
+    /// the heartbeat cadence. Cue playback follows `tones` immediately.
     pub fn apply_settings(&mut self, settings: &Settings) {
         self.model = settings.model.clone();
         self.reconnect_context = settings.reconnect_context;
         self.drain_timeout = crate::provider::DRAIN_TIMEOUT + DRAIN_GRACE;
+        if let Some(player) = &mut self.cue_player {
+            player.set_enabled(settings.tones);
+        }
     }
 }
 
@@ -375,6 +390,13 @@ pub trait SessionInjector {
             "recovered delivery is unavailable".to_string(),
         ))
     }
+    /// Re-paste one history entry at most once (target-verified token commit,
+    /// clipboard copy fallback). Used by the T34/T25 history paste helper.
+    async fn paste_history(&mut self, _text: &str) -> Result<PasteHistoryResult, InjectError> {
+        Err(InjectError::Paste(
+            "history re-paste is unavailable".to_string(),
+        ))
+    }
 }
 
 impl<A, W, P, N> SessionInjector for Router<A, W, P, N>
@@ -414,6 +436,10 @@ where
 
     async fn deliver_recovered(&mut self, text: &str) -> Result<StopOutcome, InjectError> {
         Router::deliver_recovered(self, text).await
+    }
+
+    async fn paste_history(&mut self, text: &str) -> Result<PasteHistoryResult, InjectError> {
+        Router::paste_history(self, text).await
     }
 }
 
@@ -471,6 +497,17 @@ pub trait SessionControl {
     async fn retry_last(&mut self) -> RetryResult {
         RetryResult::no_take()
     }
+    /// Re-paste one history entry at most once with the session's own
+    /// target/token/clipboard seams. Fakes may script their own result.
+    async fn paste_history(&mut self, _text: &str) -> Result<PasteHistoryResult, InjectError> {
+        Err(InjectError::Paste(
+            "history re-paste is unavailable".to_string(),
+        ))
+    }
+    /// Install/override the session-owned cue player. Used by the controller
+    /// to inject a fake or production playback backend; Session already gets a
+    /// production player from `SessionConfig::from_settings`.
+    fn set_tone_player(&mut self, _player: TonePlayer) {}
 }
 
 impl<F, C, I, E> SessionControl for Session<F, C, I, E>
@@ -522,6 +559,14 @@ where
 
     async fn retry_last(&mut self) -> RetryResult {
         Session::retry_last(self).await
+    }
+
+    async fn paste_history(&mut self, text: &str) -> Result<PasteHistoryResult, InjectError> {
+        Session::paste_history(self, text).await
+    }
+
+    fn set_tone_player(&mut self, player: TonePlayer) {
+        Session::set_tone_player(self, player);
     }
 }
 
@@ -660,7 +705,48 @@ where
             connector: &mut self.connector,
             injector: &mut self.injector,
         };
-        crate::recovery::retry_last_with_backend(&options, &mut backend).await
+        let result = crate::recovery::retry_last_with_backend(&options, &mut backend).await;
+        // A successful or empty retry retires the failed take; do not leave its
+        // path as stale `Snapshot.spool`. A quiet NoTake also clears a stale
+        // path whose WAV is already gone (e.g. retried by another caller).
+        if matches!(
+            result.action,
+            RetryAction::Pasted | RetryAction::Copied | RetryAction::NoSpeech
+        ) || (result.action == RetryAction::NoTake
+            && self.spool_path.as_ref().is_some_and(|path| !path.exists()))
+        {
+            self.spool_path = None;
+        }
+        result
+    }
+
+    /// Re-paste one history entry at most once through the session injector.
+    /// Controller-only while idle: an active take keeps its focus token and
+    /// partial state to itself and is refused rather than interrupted. The
+    /// injector verifies the external target and either commits once through
+    /// the focus-token addon or copies to the clipboard; see
+    /// [`Router::paste_history`].
+    pub async fn paste_history(&mut self, text: &str) -> Result<PasteHistoryResult, InjectError> {
+        if matches!(
+            self.phase,
+            Phase::Connecting | Phase::Recording | Phase::Finalising
+        ) {
+            return Err(InjectError::Paste(
+                "a dictation is in progress; stop it before pasting a history entry".to_string(),
+            ));
+        }
+        self.injector.paste_history(text).await
+    }
+
+    /// Replace the session-owned cue player (controller/test injection).
+    pub fn set_tone_player(&mut self, player: TonePlayer) {
+        self.config.cue_player = Some(player);
+    }
+
+    async fn play_cue(&self, cue: Cue) {
+        if let Some(player) = &self.config.cue_player {
+            player.play_quiet(cue).await;
+        }
     }
 
     pub async fn start(&mut self, verb: DictationVerb) -> Result<(), SessionError> {
@@ -699,6 +785,9 @@ where
         self.spool_path = Some(spool.path().to_path_buf());
         let mut source = self.factory.open()?;
         self.effects.listening().await;
+        // Old start-cue point: the source is open and listening has begun,
+        // before the provider connect (which may take a while).
+        self.play_cue(Cue::Start).await;
         let mut pre_roll = PreRoll::new();
 
         let connector = &mut self.connector;
@@ -864,6 +953,9 @@ where
         let snapshot = self.status();
         self.effects.panel(&snapshot).await;
         self.effects.transcribing().await;
+        // Old stop-cue point: entering Finalising, before the drain (also for
+        // a natural source end, which calls stop_inner).
+        self.play_cue(Cue::Stop).await;
 
         if let Some(source) = self.source.as_mut() {
             source.stop().await;
@@ -1090,6 +1182,7 @@ where
         self.source = None;
         self.client = None;
         let _ = self.injector.abort().await;
+        self.play_cue(Cue::Error).await;
         if let Some(spool) = self.spool.take() {
             // Keep the WAV for retry-last: finalise the header, never delete.
             let _ = spool.settle(TakeOutcome::Failure);

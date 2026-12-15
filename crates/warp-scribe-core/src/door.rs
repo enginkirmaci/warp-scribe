@@ -28,6 +28,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use thiserror::Error;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream as TokioTcpStream};
@@ -185,10 +186,12 @@ pub enum Command {
     SettingsSet,
     RetryLast,
     MediaResume,
+    HistoryClear,
+    PasteLast,
 }
 
 impl Command {
-    pub const ALL: [Command; 11] = [
+    pub const ALL: [Command; 13] = [
         Self::Ping,
         Self::Status,
         Self::Start,
@@ -200,6 +203,8 @@ impl Command {
         Self::SettingsSet,
         Self::RetryLast,
         Self::MediaResume,
+        Self::HistoryClear,
+        Self::PasteLast,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -215,6 +220,8 @@ impl Command {
             Self::SettingsSet => "settings_set",
             Self::RetryLast => "retry_last",
             Self::MediaResume => "media_resume",
+            Self::HistoryClear => "history_clear",
+            Self::PasteLast => "paste_last",
         }
     }
 
@@ -242,6 +249,17 @@ pub struct Request {
     pub command: Command,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings: Option<BTreeMap<String, String>>,
+    /// Optional history entry id for `paste_last`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Whether `history_clear` may actually clear; a false/missing value asks
+    /// only for the current entry count.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub confirm: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl std::fmt::Debug for Request {
@@ -253,6 +271,8 @@ impl std::fmt::Debug for Request {
             .field("token", &"<redacted>")
             .field("command", &self.command)
             .field("settings", &self.settings)
+            .field("id", &self.id)
+            .field("confirm", &self.confirm)
             .finish()
     }
 }
@@ -265,6 +285,8 @@ impl Request {
             token: token.into(),
             command,
             settings: None,
+            id: None,
+            confirm: false,
         }
     }
 
@@ -275,6 +297,36 @@ impl Request {
             token: token.into(),
             command: Command::SettingsSet,
             settings: Some(settings),
+            id: None,
+            confirm: false,
+        }
+    }
+
+    /// Ask for the history entry count (`confirm = false`) or clear it
+    /// (`confirm = true`) through the running core.
+    pub fn history_clear(token: impl Into<String>, confirm: bool) -> Self {
+        Self {
+            version: PROTOCOL_VERSION,
+            app: APP_IDENTITY.to_string(),
+            token: token.into(),
+            command: Command::HistoryClear,
+            settings: None,
+            id: None,
+            confirm,
+        }
+    }
+
+    /// Re-paste the newest history entry, or the selected `id`, through the
+    /// core's target-verified paste helper.
+    pub fn paste_last(token: impl Into<String>, id: Option<&str>) -> Self {
+        Self {
+            version: PROTOCOL_VERSION,
+            app: APP_IDENTITY.to_string(),
+            token: token.into(),
+            command: Command::PasteLast,
+            settings: None,
+            id: id.map(str::to_string),
+            confirm: false,
         }
     }
 }
@@ -385,6 +437,13 @@ pub struct Response {
     pub pong: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// The current history entry count for `history_clear` (also present on
+    /// a confirmed clear as 0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_entries: Option<usize>,
+    /// The history re-paste outcome: `"committed"` or `"copied"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paste_outcome: Option<String>,
 }
 
 impl Response {
@@ -398,6 +457,8 @@ impl Response {
             settings: None,
             pong: None,
             note: None,
+            history_entries: None,
+            paste_outcome: None,
         }
     }
 
@@ -432,6 +493,16 @@ impl Response {
 
     pub fn with_note(mut self, note: impl Into<String>) -> Self {
         self.note = Some(note.into());
+        self
+    }
+
+    pub fn with_history_entries(mut self, count: usize) -> Self {
+        self.history_entries = Some(count);
+        self
+    }
+
+    pub fn with_paste_outcome(mut self, outcome: impl Into<String>) -> Self {
+        self.paste_outcome = Some(outcome.into());
         self
     }
 }
@@ -628,6 +699,19 @@ impl DoorClient {
         command: Command,
         settings: Option<BTreeMap<String, String>>,
     ) -> Result<Response, DoorError> {
+        self.request_with(command, settings, None, false)
+    }
+
+    /// Send one command with the optional history-re-paste id or
+    /// history-clear confirmation payload. Public commands have typed helpers
+    /// below; this keeps the wire fields explicit for tests and UI adapters.
+    pub fn request_with(
+        &self,
+        command: Command,
+        settings: Option<BTreeMap<String, String>>,
+        id: Option<String>,
+        confirm: bool,
+    ) -> Result<Response, DoorError> {
         let addr = SocketAddr::from(([127, 0, 0, 1], self.endpoint.port));
         let mut stream =
             TcpStream::connect_timeout(&addr, self.timeout.min(Duration::from_secs(2)))
@@ -645,6 +729,8 @@ impl DoorClient {
             token: self.endpoint.token.clone(),
             command,
             settings,
+            id,
+            confirm,
         };
         let mut line = serde_json::to_string(&request)
             .map_err(|error| DoorError::Protocol(format!("cannot encode the request: {error}")))?;
@@ -729,6 +815,20 @@ impl DoorClient {
     pub fn media_resume(&self) -> Result<Response, DoorError> {
         self.request(Command::MediaResume, None)
     }
+
+    /// Ask the running core to count (`confirm = false`) or clear
+    /// (`confirm = true`) history. The count is in
+    /// [`Response::history_entries`].
+    pub fn history_clear(&self, confirm: bool) -> Result<Response, DoorError> {
+        self.request_with(Command::HistoryClear, None, None, confirm)
+    }
+
+    /// Re-paste the newest history entry, or the selected `id`, through the
+    /// running core. The outcome is in [`Response::paste_outcome`] and the
+    /// safe message in [`Response::note`].
+    pub fn paste_last(&self, id: Option<&str>) -> Result<Response, DoorError> {
+        self.request_with(Command::PasteLast, None, id.map(str::to_string), false)
+    }
 }
 
 fn map_connect_error(error: io::Error) -> DoorError {
@@ -805,6 +905,8 @@ pub fn forward_ping(dir: &Path) -> bool {
 pub(crate) struct DoorCommand {
     pub command: Command,
     pub settings: Option<BTreeMap<String, String>>,
+    pub id: Option<String>,
+    pub confirm: bool,
     pub reply: oneshot::Sender<Response>,
     /// The connection task signals this after writing the reply; the quit
     /// handler waits for it before tearing the runtime down.
@@ -987,6 +1089,46 @@ async fn handle_connection(mut stream: TokioTcpStream, state: DoorState) -> io::
         settings = Some(changes);
     }
 
+    let mut id: Option<String> = None;
+    let mut confirm = false;
+    match command {
+        Command::PasteLast => match object.get("id") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(value)) => {
+                if value.trim().is_empty() {
+                    return write_response(
+                        &mut stream,
+                        &Response::error("paste_last id cannot be empty"),
+                        None,
+                    )
+                    .await;
+                }
+                id = Some(value.clone());
+            }
+            Some(_) => {
+                return write_response(
+                    &mut stream,
+                    &Response::error("paste_last id must be a string"),
+                    None,
+                )
+                .await;
+            }
+        },
+        Command::HistoryClear => match object.get("confirm") {
+            None | Some(Value::Null) => {}
+            Some(Value::Bool(value)) => confirm = *value,
+            Some(_) => {
+                return write_response(
+                    &mut stream,
+                    &Response::error("history_clear confirm must be a boolean"),
+                    None,
+                )
+                .await;
+            }
+        },
+        _ => {}
+    }
+
     match command {
         Command::Ping => write_response(&mut stream, &Response::pong(), None).await,
         Command::Status => {
@@ -1000,7 +1142,9 @@ async fn handle_connection(mut stream: TokioTcpStream, state: DoorState) -> io::
         | Command::SettingsGet
         | Command::SettingsSet
         | Command::RetryLast
-        | Command::MediaResume => {
+        | Command::MediaResume
+        | Command::HistoryClear
+        | Command::PasteLast => {
             let (reply_tx, reply_rx) = oneshot::channel();
             let (finished_tx, finished_rx) = oneshot::channel();
             if state
@@ -1008,6 +1152,8 @@ async fn handle_connection(mut stream: TokioTcpStream, state: DoorState) -> io::
                 .send(DoorCommand {
                     command,
                     settings,
+                    id,
+                    confirm,
                     reply: reply_tx,
                     finished: finished_rx,
                 })

@@ -367,7 +367,6 @@ fn history_search_is_turkish_lenient_and_joins_words() {
         &["history", "--limit"][..],
         &["history", "--limit", "nope"][..],
         &["history", "bogus"][..],
-        &["history", "clear"][..],
     ] {
         let output = run(Some(home), args, &[]);
         assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");

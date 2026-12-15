@@ -46,7 +46,7 @@ use crate::paths::{Env, Paths};
 use crate::recovery::{self, RetryAction, RetryResult};
 use crate::session::{Phase, Pump, SessionControl, SessionError, Snapshot as SessionSnapshot};
 use crate::settings::{self, Settings, SettingsSnapshot};
-use crate::tones::{self, Cue, TonePlayer};
+use crate::tones::{self, TonePlayer};
 
 pub use crate::door::{
     Endpoint, HostEvent, HostRequest, LiveStatus, StatusSnapshot, endpoint, endpoint_in,
@@ -539,6 +539,22 @@ impl CoreHandle {
         self.enqueue(Command::MediaResume)
     }
 
+    /// Ask the running core to count or clear history through its door.
+    /// Blocking; the T25 UI must call this off the GPUI foreground thread.
+    /// `confirm = false` returns the count in `Response::history_entries`.
+    pub fn history_clear(&self, confirm: bool) -> Result<door::Response, DoorError> {
+        self.door_client()?.history_clear(confirm)
+    }
+
+    /// Re-paste the newest history entry or the selected `id` through the
+    /// core's target-verified paste helper. Blocking; the T25 UI must call
+    /// this off the GPUI foreground thread (after hiding its window and
+    /// giving focus back to the external target). The result's `paste_outcome`
+    /// is `committed`/`copied` and `note` is the safe message.
+    pub fn paste_last(&self, id: Option<&str>) -> Result<door::Response, DoorError> {
+        self.door_client()?.paste_last(id)
+    }
+
     /// Last completed stop outcome (`committed`/`copied`/`nothing`), if any.
     pub fn last_outcome(&self) -> Option<String> {
         self.snapshot().last_outcome
@@ -577,6 +593,8 @@ impl CoreHandle {
             .try_send(DoorCommand {
                 command,
                 settings: None,
+                id: None,
+                confirm: false,
                 reply,
                 finished: finished_rx,
             })
@@ -663,7 +681,7 @@ impl std::fmt::Debug for CoreHandle {
 
 #[allow(clippy::too_many_arguments)]
 async fn core_thread_main<S: SessionControl>(
-    session: S,
+    mut session: S,
     env: Env,
     paths: Paths,
     settings: Settings,
@@ -709,10 +727,11 @@ async fn core_thread_main<S: SessionControl>(
     let media = backends.media.as_ref().map(|backend| {
         Media::with_backend_and_verify(&settings, &paths, backend.clone(), backends.media_verify)
     });
-    let tones = backends
-        .tones
-        .as_ref()
-        .map(|playback| TonePlayer::new(&paths, settings.tones, playback.clone()));
+    if let Some(playback) = &backends.tones {
+        // Session owns cue timing (listening/Finalising/failure); the
+        // controller's configured backend overrides its default player.
+        session.set_tone_player(TonePlayer::new(&paths, settings.tones, playback.clone()));
+    }
     let mut controller = Controller {
         env,
         paths,
@@ -729,7 +748,6 @@ async fn core_thread_main<S: SessionControl>(
         media,
         media_engaged: false,
         media_resume_delay: backends.media_resume_delay,
-        tones,
         notifications: backends.notifications,
         commands: controller_commands,
         retry_available: false,
@@ -759,7 +777,6 @@ struct Controller<S: SessionControl> {
     media: Option<Media>,
     media_engaged: bool,
     media_resume_delay: Duration,
-    tones: Option<TonePlayer>,
     notifications: Option<Arc<dyn notify::Backend>>,
     commands: mpsc::Sender<DoorCommand>,
     retry_available: bool,
@@ -799,11 +816,13 @@ impl<S: SessionControl> Controller<S> {
                     let DoorCommand {
                         command,
                         settings,
+                        id,
+                        confirm,
                         reply,
                         finished,
                     } = command;
                     let is_quit = command == Command::Quit;
-                    let response = self.handle_command(command, settings).await;
+                    let response = self.handle_command(command, settings, id, confirm).await;
                     let _ = reply.send(response);
                     if is_quit {
                         // Wait until the connection task has written the reply
@@ -817,7 +836,7 @@ impl<S: SessionControl> Controller<S> {
                 Event::Pump(Ok(Pump::Finished)) => {
                     // Natural clean source end: the session already stopped,
                     // deleted/kept its WAV and entered Idle.
-                    self.finish_take_feedback(true).await;
+                    self.finish_take_feedback().await;
                     let _ = self.refresh_status();
                 }
                 Event::Pump(Ok(Pump::Continue)) => {
@@ -888,12 +907,6 @@ impl<S: SessionControl> Controller<S> {
         self.cache.set_held_players(summaries);
     }
 
-    async fn play_cue(&self, cue: Cue) {
-        if let Some(tones) = &self.tones {
-            tones.play_quiet(cue).await;
-        }
-    }
-
     fn schedule_media_release(&mut self) {
         if self.media_engaged {
             if let Some(media) = &self.media {
@@ -903,10 +916,7 @@ impl<S: SessionControl> Controller<S> {
         }
     }
 
-    async fn finish_take_feedback(&mut self, play_stop: bool) {
-        if play_stop {
-            self.play_cue(Cue::Stop).await;
-        }
+    async fn finish_take_feedback(&mut self) {
         self.schedule_media_release();
         self.prune_recordings();
         self.last_notified_failure = None;
@@ -914,7 +924,6 @@ impl<S: SessionControl> Controller<S> {
     }
 
     async fn on_failure_feedback(&mut self, message: &str) {
-        self.play_cue(Cue::Error).await;
         self.schedule_media_release();
         self.prune_recordings();
         self.refresh_media_summaries().await;
@@ -947,6 +956,8 @@ impl<S: SessionControl> Controller<S> {
                         .try_send(DoorCommand {
                             command: Command::RetryLast,
                             settings: None,
+                            id: None,
+                            confirm: false,
                             reply,
                             finished: finished_rx,
                         })
@@ -1015,6 +1026,8 @@ impl<S: SessionControl> Controller<S> {
         &mut self,
         command: Command,
         settings: Option<BTreeMap<String, String>>,
+        id: Option<String>,
+        confirm: bool,
     ) -> door::Response {
         match command {
             Command::Ping => door::Response::pong(),
@@ -1034,6 +1047,8 @@ impl<S: SessionControl> Controller<S> {
             Command::SettingsSet => self.cmd_settings_set(settings.unwrap_or_default()).await,
             Command::RetryLast => self.cmd_retry_last().await,
             Command::MediaResume => self.cmd_media_resume().await,
+            Command::HistoryClear => self.cmd_history_clear(confirm),
+            Command::PasteLast => self.cmd_paste_last(id).await,
         }
     }
 
@@ -1051,16 +1066,10 @@ impl<S: SessionControl> Controller<S> {
             }
         }
         match self.session.start(verb).await {
-            Ok(()) => {
-                if starting {
-                    self.play_cue(Cue::Start).await;
-                }
-                door::Response::ok(self.refresh_status())
-            }
+            Ok(()) => door::Response::ok(self.refresh_status()),
             Err(error) => {
                 let benign = matches!(error, SessionError::Busy | SessionError::NotStarted);
                 if starting && !benign {
-                    self.play_cue(Cue::Error).await;
                     self.schedule_media_release();
                     self.prune_recordings();
                     self.refresh_media_summaries().await;
@@ -1086,7 +1095,6 @@ impl<S: SessionControl> Controller<S> {
         match self.session.stop().await {
             Ok(_) => {
                 if active {
-                    self.play_cue(Cue::Stop).await;
                     self.schedule_media_release();
                     self.prune_recordings();
                     self.last_notified_failure = None;
@@ -1096,7 +1104,6 @@ impl<S: SessionControl> Controller<S> {
             }
             Err(error) => {
                 if active {
-                    self.play_cue(Cue::Error).await;
                     self.schedule_media_release();
                     self.prune_recordings();
                     self.refresh_media_summaries().await;
@@ -1171,6 +1178,95 @@ impl<S: SessionControl> Controller<S> {
         })
     }
 
+    /// Count or clear the shared history document. Without confirmation the
+    /// response carries the exact count in `history_entries` and changes
+    /// nothing; with confirmation it saves the empty document atomically and
+    /// reports zero. The T25 History view shares this lock, so its own reads/
+    /// deletes cannot race the controller's write.
+    fn cmd_history_clear(&mut self, confirm: bool) -> door::Response {
+        let count = {
+            let history = self
+                .history
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            history.len()
+        };
+        if !confirm {
+            let status = self.refresh_status();
+            return door::Response::ok(status)
+                .with_history_entries(count)
+                .with_note(format!("{count} history entries"));
+        }
+        let result = {
+            let mut history = self
+                .history
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            history.clear()
+        };
+        if let Err(error) = result {
+            return door::Response::error(format!("cannot clear the history: {error}"));
+        }
+        let status = self.refresh_status();
+        door::Response::ok(status)
+            .with_history_entries(0)
+            .with_note("history cleared")
+    }
+
+    /// Re-paste the newest history entry, or the selected id, through the
+    /// session's target-verified paste helper. The response note is safe (no
+    /// transcript) and `paste_outcome` is `"committed"` or `"copied"`; errors
+    /// are returned as `ok: false` without the transcript text.
+    async fn cmd_paste_last(&mut self, id: Option<String>) -> door::Response {
+        if matches!(
+            self.session.phase(),
+            Phase::Connecting | Phase::Recording | Phase::Finalising
+        ) {
+            return door::Response::error(
+                "stop the current dictation before pasting a history entry",
+            );
+        }
+        if id.as_deref().is_some_and(|id| id.trim().is_empty()) {
+            return door::Response::error("paste_last needs a non-empty entry id");
+        }
+        let text = {
+            let history = self
+                .history
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let selected = match id.as_deref() {
+                None => history.entries().last(),
+                Some(id) => history.entries().iter().rev().find(|entry| entry.id == id),
+            };
+            match selected {
+                None => {
+                    let message = match id.as_deref() {
+                        None => "no transcript in the history yet".to_string(),
+                        Some(id) => format!("no history entry with id `{id}`"),
+                    };
+                    return door::Response::error(message);
+                }
+                Some(entry) if entry.text.trim().is_empty() => {
+                    return door::Response::error(format!(
+                        "history entry `{}` has no text to paste",
+                        entry.id
+                    ));
+                }
+                Some(entry) => entry.text.clone(),
+            }
+        };
+        match self.session.paste_history(&text).await {
+            Ok(result) => {
+                let outcome = result.outcome.as_str();
+                let status = self.refresh_status();
+                door::Response::ok(status)
+                    .with_note(result.message)
+                    .with_paste_outcome(outcome)
+            }
+            Err(error) => door::Response::error(error.to_string()),
+        }
+    }
+
     fn cmd_open(&mut self) -> door::Response {
         // The internal queue always receives the request; an external sink is
         // a best-effort mirror for hosts that prefer a channel.
@@ -1232,9 +1328,6 @@ impl<S: SessionControl> Controller<S> {
                     self.session.apply_settings(&self.settings);
                     if let Some(media) = &mut self.media {
                         media.set_enabled(self.settings.pause_media);
-                    }
-                    if let Some(tones) = &mut self.tones {
-                        tones.set_enabled(self.settings.tones);
                     }
                     let _ = self.refresh_status();
                     "saved and applied"

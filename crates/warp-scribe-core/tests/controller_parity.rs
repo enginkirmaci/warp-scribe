@@ -2,7 +2,7 @@
 //! release/recovery, tones and failure notifications, all with fake session,
 //! fake MPRIS, fake cue playback and fake notification backends only.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, FileTimes, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -25,7 +25,6 @@ use warp_scribe_core::recovery::{RetryAction, RetryResult};
 use warp_scribe_core::session::{Phase, Pump, SessionControl, SessionError, Snapshot};
 use warp_scribe_core::settings::Settings;
 use warp_scribe_core::spool::Spool;
-use warp_scribe_core::tones::{PlayFuture, Playback as TonePlayback};
 use warp_scribe_core::usage;
 
 const BUS: &str = "org.mpris.MediaPlayer2.spotify";
@@ -311,44 +310,6 @@ impl MediaBackend for FakeMedia {
     }
 }
 
-#[derive(Clone, Default)]
-struct FakeTones {
-    calls: Arc<Mutex<Vec<PathBuf>>>,
-    fail: Arc<AtomicBool>,
-}
-
-impl FakeTones {
-    fn calls(&self) -> Vec<PathBuf> {
-        self.calls.lock().unwrap().clone()
-    }
-
-    fn names(&self) -> Vec<String> {
-        self.calls()
-            .iter()
-            .filter_map(|path| {
-                path.file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-            })
-            .collect()
-    }
-}
-
-impl TonePlayback for FakeTones {
-    fn play<'a>(&'a self, path: &'a Path) -> PlayFuture<'a> {
-        let calls = self.calls.clone();
-        let fail = self.fail.load(Ordering::SeqCst);
-        let path = path.to_path_buf();
-        Box::pin(async move {
-            calls.lock().unwrap().push(path);
-            if fail {
-                Err("no audio server".to_string())
-            } else {
-                Ok(())
-            }
-        })
-    }
-}
-
 #[derive(Clone)]
 struct FakeNotify {
     supported: Arc<AtomicBool>,
@@ -409,7 +370,6 @@ struct Running {
     state: Shared,
     host: Receiver<HostEvent>,
     media: FakeMedia,
-    tones: FakeTones,
     notifier: FakeNotify,
     _dir: tempfile::TempDir,
 }
@@ -417,7 +377,7 @@ struct Running {
 fn start_fixture_with(
     settings: Option<Settings>,
     setup: impl FnOnce(&Paths),
-    configure: impl FnOnce(ControlConfig, &FakeMedia, &FakeTones, &FakeNotify) -> ControlConfig,
+    configure: impl FnOnce(ControlConfig, &FakeMedia, &FakeNotify) -> ControlConfig,
 ) -> Running {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
@@ -433,7 +393,6 @@ fn start_fixture_with(
     setup(&paths);
     let state = Shared::new();
     let media = FakeMedia::one_playing();
-    let tones = FakeTones::default();
     let notifier = FakeNotify::new(true, None);
     let (tx, rx) = std::sync::mpsc::channel();
     let config = ControlConfig::new(env)
@@ -441,9 +400,8 @@ fn start_fixture_with(
         .with_media(Arc::new(media.clone()))
         .with_media_verify(Duration::ZERO)
         .with_media_resume_delay(Duration::from_millis(150))
-        .with_tones(Arc::new(tones.clone()))
         .with_notifications(Arc::new(notifier.clone()));
-    let config = configure(config, &media, &tones, &notifier);
+    let config = configure(config, &media, &notifier);
     let handle = control::start(
         FakeSession {
             shared: state.clone(),
@@ -457,14 +415,13 @@ fn start_fixture_with(
         state,
         host: rx,
         media,
-        tones,
         notifier,
         _dir: dir,
     }
 }
 
 fn start_fixture(
-    configure: impl FnOnce(ControlConfig, &FakeMedia, &FakeTones, &FakeNotify) -> ControlConfig,
+    configure: impl FnOnce(ControlConfig, &FakeMedia, &FakeNotify) -> ControlConfig,
 ) -> Running {
     start_fixture_with(None, |_| {}, configure)
 }
@@ -533,7 +490,7 @@ fn command_surface_and_status_contract_fields_are_stable() {
     assert!(Command::ALL.contains(&Command::RetryLast));
     assert!(Command::ALL.contains(&Command::MediaResume));
 
-    let running = start_fixture(|config, _, _, _| config);
+    let running = start_fixture(|config, _, _| config);
     let snapshot = running.handle.snapshot();
     assert_eq!(snapshot.last_outcome, None);
     assert!(!snapshot.retry_available);
@@ -565,7 +522,7 @@ fn command_surface_and_status_contract_fields_are_stable() {
 
 #[test]
 fn last_outcome_reports_committed_copied_nothing_and_clears_on_failure() {
-    let running = start_fixture(|config, _, _, _| config);
+    let running = start_fixture(|config, _, _| config);
     let client = client(&running);
 
     for (outcome, expected) in [
@@ -607,7 +564,7 @@ fn last_outcome_reports_committed_copied_nothing_and_clears_on_failure() {
 
 #[test]
 fn core_handle_enqueues_retry_and_media_resume_commands() {
-    let running = start_fixture(|config, _, _, _| config);
+    let running = start_fixture(|config, _, _| config);
     let take = make_take(&running.paths.recordings_dir, SystemTime::now());
     *running.state.retry_results.lock().unwrap() = VecDeque::from([pasted_result("metin", &take)]);
     *running.state.retry_remove.lock().unwrap() = Some(take.clone());
@@ -632,7 +589,7 @@ fn core_handle_enqueues_retry_and_media_resume_commands() {
 
 #[test]
 fn retry_last_records_history_and_usage_once_and_reports_no_transcript() {
-    let running = start_fixture(|config, _, _, _| config);
+    let running = start_fixture(|config, _, _| config);
     let take = make_take(&running.paths.recordings_dir, SystemTime::now());
     wait_until("retry_available after failed take scan", || {
         running.handle.snapshot().retry_available
@@ -704,7 +661,7 @@ fn retry_last_records_history_and_usage_once_and_reports_no_transcript() {
 
 #[test]
 fn retry_last_is_refused_while_a_take_is_active() {
-    let running = start_fixture(|config, _, _, _| config);
+    let running = start_fixture(|config, _, _| config);
     let client = client(&running);
     assert!(client.start().unwrap().ok);
     let refused = client.retry_last().unwrap();
@@ -739,7 +696,7 @@ fn prune_runs_at_startup_and_on_take_completion_and_keeps_the_newest_failed() {
             *setup_old.lock().unwrap() = Some(old);
             *setup_failed.lock().unwrap() = Some(failed);
         },
-        |config, _, _, _| config,
+        |config, _, _| config,
     );
     let old = old_finished.lock().unwrap().clone().unwrap();
     let newest = newest_failed.lock().unwrap().clone().unwrap();
@@ -774,7 +731,7 @@ fn prune_runs_at_startup_and_on_take_completion_and_keeps_the_newest_failed() {
 
 #[test]
 fn media_engages_before_capture_holds_status_and_releases_after_the_delay() {
-    let running = start_fixture(|config, _, _, _| config);
+    let running = start_fixture(|config, _, _| config);
     let client = client(&running);
     assert_eq!(running.media.state().playback, Playback::Playing);
     assert!(running.media.calls().is_empty());
@@ -824,7 +781,7 @@ fn media_engages_before_capture_holds_status_and_releases_after_the_delay() {
 
 #[test]
 fn a_second_take_within_the_release_window_keeps_the_media_hold() {
-    let running = start_fixture(|config, _, _, _| config);
+    let running = start_fixture(|config, _, _| config);
     let client = client(&running);
     assert!(client.start().unwrap().ok);
     assert!(client.stop().unwrap().ok);
@@ -844,8 +801,28 @@ fn a_second_take_within_the_release_window_keeps_the_media_hold() {
 }
 
 #[test]
+fn turning_pause_media_off_during_the_release_delay_still_releases_held_players() {
+    let running = start_fixture(|config, _, _| config);
+    let client = client(&running);
+    assert!(client.start().unwrap().ok);
+    assert!(client.stop().unwrap().ok);
+    // The release timer (150 ms in this fixture) is now pending; a live
+    // settings update disables future media pauses while it waits.
+    let mut changes = BTreeMap::new();
+    changes.insert("pause_media".to_string(), "false".to_string());
+    assert!(client.settings_set(changes).unwrap().ok);
+    wait_until("pending release after pause_media disabled", || {
+        running.media.state().playback == Playback::Playing
+    });
+    wait_until("held players cleared", || {
+        running.handle.snapshot().held_players.is_empty()
+    });
+    assert!(!running.paths.media_pause_file.exists());
+}
+
+#[test]
 fn media_resume_command_resumes_immediately_and_is_idempotent() {
-    let running = start_fixture(|config, _, _, _| config);
+    let running = start_fixture(|config, _, _| config);
     let client = client(&running);
     assert!(client.start().unwrap().ok);
     assert_eq!(running.media.state().playback, Playback::Paused);
@@ -864,7 +841,7 @@ fn media_resume_command_resumes_immediately_and_is_idempotent() {
 
 #[test]
 fn media_quit_releases_held_players_immediately() {
-    let running = start_fixture(|config, _, _, _| config);
+    let running = start_fixture(|config, _, _| config);
     let client = client(&running);
     assert!(client.start().unwrap().ok);
     assert_eq!(running.media.state().playback, Playback::Paused);
@@ -881,7 +858,7 @@ fn media_quit_releases_held_players_immediately() {
 
 #[test]
 fn media_errors_or_no_players_never_fail_dictation() {
-    let running = start_fixture(|config, _, _, _| {
+    let running = start_fixture(|config, _, _| {
         let empty = Arc::new(FakeMedia::empty());
         config.with_media(empty)
     });
@@ -947,52 +924,135 @@ async fn pause_media_false_does_not_engage_but_still_recovers_an_old_ticket() {
     handle.shutdown();
 }
 
+#[test]
+fn failed_retry_with_text_records_history_and_usage_exactly_once() {
+    let running = start_fixture(|config, _, _| config);
+    let take = make_take(&running.paths.recordings_dir, SystemTime::now());
+    wait_until("retry available", || {
+        running.handle.snapshot().retry_available
+    });
+    // Recovery writes an empty private marker and keeps the WAV when both
+    // insertion paths fail; the text is returned in the result for history.
+    fs::write(take.with_extension("txt"), b"").unwrap();
+    *running.state.retry_results.lock().unwrap() = VecDeque::from([RetryResult {
+        action: RetryAction::Failed,
+        text: "kurtarılan metin".to_string(),
+        take: Some(take.clone()),
+        transcript: Some(take.with_extension("txt")),
+        error: Some(
+            "cannot paste the transcript: no focus; the text is saved in history".to_string(),
+        ),
+        model: Some("scribe_v3".to_string()),
+        duration: Duration::from_millis(700),
+    }]);
+    let failed = client(&running).retry_last().unwrap();
+    assert!(!failed.ok);
+    assert!(
+        failed
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("the text is saved in history")
+    );
+    assert!(
+        !failed
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("kurtarılan metin")
+    );
+    assert!(take.exists(), "failed insertion keeps the WAV");
+    assert_eq!(fs::metadata(take.with_extension("txt")).unwrap().len(), 0);
+
+    let entries = running.handle.history().lock().unwrap().entries().to_vec();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].text, "kurtarılan metin");
+    assert_eq!(entries[0].source.as_deref(), Some("retry-last"));
+    assert_eq!(entries[0].outcome.as_deref(), Some("recovered"));
+    let report = usage::Report::from_entries(&entries, warp_scribe_core::history::now_ms());
+    assert_eq!(report.all.dictations, 1);
+    assert_eq!(report.all.duration_ms, 700);
+
+    // The finished marker makes a second retry quiet NoTake: no second history
+    // entry, no second delivery/usage.
+    let second = client(&running).retry_last().unwrap();
+    assert!(second.ok);
+    assert_eq!(running.handle.history().lock().unwrap().entries().len(), 1);
+    let entries = running.handle.history().lock().unwrap().entries().to_vec();
+    let report = usage::Report::from_entries(&entries, warp_scribe_core::history::now_ms());
+    assert_eq!(report.all.dictations, 1);
+}
+
+#[test]
+fn live_settings_set_toggles_media_pause_and_tones() {
+    let running = start_fixture(|config, _, _| config);
+    let client = client(&running);
+    assert!(client.start().unwrap().ok);
+    assert_eq!(running.media.state().playback, Playback::Paused);
+    assert!(client.media_resume().unwrap().ok);
+    assert_eq!(running.media.state().playback, Playback::Playing);
+    assert!(client.stop().unwrap().ok);
+
+    let mut changes = BTreeMap::new();
+    changes.insert("pause_media".to_string(), "false".to_string());
+    changes.insert("tones".to_string(), "false".to_string());
+    assert!(client.settings_set(changes).unwrap().ok);
+    let applied = running
+        .state
+        .applied
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .expect("settings applied");
+    assert!(!applied.pause_media);
+    assert!(!applied.tones);
+    let calls_before = running.media.calls().len();
+    assert!(client.start().unwrap().ok);
+    assert_eq!(
+        running.media.state().playback,
+        Playback::Playing,
+        "turning pause_media off live must stop new engages"
+    );
+    assert!(
+        !running.media.calls()[calls_before..]
+            .iter()
+            .any(|call| call.starts_with("pause:")),
+        "{:?}",
+        running.media.calls()
+    );
+    assert!(client.stop().unwrap().ok);
+
+    let mut changes = BTreeMap::new();
+    changes.insert("pause_media".to_string(), "true".to_string());
+    changes.insert("tones".to_string(), "true".to_string());
+    assert!(client.settings_set(changes).unwrap().ok);
+    let applied = running
+        .state
+        .applied
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .expect("settings applied");
+    assert!(applied.pause_media);
+    assert!(applied.tones);
+    assert!(client.start().unwrap().ok);
+    assert_eq!(
+        running.media.state().playback,
+        Playback::Paused,
+        "turning pause_media back on live must engage the next take"
+    );
+    assert!(client.stop().unwrap().ok);
+}
+
 // ---------------------------------------------------------------------------
 // T28: tones + notifications
 // ---------------------------------------------------------------------------
 
 #[test]
-fn tones_play_start_stop_and_error_and_tolerate_failures() {
-    let running = start_fixture(|config, _, _, _| config);
-    let client = client(&running);
-    assert!(client.start().unwrap().ok);
-    assert_eq!(running.tones.names(), vec!["start.wav"]);
-    assert!(client.stop().unwrap().ok);
-    assert_eq!(running.tones.names(), vec!["start.wav", "stop.wav"]);
-
-    running.state.set_failure("network down", None);
-    let failed = client.start().unwrap();
-    assert!(!failed.ok);
-    assert_eq!(
-        running.tones.names(),
-        vec!["start.wav", "stop.wav", "error.wav"]
-    );
-
-    // A playback failure is tolerated: commands still succeed.
-    running.tones.fail.store(true, Ordering::SeqCst);
-    let played = running.tones.names().len();
-    assert!(client.start().unwrap().ok);
-    assert!(client.stop().unwrap().ok);
-    assert_eq!(running.tones.names().len(), played + 2);
-}
-
-#[test]
-fn tones_false_disables_cues_without_affecting_dictation() {
-    let settings = Settings {
-        tones: false,
-        ..Settings::default()
-    };
-    let running = start_fixture_with(Some(settings), |_| {}, |config, _, _, _| config);
-    let client = client(&running);
-    assert!(client.start().unwrap().ok);
-    assert!(client.stop().unwrap().ok);
-    assert!(running.tones.calls().is_empty());
-    assert!(!running.paths.cues_dir.exists());
-}
-
-#[test]
 fn notifications_show_once_per_failed_take_and_route_retry_when_supported() {
-    let running = start_fixture(|config, _, _, notifier| {
+    let running = start_fixture(|config, _, notifier| {
         notifier.supported.store(true, Ordering::SeqCst);
         *notifier.action.lock().unwrap() = Some("retry".to_string());
         config
@@ -1038,7 +1098,7 @@ fn notifications_show_once_per_failed_take_and_route_retry_when_supported() {
 
 #[test]
 fn notifications_fall_back_plain_when_actions_are_unsupported() {
-    let running = start_fixture(|config, _, _, notifier| {
+    let running = start_fixture(|config, _, notifier| {
         notifier.supported.store(false, Ordering::SeqCst);
         config
     });
@@ -1064,7 +1124,7 @@ fn notifications_still_show_with_popup_and_tones_off() {
     let running = start_fixture_with(
         Some(settings),
         |_| {},
-        |config, _, _, notifier| {
+        |config, _, notifier| {
             notifier.supported.store(false, Ordering::SeqCst);
             config
         },
@@ -1074,12 +1134,11 @@ fn notifications_still_show_with_popup_and_tones_off() {
     wait_until("failure notification with popup/tones off", || {
         running.notifier.requests().len() == 1
     });
-    assert!(running.tones.calls().is_empty());
 }
 
 #[test]
 fn notification_backend_failure_does_not_fail_the_core() {
-    let running = start_fixture(|config, _, _, notifier| {
+    let running = start_fixture(|config, _, notifier| {
         notifier.fail.store(true, Ordering::SeqCst);
         config
     });
@@ -1094,7 +1153,7 @@ fn notification_backend_failure_does_not_fail_the_core() {
 
 #[test]
 fn pump_error_notification_fires_once_and_never_includes_transcript_text() {
-    let running = start_fixture(|config, _, _, notifier| {
+    let running = start_fixture(|config, _, notifier| {
         notifier.supported.store(true, Ordering::SeqCst);
         *notifier.action.lock().unwrap() = Some("retry".to_string());
         config

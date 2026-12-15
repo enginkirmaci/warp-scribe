@@ -20,6 +20,7 @@ use std::fmt;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use thiserror::Error;
 
@@ -27,6 +28,8 @@ use thiserror::Error;
 pub const APP_NAME: &str = "Warp Scribe";
 /// Fixed headline; never a transcript, track title or window title.
 pub const HEADLINE: &str = "Dictation failed";
+/// Fixed headline for lost-live/copy notices (no Retry action).
+pub const NOTICE_SUMMARY: &str = "Dictation notice";
 /// Action id emitted by the Retry button.
 pub const RETRY_ACTION_ID: &str = "retry";
 /// Visible label of the Retry action.
@@ -72,6 +75,70 @@ impl Request {
             } else {
                 Vec::new()
             },
+        }
+    }
+
+    /// A plain lost-live/focus-loss/copy notice: no Retry action, fixed
+    /// headline, sanitized bounded body. Router messages never contain the
+    /// transcript, and callers must not pass keys/titles here.
+    pub fn notice(message: &str) -> Self {
+        Self {
+            app_name: APP_NAME.to_string(),
+            summary: NOTICE_SUMMARY.to_string(),
+            body: notification_body(message),
+            actions: Vec::new(),
+        }
+    }
+}
+
+/// Production-safe [`crate::inject::Notifier`] adapter for Router messages
+/// (lost live, focus change/copy, insertion failed). It sends a plain generic
+/// notification with no Retry action and no transcript/key/title, and never
+/// blocks or fails dictation: the backend call runs on the current tokio
+/// runtime in the background, or on a detached thread when no runtime exists.
+/// Backend errors are ignored.
+#[derive(Clone)]
+pub struct InjectionNotifier {
+    backend: Arc<dyn Backend>,
+}
+
+impl InjectionNotifier {
+    pub fn new(backend: Arc<dyn Backend>) -> Self {
+        Self { backend }
+    }
+
+    /// The production adapter over the standard `notify-send` backend.
+    pub fn system() -> Self {
+        Self::new(Arc::new(SystemNotifier::new()))
+    }
+}
+
+impl std::fmt::Debug for InjectionNotifier {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("InjectionNotifier(<plain notice backend>)")
+    }
+}
+
+impl crate::inject::Notifier for InjectionNotifier {
+    fn notify(&self, message: &str) {
+        let request = Request::notice(message);
+        let backend = self.backend.clone();
+        let send = async move {
+            let _ = backend.notify(&request).await;
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(send);
+        } else {
+            let _ = std::thread::Builder::new()
+                .name("warp-scribe-notify".to_string())
+                .spawn(move || {
+                    if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    {
+                        runtime.block_on(send);
+                    }
+                });
         }
     }
 }

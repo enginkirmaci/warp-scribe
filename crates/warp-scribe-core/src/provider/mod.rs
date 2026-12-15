@@ -168,9 +168,9 @@ impl ProviderError {
 /// A batch transcription failure mapped to a user-facing sentence.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum BatchError {
-    #[error("the ElevenLabs batch request timed out")]
+    #[error("the ElevenLabs batch request timed out; check your network connection and try again")]
     Timeout,
-    #[error("cannot reach ElevenLabs: {0}")]
+    #[error("cannot reach ElevenLabs: {0}; check your network connection and try again")]
     Connect(String),
     #[error("ElevenLabs rejected the API key (401). Check it with `warp-scribe-cli config check`.")]
     Unauthorized,

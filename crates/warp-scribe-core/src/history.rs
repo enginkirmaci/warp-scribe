@@ -275,6 +275,27 @@ impl History {
         self.save()
     }
 
+    /// Remove the entry with `id` and save the document atomically.
+    ///
+    /// Returns `true` when an entry was removed and `false` when no entry
+    /// matched (the file is left untouched in that case). If the save fails,
+    /// the in-memory entry is restored before the error is returned. For the
+    /// T25 History view's Delete row action; callers hold the same lock as the
+    /// controller so no concurrent write can race it.
+    pub fn remove(&mut self, id: &str) -> io::Result<bool> {
+        let Some(index) = self.doc.entries.iter().position(|entry| entry.id == id) else {
+            return Ok(false);
+        };
+        let removed = self.doc.entries.remove(index);
+        match self.save() {
+            Ok(()) => Ok(true),
+            Err(error) => {
+                self.doc.entries.insert(index, removed);
+                Err(error)
+            }
+        }
+    }
+
     /// Write the document atomically: a 0600 temporary file in the same
     /// directory, then `rename` over the target.
     pub fn save(&self) -> io::Result<()> {

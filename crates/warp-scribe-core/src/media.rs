@@ -596,10 +596,13 @@ impl Media {
 
     /// Schedule [`Media::release`] after `delay`, unless another dictation
     /// replaces the ticket first.
+    ///
+    /// Releasing is cleanup, not new pause behaviour: it must still run when
+    /// `pause_media` was turned off while the delay was pending (or before the
+    /// scheduler was called), otherwise the held players would stay silent
+    /// until a crash-recovery start. Only `engage`/`engage_and_wait` check the
+    /// enabled flag.
     pub fn release_after(&self, delay: Duration) {
-        if !self.enabled {
-            return;
-        }
         let Some(id) = lock_std(&self.engaged).clone() else {
             return;
         };

@@ -25,8 +25,9 @@ use crate::audio::{CHANNELS, SAMPLE_RATE};
 pub const WAV_HEADER_BYTES: usize = 44;
 /// The file extension a retry candidate must have.
 pub const WAV_EXTENSION: &str = "wav";
-/// The old per-take transcript sidecar (a finished-take marker). Warp Scribe
-/// never writes one for successful audio; an old sidecar is still respected.
+/// The per-take finished marker (`<take>.txt`). Warp Scribe's retry flow writes
+/// it as an empty metadata-only 0600 file (no transcript text); an old sidecar
+/// containing text is still respected as a finished marker for compatibility.
 pub const TRANSCRIPT_EXTENSION: &str = "txt";
 const MAX_DATA_BYTES: u64 = u32::MAX as u64 - 36;
 
@@ -253,12 +254,12 @@ pub struct Recording {
     pub path: PathBuf,
     pub size: u64,
     pub modified: SystemTime,
-    /// A `<take>.txt` sidecar exists, so the take is finished.
+    /// A `<take>.txt` finished marker exists, so the take is finished.
     pub finished: bool,
 }
 
 impl Recording {
-    /// The transcript copy that would belong to this take.
+    /// The `<take>.txt` finished marker path for this take.
     pub fn transcript_path(&self) -> PathBuf {
         self.path.with_extension(TRANSCRIPT_EXTENSION)
     }
@@ -268,13 +269,15 @@ impl Recording {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FailedTake {
     pub wav: PathBuf,
+    /// The `<take>.txt` finished marker path (empty metadata-only file when
+    /// recovery writes it; named `transcript` for compatibility).
     pub transcript: PathBuf,
     pub modified: SystemTime,
 }
 
 /// Find the newest failed take in `recordings_dir`.
 ///
-/// A finished take has a `<take>.txt` sidecar and is ignored. Only finalised
+/// A finished take has a `<take>.txt` finished marker and is ignored. Only finalised
 /// spools count: the WAV data size is 0 while a spool is still being written,
 /// so a retry during a dictation cannot pick up (and then delete) the take
 /// that is currently being recorded.
@@ -347,7 +350,7 @@ pub fn scan_recordings(recordings_dir: &Path) -> Result<Vec<Recording>, SpoolErr
 
 /// True when `path` itself (not a symlink) is a finalised, unfinished WAV that
 /// can be retried: regular file, `.wav` extension, patched header with audio
-/// and no `<take>.txt` sidecar.
+/// and no `<take>.txt` finished marker.
 pub fn is_retry_candidate(path: &Path) -> bool {
     let Ok(metadata) = fs::symlink_metadata(path) else {
         return false;

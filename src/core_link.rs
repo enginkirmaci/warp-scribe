@@ -26,10 +26,9 @@ use warp_scribe_core::door::HostEvent as DoorHostEvent;
 use warp_scribe_core::fcitx::{AddonClient, AddonError, AddonFuture, ZbusAddonClient};
 use warp_scribe_core::history::{self, Entry, History};
 use warp_scribe_core::inject::WaylandClipboard;
-use warp_scribe_core::inject::{
-    InjectError, InjectSettings, Notifier, Router, Window, WindowProbe,
-};
+use warp_scribe_core::inject::{InjectError, InjectSettings, Router, Window, WindowProbe};
 use warp_scribe_core::key;
+use warp_scribe_core::notify;
 use warp_scribe_core::paths::{Env, Paths};
 use warp_scribe_core::session::{
     PwRecordFactory, RealtimeConnector, Session, SessionConfig, SessionEffects,
@@ -222,19 +221,11 @@ impl WindowProbe for AppWindowProbe {
     }
 }
 
-/// Router notifications (focus lost, copied remainder, insertion failed) go
-/// to the rolling log as plain status sentences, never the transcript.
-struct LogNotifier;
-
-impl Notifier for LogNotifier {
-    fn notify(&self, message: &str) {
-        tracing::info!("{message}");
-    }
-}
-
-/// Session effects for the T21 vertical slice: finished takes with text are
-/// appended to the shared history document with the loaded retention policy.
-/// Media pause, tones, overlays and notifications are T24/T27/T28.
+/// Session effects owned by the app: history appends and the live partial /
+/// level / finish updates for the overlay. Media, tones and failure
+/// notifications are core-owned (the controller's production backends and
+/// the session-owned cue player); the router's lost-live/copy notices go to
+/// the generic desktop notification adapter below.
 struct AppEffects {
     history: Arc<Mutex<History>>,
     /// Live updates to the host's 40 ms pump: partial text, 13-band levels,
@@ -360,7 +351,7 @@ impl SessionEffects for AppEffects {
 type ProductionSession = Session<
     PwRecordFactory,
     RealtimeConnector,
-    Router<AppAddon, AppWindowProbe, WaylandClipboard, LogNotifier>,
+    Router<AppAddon, AppWindowProbe, WaylandClipboard, notify::InjectionNotifier>,
     AppEffects,
 >;
 
@@ -378,7 +369,13 @@ fn build_session(
     let addon = AppAddon::new(Arc::clone(&commit_timeout_ms));
     let window = AppWindowProbe::connect();
     let clipboard = WaylandClipboard::from_settings(&inject_settings);
-    let router = Router::new(addon, window, clipboard, LogNotifier, inject_settings);
+    let router = Router::new(
+        addon,
+        window,
+        clipboard,
+        notify::InjectionNotifier::system(),
+        inject_settings,
+    );
 
     let loaded_key = key::load(paths, env);
     for warning in &loaded_key.warnings {

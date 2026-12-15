@@ -433,6 +433,59 @@ async fn release_after_delays_and_a_new_take_within_the_window_keeps_the_hold() 
 }
 
 #[tokio::test]
+async fn release_after_still_releases_when_pause_media_is_turned_off_during_the_delay() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::one();
+    let mut media = media(&fake, &paths(&dir));
+    assert!(media.engage().await);
+    media.release_after(Duration::from_millis(60));
+    // The live setting is turned off while the release timer is pending.
+    media.set_enabled(false);
+    tokio::time::sleep(Duration::from_millis(140)).await;
+    assert_eq!(
+        fake.state(BUS).playback,
+        Playback::Playing,
+        "a pending release must still run after pause_media is disabled"
+    );
+    assert!(media.ticket().is_none());
+    assert!(
+        !media.engage().await,
+        "disabled media does not engage again"
+    );
+}
+
+#[tokio::test]
+async fn release_after_releases_a_ticket_when_called_while_disabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::one();
+    let mut media = media(&fake, &paths(&dir));
+    assert!(media.engage().await);
+    media.set_enabled(false);
+    media.release_after(Duration::ZERO);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(fake.state(BUS).playback, Playback::Playing);
+    assert!(media.ticket().is_none());
+}
+
+#[tokio::test]
+async fn a_user_resumed_player_is_skipped_on_release() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::one();
+    let media = media(&fake, &paths(&dir));
+    assert!(media.engage().await);
+    let id = media.ticket().expect("a ticket is written").id;
+    // The user resumes playback themselves during the take.
+    fake.set(BUS, |player| player.playback = Playback::Playing);
+    assert!(media.release(Some(&id)).await);
+    assert_eq!(fake.state(BUS).playback, Playback::Playing);
+    assert!(
+        !fake.called(&format!("play:{BUS}")),
+        "release must not call Play on a player the user already resumed"
+    );
+    assert!(media.ticket().is_none());
+}
+
+#[tokio::test]
 async fn nothing_playing_writes_no_ticket() {
     let dir = tempfile::tempdir().unwrap();
     let fake = Fake::new(Vec::new());

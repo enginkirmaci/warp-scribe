@@ -3,9 +3,12 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use warp_scribe_core::inject::Notifier as InjectNotifier;
 use warp_scribe_core::notify::{
-    Backend, Outcome, RETRY_ACTION_ID, Request, SystemNotifier, show_failure,
+    Backend, InjectionNotifier, NOTICE_SUMMARY, Outcome, RETRY_ACTION_ID, Request, SystemNotifier,
+    show_failure,
 };
 
 #[derive(Clone)]
@@ -198,4 +201,114 @@ async fn system_notifier_missing_program_is_unavailable_not_a_crash() {
         error,
         warp_scribe_core::notify::NotifyError::Unavailable(_)
     ));
+}
+
+#[derive(Clone)]
+struct BlockingNotifier {
+    requests: Arc<Mutex<Vec<Request>>>,
+    release: Arc<tokio::sync::Notify>,
+    fail: Arc<AtomicBool>,
+}
+
+impl Backend for BlockingNotifier {
+    fn actions_supported<'a>(&'a self) -> warp_scribe_core::notify::NotifyFuture<'a, bool> {
+        Box::pin(async { false })
+    }
+
+    fn notify<'a>(
+        &'a self,
+        request: &'a Request,
+    ) -> warp_scribe_core::notify::NotifyFuture<
+        'a,
+        Result<Outcome, warp_scribe_core::notify::NotifyError>,
+    > {
+        let requests = self.requests.clone();
+        let release = self.release.clone();
+        let fail = self.fail.load(Ordering::SeqCst);
+        let request = request.clone();
+        Box::pin(async move {
+            requests.lock().unwrap().push(request);
+            release.notified().await;
+            if fail {
+                Err(warp_scribe_core::notify::NotifyError::Failed(
+                    "daemon unavailable".to_string(),
+                ))
+            } else {
+                Ok(Outcome::Dismissed)
+            }
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn injection_notifier_is_plain_background_and_non_fatal() {
+    let backend = BlockingNotifier {
+        requests: Arc::new(Mutex::new(Vec::new())),
+        release: Arc::new(tokio::sync::Notify::new()),
+        fail: Arc::new(AtomicBool::new(false)),
+    };
+    let notifier = InjectionNotifier::new(Arc::new(backend.clone()));
+    let started = std::time::Instant::now();
+    notifier.notify("Focus changed (focus_lost); transcript copied instead of inserted");
+    assert!(
+        started.elapsed() < Duration::from_millis(100),
+        "notify must not wait for the notification backend"
+    );
+    // The request arrives in the background even while the backend is blocked.
+    for _ in 0..100 {
+        if !backend.requests.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let requests = backend.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    assert_eq!(request.summary, NOTICE_SUMMARY);
+    assert_eq!(request.app_name, "Warp Scribe");
+    assert!(
+        request.actions.is_empty(),
+        "copy notices must have no Retry action"
+    );
+    assert!(request.body.contains("Focus changed"));
+    assert!(!request.body.contains("fixture-secret-key"));
+    assert!(!request.body.contains("transcript text"));
+    assert!(!format!("{request:?}").contains("Focus changed"));
+    backend.release.notify_waiters();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(backend.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn injection_notifier_ignores_backend_failure_and_sanitizes_message() {
+    let backend = BlockingNotifier {
+        requests: Arc::new(Mutex::new(Vec::new())),
+        release: Arc::new(tokio::sync::Notify::new()),
+        fail: Arc::new(AtomicBool::new(true)),
+    };
+    backend.release.notify_waiters();
+    let notifier = InjectionNotifier::new(Arc::new(backend.clone()));
+    let long = format!("Live typing stopped (addon_missing): {}", "x".repeat(500));
+    notifier.notify(&long);
+    notifier.notify("second notice");
+    for _ in 0..100 {
+        if backend.requests.lock().unwrap().len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let requests = backend.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].body.chars().count(), 301);
+    assert!(requests[0].body.ends_with('…'));
+    assert!(requests.iter().all(|request| request.actions.is_empty()));
+    // The notifier stays usable after the backend fails (no panic/no poison).
+    notifier.notify("third notice");
+    for _ in 0..100 {
+        if backend.requests.lock().unwrap().len() >= 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(backend.requests.lock().unwrap().len(), 3);
 }

@@ -118,6 +118,27 @@ async fn tones_false_generates_and_plays_nothing() {
 }
 
 #[tokio::test]
+async fn a_failing_player_warns_once_per_player_instance() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = home_paths(&dir);
+    let playback = FakePlayback::default();
+    playback.fail("pw-play is unavailable: No such file or directory");
+    let player = TonePlayer::new(&paths, true, Arc::new(playback));
+
+    player.play_quiet(Cue::Start).await;
+    player.play_quiet(Cue::Stop).await;
+    player.play_quiet(Cue::Error).await;
+    assert_eq!(
+        player.warning_count(),
+        1,
+        "a missing/failing player must warn only once, not on every cue"
+    );
+    // The fallible entry point still reports the failure without warning.
+    assert!(player.play(Cue::Start).await.is_err());
+    assert_eq!(player.warning_count(), 1);
+}
+
+#[tokio::test]
 async fn playback_and_generation_failures_are_tolerated() {
     let dir = tempfile::tempdir().unwrap();
     let paths = home_paths(&dir);

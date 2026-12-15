@@ -3,17 +3,20 @@
 // Portions of this module are derived from omarchy-scribe's recovery.rs (MIT,
 // Copyright (c) 2026 Scribe contributors). The batch call goes through the
 // provider seam and recovered text is recorded in Warp Scribe's history
-// instead of the old app's private sidecar-only flow; the finished sidecar is
-// still kept as the on-disk idempotency marker. See LICENSE/NOTICE.
+// instead of the old app's transcript sidecar; the finished `<take>.txt` is an
+// empty metadata-only on-disk idempotency marker. See LICENSE/NOTICE.
 //! Failed-take recovery, retry-last and pruning (T26).
 //!
 //! A failed dictation keeps its finalised WAV in
 //! `~/.warp/scribe/recordings/`. [`retry_last_with_backend`] turns the newest
 //! retryable take back into text: it batch-transcribes through a
-//! [`RetryBackend`], writes a private finished marker, delivers the text at
-//! most once (paste once, clipboard fallback once), and deletes the WAV on
-//! success. Nothing retries automatically: a retry is another paid request
-//! and is always the user's choice (the failure notification offers it).
+//! [`RetryBackend`], writes an empty private `<take>.txt` finished marker,
+//! delivers the text at most once (paste once, clipboard fallback once), and
+//! deletes the WAV on success. The marker never carries transcript text:
+//! recoverable text lives in Warp Scribe's history (written once by the
+//! controller with source `retry-last`). Nothing retries automatically: a
+//! retry is another paid request and is always the user's choice (the failure
+//! notification offers it).
 //!
 //! [`retry_last`] is the convenience adapter over the provider seam and a
 //! [`PasteSink`]. `Session::retry_last` uses the connector/injector seams so
@@ -26,7 +29,7 @@
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -125,7 +128,9 @@ pub struct RetryResult {
     pub text: String,
     /// The WAV that was selected, when there was one.
     pub take: Option<PathBuf>,
-    /// The `<take>.txt` finished marker, when one was written.
+    /// The `<take>.txt` finished marker, when one was written. It is an empty
+    /// metadata-only file (0600); the transcript text is only in `text` (for
+    /// the controller to record in history), never on disk here.
     pub transcript: Option<PathBuf>,
     /// A failure or warning without the key or the transcript text.
     pub error: Option<String>,
@@ -190,12 +195,12 @@ impl RetryResult {
                 format!("Retried {name}: no speech was detected; the take was removed.")
             }
             RetryAction::Pasted => format!(
-                "Retried {name}: pasted {} characters; transcript saved to {transcript}.",
+                "Retried {name}: pasted {} characters; the text is in history (finished marker {transcript}).",
                 self.text.chars().count()
             ),
             RetryAction::Copied => format!(
-                "Retried {name}: insertion was unavailable, so the text is on the clipboard; \
-                 transcript saved to {transcript}."
+                "Retried {name}: insertion was unavailable, so the text is on the clipboard and \
+                 in history (finished marker {transcript})."
             ),
             RetryAction::Failed => format!(
                 "Cannot retry {name}: {}",
@@ -276,10 +281,12 @@ pub async fn retry_last<P: PasteSink>(
 /// Retry the newest failed take through an arbitrary [`RetryBackend`].
 ///
 /// The order is deliberate: select a retryable finalised WAV, read it, batch
-/// transcribe, write the private `<take>.txt` finished marker *before*
-/// delivery, deliver at most once, then delete the WAV on success. If delivery
-/// fails the WAV and marker stay, so the text remains recoverable and a second
-/// call cannot paste twice. Empty transcript deletes the take with no marker.
+/// transcribe, write the private empty `<take>.txt` finished marker *before*
+/// delivery, deliver at most once, then delete the WAV on success. The marker
+/// holds no transcript text; the caller records `RetryResult::text` in history
+/// exactly once. If delivery fails the WAV and marker stay, so a second call
+/// cannot paste twice and the text remains recoverable in history. Empty
+/// transcript deletes the take with no marker.
 pub async fn retry_last_with_backend<B: RetryBackend>(
     options: &RetryOptions,
     backend: &mut B,
@@ -326,9 +333,11 @@ pub async fn retry_last_with_backend<B: RetryBackend>(
         };
     }
 
-    // Save first: a failed insertion must never lose the text. The private
-    // sidecar is also the finished marker, so a second retry ignores this take.
-    if let Err(error) = write_transcript(&take.transcript, &text) {
+    // Write the empty finished marker first: it protects idempotence (a
+    // second retry ignores this take) while holding no transcript text. The
+    // controller records `text` in history, so a failed insertion stays
+    // recoverable without storing the transcript in this file.
+    if let Err(error) = write_marker(&take.transcript) {
         return failure(Some(take.wav), error.to_string(), model, duration);
     }
 
@@ -338,8 +347,7 @@ pub async fn retry_last_with_backend<B: RetryBackend>(
         Err(delivery_error) => (
             RetryAction::Failed,
             Some(format!(
-                "cannot paste the transcript: {delivery_error}; the text is saved in {}",
-                take.transcript.display()
+                "cannot paste the transcript: {delivery_error}; the text is saved in history"
             )),
         ),
     };
@@ -383,8 +391,12 @@ pub fn retry_available(recordings_dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Write the 0600 transcript copy with a trailing newline atomically.
-fn write_transcript(path: &Path, text: &str) -> Result<(), RecoveryError> {
+/// Write an empty, private (0600) `<take>.txt` finished marker atomically.
+///
+/// The file intentionally contains no transcript text: it is only the on-disk
+/// idempotency marker so a second retry ignores the take. The transcript is
+/// returned in [`RetryResult::text`] and recorded in history by the caller.
+fn write_marker(path: &Path) -> Result<(), RecoveryError> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let file_name = path
         .file_name()
@@ -401,18 +413,14 @@ fn write_transcript(path: &Path, text: &str) -> Result<(), RecoveryError> {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let mut file = match options.open(&temporary) {
+        let file = match options.open(&temporary) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(save_error(path, error)),
         };
-
-        let written = file
-            .write_all(text.as_bytes())
-            .and_then(|()| file.write_all(b"\n"))
-            .and_then(|()| file.sync_all());
+        let synced = file.sync_all();
         drop(file);
-        if let Err(error) = written {
+        if let Err(error) = synced {
             let _ = fs::remove_file(&temporary);
             return Err(save_error(path, error));
         }
@@ -486,7 +494,7 @@ impl PruneReport {
 /// Pure prune planning: decide which finalised WAVs to delete without touching
 /// disk. Everything older than `limits.max_age` goes first; if the remaining
 /// files are over `limits.max_bytes`, the oldest go until the budget is met.
-/// The newest failed take (the only WAV without a `.txt` sidecar) is never
+/// The newest failed take (the only WAV without a `.txt` finished marker) is never
 /// selected, even when it is the oldest or the largest file.
 pub fn plan_prune(recordings: &[Recording], now: SystemTime, limits: &PruneLimits) -> Vec<PathBuf> {
     let protected = recordings
@@ -558,7 +566,7 @@ pub fn prune_now(recordings_dir: &Path) -> Result<PruneReport, RecoveryError> {
 /// Apply [`plan_prune`] to `recordings_dir`.
 ///
 /// Only finalised WAVs are considered, so an in-progress current take is never
-/// touched; `.txt` transcript markers are never deleted.
+/// touched; `.txt` finished markers are never deleted.
 pub fn prune(
     recordings_dir: &Path,
     now: SystemTime,
@@ -601,7 +609,7 @@ pub fn prune(
 pub enum RecoveryError {
     #[error("cannot read the recordings directory: {0}")]
     Directory(String),
-    #[error("cannot save the transcript {path}: {message}")]
+    #[error("cannot write the finished marker {path}: {message}")]
     Save { path: String, message: String },
     #[error("cannot remove {path}: {message}")]
     Remove { path: String, message: String },

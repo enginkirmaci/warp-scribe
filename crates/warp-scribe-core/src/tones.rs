@@ -22,6 +22,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::paths::Paths;
 
@@ -255,7 +256,9 @@ impl Playback for SystemPlayback {
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .kill_on_drop(false);
-            let mut child = command.spawn().map_err(|error| error.to_string())?;
+            let mut child = command
+                .spawn()
+                .map_err(|error| format!("pw-play is unavailable: {error}"))?;
             tokio::spawn(async move {
                 let _ = child.wait().await;
             });
@@ -269,9 +272,21 @@ impl Playback for SystemPlayback {
 /// caller to log and otherwise ignored.
 #[derive(Clone)]
 pub struct TonePlayer {
-    enabled: bool,
+    enabled: Arc<AtomicBool>,
     bank: ToneBank,
     playback: Arc<dyn Playback>,
+    warned: Arc<AtomicBool>,
+}
+
+impl std::fmt::Debug for TonePlayer {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TonePlayer")
+            .field("enabled", &self.enabled.load(Ordering::SeqCst))
+            .field("dir", &self.bank.dir())
+            .field("warned", &self.warned.load(Ordering::SeqCst))
+            .finish_non_exhaustive()
+    }
 }
 
 impl TonePlayer {
@@ -281,18 +296,19 @@ impl TonePlayer {
 
     pub fn at(dir: impl Into<PathBuf>, enabled: bool, playback: Arc<dyn Playback>) -> Self {
         Self {
-            enabled,
+            enabled: Arc::new(AtomicBool::new(enabled)),
             bank: ToneBank::at(dir),
             playback,
+            warned: Arc::new(AtomicBool::new(false)),
         }
     }
 
     pub fn set_enabled(&mut self, enabled: bool) {
-        self.enabled = enabled;
+        self.enabled.store(enabled, Ordering::SeqCst);
     }
 
     pub fn enabled(&self) -> bool {
-        self.enabled
+        self.enabled.load(Ordering::SeqCst)
     }
 
     pub fn bank(&self) -> &ToneBank {
@@ -303,7 +319,7 @@ impl TonePlayer {
     /// and succeeds. A generation/playback failure is returned as a readable
     /// sentence without touching the dictation state.
     pub async fn play(&self, cue: Cue) -> Result<(), String> {
-        if !self.enabled {
+        if !self.enabled() {
             return Ok(());
         }
         let path = self
@@ -313,12 +329,21 @@ impl TonePlayer {
         self.playback.play(&path).await
     }
 
-    /// Play without making the caller handle a failure (used by the
-    /// controller on phase transitions).
+    /// Play without making the caller handle a failure. A failing player/cache
+    /// is warned about once per player instance, then silently ignored, so a
+    /// missing `pw-play` never spams logs or fails/aborts dictation.
     pub async fn play_quiet(&self, cue: Cue) {
-        if let Err(error) = self.play(cue).await {
+        if let Err(error) = self.play(cue).await
+            && !self.warned.swap(true, Ordering::SeqCst)
+        {
             tracing::warn!("cue playback skipped: {error}");
         }
+    }
+
+    /// Whether the one-time cue failure warning has been emitted (for
+    /// diagnostics/tests).
+    pub fn warning_count(&self) -> usize {
+        usize::from(self.warned.load(Ordering::SeqCst))
     }
 }
 

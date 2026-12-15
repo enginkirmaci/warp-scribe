@@ -11,6 +11,7 @@
 //! `doctor` and `verify-key` are standalone read-only diagnostics/key checks
 //! from `warp-scribe-core`'s doctor module; they never start the app.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io;
 use std::process::ExitCode;
@@ -28,7 +29,7 @@ use warp_scribe_core::key;
 use warp_scribe_core::media::{self, Hold, TICKET_VERSION, Ticket};
 use warp_scribe_core::paths::{Env, Paths};
 use warp_scribe_core::provider;
-use warp_scribe_core::settings::{self, ClipboardMode, Settings};
+use warp_scribe_core::settings::{self, ClipboardMode, Settings, SettingsSnapshot};
 use warp_scribe_core::transcribe;
 use warp_scribe_core::usage;
 
@@ -57,19 +58,26 @@ Commands:
                            list history, newest first (default limit 20; 0 = all)
   history search <text> [--json] [--limit N]
                            Turkish-lenient search, newest first
+  history clear [--yes]    app-required: count entries; --yes clears them
   usage [--json]           dictation totals this month (UTC) and all time
   copy-last [--id <entry>] copy the newest (or selected) history text to the clipboard
+  paste-last [--id <entry>]
+                           app-required: re-paste one history entry once; falls back to copy
   media [status] [--json]  show the players held by the MPRIS ticket (read-only)
   media resume             give held players back; works with the app stopped
   transcribe --file <wav> [--mode batch|realtime] [--json] [--events] [--pace realtime|none]
                            transcribe a WAV through Scribe (standalone)
+  settings [--json] | settings get [--json] | settings set <key> <value> ...
+                           app-required: read or validate/apply settings through the running app
+  retry-last               app-required: retry the newest failed recording once
   --help, -h               show this help
   --version, -V            print the support line and exit
 
 The lifecycle commands never launch the app: with no running Warp Scribe they
-exit 1 with `Warp Scribe is not running`. `status --json` prints the door's
-status snapshot as one JSON object; the human form names the live
-capability/fallback state.
+exit 1 with `Warp Scribe is not running`. There is no `daemon` command: the
+tray app owns the core, and `quit` asks it to exit gracefully. `status --json`
+prints the door's status snapshot as one JSON object; the human form names the
+live capability/fallback state and any held players.
 
 Addon commands write only user-owned files (under ~/.warp, ~/.local/share and
 ~/.config or their XDG overrides); they never write system directories, never
@@ -77,7 +85,10 @@ restart fcitx5, and print every file action plus manual fallback/restart steps.
 `doctor` is read-only and never starts the app; `verify-key` and
 `doctor --online` use a network handshake that uploads no audio.
 The standalone config/history/usage/copy-last/media/transcribe commands never
-launch or require the running GUI; see each command's `--help` for flags.
+launch or require the running GUI. App-required commands (`history clear`,
+`paste-last`, `settings`, `retry-last` and the lifecycle verbs) talk only to
+the running app's door and never launch it; see each command's `--help` for
+flags.
 ";
 
 const ADDON_USAGE: &str = "\
@@ -108,11 +119,15 @@ Usage: warp-scribe-cli config path|check
 const HISTORY_USAGE: &str = "\
 Usage: warp-scribe-cli history [--json] [--limit N]
        warp-scribe-cli history search <text> [--json] [--limit N]
+       warp-scribe-cli history clear [--yes]
 
 Read the versioned history file without the running app. Newest first; the
 default limit is 20 and --limit 0 shows every entry. Search is case-insensitive
 and Turkish-lenient (İ/ı/I/i). JSON is a pretty array of history entries.
-`history clear` is app-required and belongs to the live CLI command set.";
+App-required `history clear` talks to the running app through its door and
+never launches it: without --yes it reports the exact entry count and exits 0;
+with --yes it clears the history and prints `history cleared`. It never
+removes the file itself from the CLI.";
 
 const USAGE_USAGE: &str = "\
 Usage: warp-scribe-cli usage [--json]
@@ -127,6 +142,17 @@ Copy the newest history entry, or the selected `--id` entry from
 `warp-scribe-cli history --json`, to the Wayland clipboard with `wl-copy`.
 Standalone: the app does not need to be running.";
 
+const PASTE_LAST_USAGE: &str = "\
+Usage: warp-scribe-cli paste-last [--id <entry>]
+
+Re-paste the newest history entry, or the selected id from
+`warp-scribe-cli history --json`, through the running Warp Scribe
+(app-required; this command never launches it). The core verifies the external
+target with a live fcitx focus token, inserts once, and otherwise copies the
+text to the clipboard with a clear message. It never prints the transcript.
+Missing/empty --id is a usage error (exit 2); no entry, an empty entry, a busy
+take or a failed paste reports a clear error and exits 1.";
+
 const MEDIA_USAGE: &str = "\
 Usage: warp-scribe-cli media [status] [--json]
        warp-scribe-cli media resume
@@ -135,6 +161,38 @@ Usage: warp-scribe-cli media [status] [--json]
           read-only (missing or unreadable ticket is an empty success)
   resume  give the held players back and retire the ticket; works with the
           app stopped (the app also recovers crash tickets at start)";
+
+const SETTINGS_USAGE: &str = "\
+Usage: warp-scribe-cli settings [--json]
+       warp-scribe-cli settings get [--json]
+       warp-scribe-cli settings set <key> <value> [<key> <value> ...] [--json]
+
+Read or change settings through the running Warp Scribe (the app must be
+running; this command never launches it). `settings` and `settings get` print
+the full settings snapshot; `settings set` validates, writes atomically and
+applies live. `--json` prints the snapshot as one JSON object.
+
+Keys (26): model, language, commit, vad_silence_threshold_secs, keyterms,
+filter_background_audio, multilang_mode, secondary_languages,
+keepalive_interval_ms, reconnect_context, inject, live_preedit, hold_live,
+commit_timeout_ms, clipboard, paste_settle_ms, show_popup, tones, pause_media,
+max_session_secs, history, history_retention_days, history_retention_entries,
+start_at_login, close_to_tray, reduce_motion.
+
+`keyterms` and `secondary_languages` take comma-separated lists. `osd` was
+renamed `show_popup`; `keep_audio` and `key_file` are not settings. Only
+`keyterms` can change during a take; other edits are refused until it ends.
+The API key value is never printed: only whether a key is present.";
+
+const RETRY_LAST_USAGE: &str = "\
+Usage: warp-scribe-cli retry-last
+
+Ask the running Warp Scribe to transcribe its newest failed recording once and
+deliver it at most once (pressing again cannot double-paste). App-required:
+missing app prints `Warp Scribe is not running` and exits 1. A success prints
+the controller's safe summary (for example `No failed recording to retry.` or
+the transcript destination) without the transcript text; a failure exits 1
+with the next-step error.";
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
@@ -173,8 +231,11 @@ fn main() -> ExitCode {
         "history" => history_command(&rest),
         "usage" => usage_command(&rest),
         "copy-last" => copy_last_command(&rest),
+        "paste-last" => paste_last_command(&rest),
         "media" => media_command(&rest),
         "transcribe" => transcribe_command(&rest),
+        "settings" => settings_command(&rest),
+        "retry-last" => retry_last_command(&rest),
         other => usage_error(Some(&format!("unknown command `{other}`"))),
     }
 }
@@ -367,6 +428,21 @@ fn history_command(rest: &[String]) -> ExitCode {
         index += 1;
     }
 
+    if rest.first().map(String::as_str) == Some("clear") {
+        let mut yes = false;
+        for arg in &rest[1..] {
+            match arg.as_str() {
+                "--yes" => yes = true,
+                other => {
+                    eprintln!("{PROGRAM}: unknown history argument `{other}`");
+                    eprintln!("{HISTORY_USAGE}");
+                    return ExitCode::from(2);
+                }
+            }
+        }
+        return history_clear_command(yes);
+    }
+
     let env = Env::from_process();
     let paths = match Paths::discover(&env) {
         Ok(paths) => paths,
@@ -465,6 +541,141 @@ fn usage_command(rest: &[String]) -> ExitCode {
         println!("{}", report.render());
     }
     ExitCode::SUCCESS
+}
+
+fn history_clear_command(yes: bool) -> ExitCode {
+    let env = Env::from_process();
+    let paths = match Paths::discover(&env) {
+        Ok(paths) => paths,
+        Err(error) => {
+            eprintln!("{PROGRAM}: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let client = match DoorClient::from_paths(&paths) {
+        Ok(client) => client,
+        Err(DoorError::NotRunning) => {
+            eprintln!("Warp Scribe is not running");
+            return ExitCode::FAILURE;
+        }
+        Err(error) => {
+            eprintln!("{PROGRAM}: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match client.history_clear(yes) {
+        Ok(response) if response.ok => {
+            if yes {
+                println!("{}", response.note.as_deref().unwrap_or("history cleared"));
+                ExitCode::SUCCESS
+            } else {
+                let Some(count) = response.history_entries else {
+                    eprintln!("{PROGRAM}: the door response carried no history entry count");
+                    return ExitCode::FAILURE;
+                };
+                println!("This removes {count} history entries.");
+                println!("Run `warp-scribe-cli history clear --yes` to confirm.");
+                ExitCode::SUCCESS
+            }
+        }
+        Ok(response) => {
+            eprintln!(
+                "{PROGRAM}: {}",
+                response.error.unwrap_or_else(|| {
+                    "the running Warp Scribe refused the history clear".to_string()
+                })
+            );
+            ExitCode::FAILURE
+        }
+        Err(DoorError::NotRunning) => {
+            eprintln!("Warp Scribe is not running");
+            ExitCode::FAILURE
+        }
+        Err(error) => {
+            eprintln!("{PROGRAM}: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn paste_last_command(rest: &[String]) -> ExitCode {
+    if rest.iter().any(|arg| arg == "--help" || arg == "-h") {
+        println!("{PASTE_LAST_USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    let mut id: Option<String> = None;
+    let mut iter = rest.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--id" {
+            match iter.next() {
+                Some(value) if !value.trim().is_empty() => id = Some(value.clone()),
+                _ => {
+                    eprintln!(
+                        "{PROGRAM}: --id needs an entry id from `warp-scribe-cli history --json`"
+                    );
+                    return ExitCode::from(2);
+                }
+            }
+        } else if let Some(value) = arg.strip_prefix("--id=") {
+            if value.trim().is_empty() {
+                eprintln!(
+                    "{PROGRAM}: --id needs an entry id from `warp-scribe-cli history --json`"
+                );
+                return ExitCode::from(2);
+            }
+            id = Some(value.to_string());
+        } else {
+            eprintln!("{PROGRAM}: unknown argument `{arg}`");
+            eprintln!("{PASTE_LAST_USAGE}");
+            return ExitCode::from(2);
+        }
+    }
+    let env = Env::from_process();
+    let paths = match Paths::discover(&env) {
+        Ok(paths) => paths,
+        Err(error) => {
+            eprintln!("{PROGRAM}: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let client = match DoorClient::from_paths(&paths) {
+        Ok(client) => client,
+        Err(DoorError::NotRunning) => {
+            eprintln!("Warp Scribe is not running");
+            return ExitCode::FAILURE;
+        }
+        Err(error) => {
+            eprintln!("{PROGRAM}: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match client.paste_last(id.as_deref()) {
+        Ok(response) if response.ok => {
+            if let Some(note) = &response.note {
+                // Safe summary only: character count or clipboard fallback
+                // reason; the transcript itself is never printed.
+                println!("{note}");
+            }
+            ExitCode::SUCCESS
+        }
+        Ok(response) => {
+            eprintln!(
+                "{PROGRAM}: {}",
+                response
+                    .error
+                    .unwrap_or_else(|| "the running Warp Scribe refused the paste".to_string())
+            );
+            ExitCode::FAILURE
+        }
+        Err(DoorError::NotRunning) => {
+            eprintln!("Warp Scribe is not running");
+            ExitCode::FAILURE
+        }
+        Err(error) => {
+            eprintln!("{PROGRAM}: {error}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn copy_last_command(rest: &[String]) -> ExitCode {
@@ -714,6 +925,234 @@ fn transcribe_setup_failure(options: &transcribe::Options, error: String) -> Exi
     }
     eprintln!("{PROGRAM}: {error}");
     ExitCode::FAILURE
+}
+
+fn settings_command(rest: &[String]) -> ExitCode {
+    if rest.iter().any(|arg| arg == "--help" || arg == "-h") {
+        println!("{SETTINGS_USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    let mut rest = rest.to_vec();
+    let json = rest.iter().any(|arg| arg == "--json");
+    rest.retain(|arg| arg != "--json");
+
+    enum Request {
+        Get,
+        Set(BTreeMap<String, String>),
+    }
+    let request = match rest.first().map(String::as_str) {
+        None | Some("get") => {
+            if rest.len() > 1 {
+                eprintln!("{PROGRAM}: settings takes no arguments after `get`");
+                eprintln!("{SETTINGS_USAGE}");
+                return ExitCode::from(2);
+            }
+            Request::Get
+        }
+        Some("set") => {
+            let pairs = &rest[1..];
+            if pairs.is_empty() || !pairs.len().is_multiple_of(2) {
+                eprintln!("{PROGRAM}: settings set needs key/value pairs");
+                eprintln!("{SETTINGS_USAGE}");
+                return ExitCode::from(2);
+            }
+            let mut changes = BTreeMap::new();
+            for pair in pairs.chunks(2) {
+                changes.insert(pair[0].clone(), pair[1].clone());
+            }
+            Request::Set(changes)
+        }
+        Some(other) => {
+            eprintln!("{PROGRAM}: unknown settings argument `{other}`");
+            eprintln!("{SETTINGS_USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let env = Env::from_process();
+    let paths = match Paths::discover(&env) {
+        Ok(paths) => paths,
+        Err(error) => {
+            eprintln!("{PROGRAM}: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let client = match DoorClient::from_paths(&paths) {
+        Ok(client) => client,
+        Err(DoorError::NotRunning) => {
+            eprintln!("Warp Scribe is not running");
+            return ExitCode::FAILURE;
+        }
+        Err(error) => {
+            eprintln!("{PROGRAM}: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let response = match request {
+        Request::Get => client.settings_get(),
+        Request::Set(changes) => client.settings_set(changes),
+    };
+    match response {
+        Ok(response) if response.ok => {
+            let Some(settings) = &response.settings else {
+                eprintln!("{PROGRAM}: the door response carried no settings snapshot");
+                return ExitCode::FAILURE;
+            };
+            match render_settings(settings, json) {
+                Ok(text) => println!("{text}"),
+                Err(error) => {
+                    eprintln!("{PROGRAM}: {error}");
+                    return ExitCode::FAILURE;
+                }
+            }
+            if let Some(note) = &response.note {
+                eprintln!("{PROGRAM}: {note}");
+            }
+            ExitCode::SUCCESS
+        }
+        Ok(response) => {
+            eprintln!(
+                "{PROGRAM}: {}",
+                response.error.unwrap_or_else(|| {
+                    "the running Warp Scribe refused the settings request".to_string()
+                })
+            );
+            ExitCode::FAILURE
+        }
+        Err(DoorError::NotRunning) => {
+            eprintln!("Warp Scribe is not running");
+            ExitCode::FAILURE
+        }
+        Err(error) => {
+            eprintln!("{PROGRAM}: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Render the full settings snapshot (path + all schema fields + key presence,
+/// never the key) for the CLI. JSON is one compact object with the same shape
+/// as the door snapshot (flattened settings plus `path` and `key_present`).
+fn render_settings(settings: &SettingsSnapshot, json: bool) -> Result<String, String> {
+    if json {
+        return serde_json::to_string(settings)
+            .map_err(|error| format!("cannot encode the settings as JSON: {error}"));
+    }
+    let s = &settings.settings;
+    let list = |values: &[String]| {
+        if values.is_empty() {
+            "none".to_string()
+        } else {
+            values.join(", ")
+        }
+    };
+    let window = match s.window_box {
+        Some(window_box) => format!(
+            "x={} y={} w={} h={}",
+            window_box.x, window_box.y, window_box.w, window_box.h
+        ),
+        None => "none".to_string(),
+    };
+    let lines = vec![
+        format!("config: {}", settings.path),
+        format!("model: {}", s.model),
+        format!("language: {}", s.language),
+        format!("commit: {}", s.commit),
+        format!(
+            "vad_silence_threshold_secs: {}",
+            s.vad_silence_threshold_secs
+        ),
+        format!("keyterms: {}", list(&s.keyterms)),
+        format!("filter_background_audio: {}", s.filter_background_audio),
+        format!("multilang_mode: {}", s.multilang_mode),
+        format!("secondary_languages: {}", list(&s.secondary_languages)),
+        format!("keepalive_interval_ms: {}", s.keepalive_interval_ms),
+        format!("reconnect_context: {}", s.reconnect_context),
+        format!("inject: {}", s.inject),
+        format!("show_popup: {}", s.show_popup),
+        format!("tones: {}", s.tones),
+        format!("pause_media: {}", s.pause_media),
+        format!("live_preedit: {}", s.live_preedit),
+        format!("hold_live: {}", s.hold_live),
+        format!("commit_timeout_ms: {}", s.commit_timeout_ms),
+        format!("clipboard: {}", s.clipboard),
+        format!("paste_settle_ms: {}", s.paste_settle_ms),
+        format!("max_session_secs: {}", s.max_session_secs),
+        format!("history: {}", s.history),
+        format!("history_retention_days: {}", s.history_retention_days),
+        format!("history_retention_entries: {}", s.history_retention_entries),
+        format!("start_at_login: {}", s.start_at_login),
+        format!("close_to_tray: {}", s.close_to_tray),
+        format!("reduce_motion: {}", s.reduce_motion),
+        format!("window_box: {window}"),
+        format!(
+            "key: {}",
+            if settings.key_present {
+                "present"
+            } else {
+                "missing"
+            }
+        ),
+    ];
+    Ok(lines.join("\n"))
+}
+
+fn retry_last_command(rest: &[String]) -> ExitCode {
+    if rest.iter().any(|arg| arg == "--help" || arg == "-h") {
+        println!("{RETRY_LAST_USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    if let Some(extra) = rest.first() {
+        eprintln!("{PROGRAM}: unexpected argument `{extra}` for retry-last");
+        eprintln!("{RETRY_LAST_USAGE}");
+        return ExitCode::from(2);
+    }
+    let env = Env::from_process();
+    let paths = match Paths::discover(&env) {
+        Ok(paths) => paths,
+        Err(error) => {
+            eprintln!("{PROGRAM}: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let client = match DoorClient::from_paths(&paths) {
+        Ok(client) => client,
+        Err(DoorError::NotRunning) => {
+            eprintln!("Warp Scribe is not running");
+            return ExitCode::FAILURE;
+        }
+        Err(error) => {
+            eprintln!("{PROGRAM}: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match client.retry_last() {
+        Ok(response) if response.ok => {
+            if let Some(note) = &response.note {
+                // The controller's safe summary names the outcome/destination,
+                // never the transcript text or key.
+                println!("{note}");
+            }
+            ExitCode::SUCCESS
+        }
+        Ok(response) => {
+            eprintln!(
+                "{PROGRAM}: {}",
+                response
+                    .error
+                    .unwrap_or_else(|| "the running Warp Scribe refused the retry".to_string())
+            );
+            ExitCode::FAILURE
+        }
+        Err(DoorError::NotRunning) => {
+            eprintln!("Warp Scribe is not running");
+            ExitCode::FAILURE
+        }
+        Err(error) => {
+            eprintln!("{PROGRAM}: {error}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn lifecycle(command: Command, rest: &[String]) -> ExitCode {

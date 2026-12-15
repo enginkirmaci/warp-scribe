@@ -253,7 +253,11 @@ async fn retry_success_batches_delivers_once_saves_marker_and_deletes_wav() {
     let transcript = take.with_extension(TRANSCRIPT_EXTENSION);
     assert_eq!(result.transcript.as_deref(), Some(transcript.as_path()));
     assert_eq!(result.error, None);
-    assert_eq!(fs::read_to_string(&transcript).unwrap(), "merhaba dünya\n");
+    assert_eq!(
+        fs::read(&transcript).unwrap(),
+        b"",
+        "the finished marker must be metadata-only (no transcript text)"
+    );
     assert_eq!(mode(&transcript), 0o600);
     assert!(!take.exists(), "a retried success deletes the WAV");
     assert_eq!(paste.calls(), vec!["paste:merhaba dünya"]);
@@ -261,7 +265,9 @@ async fn retry_success_batches_delivers_once_saves_marker_and_deletes_wav() {
 
     let line = result.line();
     assert!(line.contains("pasted 13 characters"), "{line}");
+    assert!(line.contains("in history"), "{line}");
     assert!(line.contains(&transcript.display().to_string()), "{line}");
+    assert!(!line.contains("transcript saved to"), "{line}");
     assert!(!line.contains("merhaba"), "{line}");
     assert!(!format!("{result:?}").contains("merhaba"));
     assert!(!format!("{result:?}").contains(KEY));
@@ -331,15 +337,17 @@ async fn missing_key_after_a_failed_take_keeps_the_wav_and_names_the_next_step()
 
 #[tokio::test]
 async fn provider_failures_keep_the_wav_and_never_echo_the_key_or_transcript() {
-    for (error, needle) in [
-        (BatchError::Unauthorized, "rejected the API key"),
-        (BatchError::QuotaExceeded, "quota is exhausted"),
+    for (kind, error, needle) in [
+        ("auth", BatchError::Unauthorized, "rejected the API key"),
+        ("quota", BatchError::QuotaExceeded, "quota is exhausted"),
         (
+            "server",
             BatchError::ServerError { status: 500 },
             "server error (HTTP 500)",
         ),
-        (BatchError::Timeout, "timed out"),
+        ("timeout", BatchError::Timeout, "timed out"),
         (
+            "connect",
             BatchError::Connect("offline".to_string()),
             "cannot reach ElevenLabs",
         ),
@@ -353,6 +361,12 @@ async fn provider_failures_keep_the_wav_and_never_echo_the_key_or_transcript() {
         assert!(result.text.is_empty());
         let message = result.error.as_deref().unwrap();
         assert!(message.contains(needle), "{message}");
+        if matches!(kind, "timeout" | "connect") {
+            assert!(
+                message.contains("check your network connection and try again"),
+                "retry errors must name the next step: {message}"
+            );
+        }
         assert!(!message.contains(KEY), "{message}");
         assert!(take.exists(), "a provider failure keeps the WAV");
         assert!(!take.with_extension(TRANSCRIPT_EXTENSION).exists());
@@ -393,9 +407,12 @@ async fn paste_failure_falls_back_to_one_clipboard_copy() {
         ]
     );
     let transcript = take.with_extension(TRANSCRIPT_EXTENSION);
-    assert_eq!(fs::read_to_string(&transcript).unwrap(), "pano metni\n");
+    assert_eq!(fs::read(&transcript).unwrap(), b"");
     assert!(!take.exists());
-    assert!(result.line().contains("clipboard"), "{}", result.line());
+    let line = result.line();
+    assert!(line.contains("clipboard"), "{line}");
+    assert!(line.contains("in history"), "{line}");
+    assert!(!line.contains("pano metni"), "{line}");
 }
 
 #[tokio::test]
@@ -410,13 +427,17 @@ async fn failed_insertion_keeps_wav_and_marker_and_never_pastes_twice() {
     assert_eq!(result.action, RetryAction::Failed);
     assert_eq!(result.text, SENTINEL);
     let message = result.error.as_deref().unwrap();
-    assert!(message.contains("the text is saved in"), "{message}");
+    assert!(
+        message.contains("the text is saved in history"),
+        "{message}"
+    );
     assert!(!message.contains(SENTINEL), "{message}");
     assert!(!message.contains(KEY), "{message}");
     let transcript = take.with_extension(TRANSCRIPT_EXTENSION);
     assert_eq!(
-        fs::read_to_string(&transcript).unwrap(),
-        format!("{SENTINEL}\n")
+        fs::read(&transcript).unwrap(),
+        b"",
+        "the marker must not store the transcript when insertion fails"
     );
     assert!(take.exists(), "both delivery paths failed, so keep the WAV");
     assert_eq!(mode(&transcript), 0o600);
@@ -425,9 +446,9 @@ async fn failed_insertion_keeps_wav_and_marker_and_never_pastes_twice() {
         vec![format!("paste:{SENTINEL}"), format!("copy:{SENTINEL}")]
     );
 
-    // The marker is the finished marker: a second retry cannot paste twice or
-    // pay for another transcription; the text remains recoverable on disk (and
-    // the controller records it in history once).
+    // The empty marker is the finished marker: a second retry cannot paste
+    // twice or pay for another transcription; the controller records the text
+    // in history once, which is where failed-insertion recovery lives.
     let second = retry_last(&options, &provider, Some(&key()), &paste).await;
     assert_eq!(second.action, RetryAction::NoTake);
     assert_eq!(provider.calls().len(), 1);

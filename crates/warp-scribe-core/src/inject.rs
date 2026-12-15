@@ -274,6 +274,69 @@ impl StopOutcome {
     }
 }
 
+/// The result of a target-verified history re-paste. `Committed` means the
+/// text was inserted exactly once through the fcitx focus-token path;
+/// `Copied` means insertion was refused or could not be confirmed and the
+/// text was copied to the clipboard instead (never both). Failures are
+/// returned as [`InjectError`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HistoryPasteOutcome {
+    /// Inserted through the focus-token addon once.
+    Committed { chars: usize },
+    /// Copied instead of inserted; the reason is a safe human sentence.
+    Copied { reason: String },
+}
+
+impl HistoryPasteOutcome {
+    /// Stable machine name: `committed` or `copied`.
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Committed { .. } => "committed",
+            Self::Copied { .. } => "copied",
+        }
+    }
+
+    pub const fn is_committed(&self) -> bool {
+        matches!(self, Self::Committed { .. })
+    }
+}
+
+/// One history re-paste result: the typed outcome plus the safe message the
+/// CLI/UI may show. The transcript itself is never part of `message`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PasteHistoryResult {
+    pub outcome: HistoryPasteOutcome,
+    pub message: String,
+}
+
+impl PasteHistoryResult {
+    pub fn committed(chars: usize) -> Self {
+        Self {
+            outcome: HistoryPasteOutcome::Committed { chars },
+            message: format!("Pasted {chars} characters."),
+        }
+    }
+
+    pub fn copied(reason: impl Into<String>) -> Self {
+        let reason = reason.into();
+        Self {
+            outcome: HistoryPasteOutcome::Copied {
+                reason: reason.clone(),
+            },
+            message: format!("Copied to clipboard instead: {reason}."),
+        }
+    }
+
+    pub fn is_committed(&self) -> bool {
+        self.outcome.is_committed()
+    }
+
+    /// The safe one-line summary, never the transcript.
+    pub fn line(&self) -> String {
+        self.message.clone()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
     Idle,
@@ -512,6 +575,93 @@ where
                 ))),
             },
         }
+    }
+
+    /// Re-paste one history entry at most once. This is the T25/T34 reusable
+    /// history handoff:
+    ///
+    /// * The currently active window must be an external target (never a
+    ///   Warp Scribe window). If the target is our own window, the window
+    ///   tracker is unavailable, or no external window is focused, the text
+    ///   is copied to the clipboard instead.
+    /// * A fresh fcitx focus token is requested only after the external target
+    ///   is captured. The active window is checked again to be the same
+    ///   external target before the single token-checked commit.
+    /// * The addon commit is attempted exactly once. Any refusal (stale
+    ///   token, focus change, missing addon, timeout, failed call) falls back
+    ///   to one clipboard copy; it never retries the commit and never sends a
+    ///   synthetic key chord (T06 remains clipboard-only).
+    ///
+    /// Returns `Ok(PasteHistoryResult)` with `Committed { chars }` or
+    /// `Copied { reason }`; both carry a safe message without the transcript.
+    /// A failed clipboard fallback returns `Err(InjectError::Clipboard)`.
+    /// Empty text is an error, and the router must be idle (a take in
+    /// progress never shares its token/state with a history paste).
+    pub async fn paste_history(&mut self, text: &str) -> Result<PasteHistoryResult, InjectError> {
+        if text.trim().is_empty() {
+            return Err(InjectError::Paste("there is no text to paste".to_string()));
+        }
+        if self.state != State::Idle {
+            return Err(InjectError::Paste(
+                "a dictation is in progress; stop it before pasting a history entry".to_string(),
+            ));
+        }
+
+        let target = match self.window.active().await {
+            Ok(window) if !window.is_own_window() => window,
+            Ok(_) => {
+                return self
+                    .copy_history_fallback(text, "Warp Scribe is focused")
+                    .await;
+            }
+            Err(_) => {
+                return self
+                    .copy_history_fallback(text, "no external target could be confirmed")
+                    .await;
+            }
+        };
+
+        let token = match self.addon.focus_token().await {
+            Ok(token) if !token.is_empty() => token,
+            Ok(_) => {
+                return self
+                    .copy_history_fallback(text, "no focused text input")
+                    .await;
+            }
+            Err(error) => {
+                let reason = format!("the focus token is unavailable ({})", error.status_name());
+                return self.copy_history_fallback(text, reason).await;
+            }
+        };
+
+        let same_target = match self.window.active().await {
+            Ok(current) => current.address == target.address && !current.is_own_window(),
+            Err(_) => false,
+        };
+        if !same_target {
+            return self.copy_history_fallback(text, "focus changed").await;
+        }
+
+        match self.addon.commit_string_for(&token, text).await {
+            Ok(()) => Ok(PasteHistoryResult::committed(text.chars().count())),
+            Err(error) => {
+                let reason = if error.is_focus_lost() {
+                    "focus changed".to_string()
+                } else {
+                    format!("insertion failed ({})", error.status_name())
+                };
+                self.copy_history_fallback(text, reason).await
+            }
+        }
+    }
+
+    async fn copy_history_fallback(
+        &self,
+        text: &str,
+        reason: impl Into<String>,
+    ) -> Result<PasteHistoryResult, InjectError> {
+        copy_to_clipboard(&self.paste, text).await?;
+        Ok(PasteHistoryResult::copied(reason))
     }
 
     pub async fn stop(&mut self) -> Result<StopOutcome, InjectError> {
