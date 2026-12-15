@@ -5,10 +5,23 @@ name: release
 # app's own hook and scripts/stage-release, verifies the bundle and publishes
 # the tarball plus SHA256SUMS. The first release has no Windows asset: the
 # Windows slice is a follow-on task (T41-T45).
+#
+# Safe dry run: workflow_dispatch defaults to `dry_run: true`. It runs the same
+# gate/build/stage/checksum steps and uploads the tarball + SHA256SUMS as a
+# workflow artifact, but never creates a GitHub release. A dispatch with
+# `dry_run: false` must use a v<version> tag ref and publishes the release like
+# a tag push (T40 owner approval still applies to a real release).
 on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Build, gate, stage, verify and upload artifacts without publishing a GitHub release'
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -55,13 +68,26 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Check the tag against version.toml
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          DRY_RUN: ${{ inputs.dry_run }}
         run: |
-          tag="${GITHUB_REF_NAME#v}"
           actual=$(python3 scripts/version.py show --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])')
-          test "$tag" = "$actual" || {
-            echo "::error::version.toml says $actual, the tag says $tag"
-            exit 1
-          }
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$REF_TYPE" != "tag" ]; then
+            if [ "$DRY_RUN" = "false" ]; then
+              echo "::error::dry_run=false requires a v<version> tag ref; dispatch with --ref v<version> to publish"
+              exit 1
+            fi
+            echo "dry-run dispatch on $REF_NAME: skipping tag equality check (version.toml says $actual)"
+          else
+            tag="${REF_NAME#v}"
+            test "$tag" = "$actual" || {
+              echo "::error::version.toml says $actual, the tag says $tag"
+              exit 1
+            }
+          fi
           python3 scripts/version.py check
 
       - name: Stamp the build facts
@@ -101,7 +127,18 @@ jobs:
           test -f warp-scribe-*-linux.tar.gz
           tar -tzf warp-scribe-*-linux.tar.gz
 
+      - name: Upload the release artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: warp-scribe-release-linux
+          path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
+          if-no-files-found: error
+          compression-level: 0
+
       - uses: softprops/action-gh-release@v3
+        if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false && github.ref_type == 'tag')
         with:
           tag_name: ${{ github.ref_name }}
           name: warp-scribe ${{ github.ref_name }}
