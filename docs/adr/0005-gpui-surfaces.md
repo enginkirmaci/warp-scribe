@@ -452,6 +452,27 @@ candidate:
 The owner still needs to re-test the X button and confirm no maximize control
 appears in Hyprland before T39/Checkpoint F.
 
+### Owner overlay follow-up — larger live text (2026-12-16)
+
+The owner's live dictation review reported that the live text in the listening
+overlay card was visually much smaller than the card. The chosen direction was
+to keep the overlay/card footprint and make the live text larger, wrapping up to
+two lines.
+
+- `OverlayView::render` uses `theme::font_list_title()` (20 px at the default
+  scale) with a 1.2 relative line height and a two-line clamp for the listening
+  detail. The 13 bands moved from below the detail into the heading row so two
+  lines still fit the unchanged 480×92 card inside the 520×124 window.
+- Finished/error detail keeps the meta type step and also clamps at two lines.
+  The live partial stays bounded to the old 40-character tail plus ellipsis and
+  never commits.
+- Tests: `the_live_detail_uses_the_larger_title_size_and_bands_sit_in_the_header`
+  and `a_long_overlay_detail_clamps_to_two_lines_inside_the_card`; the existing
+  listening probe asserts the card size. The T07-era 480×96 figure in the exact
+  options list above is superseded by the current 520×124 / 480×92 footprint.
+
+The owner still needs to re-test the live overlay visually before T39 sign-off.
+
 ## Consequences
 
 - T21/T22 must keep the host entity strongly referenced for the app lifetime

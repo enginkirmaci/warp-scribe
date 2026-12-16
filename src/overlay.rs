@@ -21,7 +21,7 @@ use gpui::layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions}
 use gpui::prelude::*;
 use gpui::{
     Context, Entity, FontWeight, IntoElement, Render, Window, WindowBackgroundAppearance,
-    WindowBounds, WindowKind, WindowOptions, div, point, px, size,
+    WindowBounds, WindowKind, WindowOptions, div, point, px, relative, size,
 };
 use warp_scribe_core::session::Phase;
 use warpui_kit_core::about::{self, AppId};
@@ -171,8 +171,9 @@ impl OverlayMode {
         }
     }
 
-    /// The detail line: live partial tail while listening, a safe sentence on
-    /// error, or the short state description.
+    /// The detail text: live partial tail while listening, a safe sentence on
+    /// error, or the short state description. The view clamps it to two lines;
+    /// the listening state uses the title type step.
     pub fn detail(&self, partial: Option<&str>) -> String {
         match self {
             Self::Hidden => String::new(),
@@ -316,6 +317,14 @@ impl Render for OverlayView {
         } else {
             "scribe-overlay-detail"
         };
+        // The live partial is the main read while listening. Keep the card
+        // footprint, use the title step for that text, and let it wrap to two
+        // lines; the 13 bands move into the heading row to leave the height.
+        let detail_size = if listening {
+            theme::font_list_title()
+        } else {
+            theme::font_meta()
+        };
 
         div()
             .size_full()
@@ -327,6 +336,7 @@ impl Render for OverlayView {
                 div()
                     .w(px(OVERLAY_WIDTH - 40.))
                     .h(px(OVERLAY_HEIGHT - 32.))
+                    .debug_selector(|| "scribe-overlay-card".into())
                     .px_4()
                     .flex()
                     .items_center()
@@ -374,48 +384,51 @@ impl Render for OverlayView {
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(theme::accent_ink())
                                             .child(heading),
-                                    ),
+                                    )
+                                    .child(div().flex_1())
+                                    .when(listening, |row| {
+                                        row.child(
+                                            div()
+                                                .debug_selector(|| "scribe-overlay-bands".into())
+                                                .flex()
+                                                .flex_shrink_0()
+                                                .items_end()
+                                                .gap_1()
+                                                .h(px(28.))
+                                                .children((0..BANDS).map(move |index| {
+                                                    let band = bands[index].clamp(0.0, 1.0);
+                                                    div()
+                                                        .debug_selector(move || {
+                                                            format!("scribe-overlay-band-{index}")
+                                                        })
+                                                        .w(px(6.))
+                                                        .h(px(4. + 24. * band))
+                                                        .rounded_full()
+                                                        .bg(if band > 0.03 {
+                                                            theme::accent()
+                                                        } else {
+                                                            theme::line_strong()
+                                                        })
+                                                })),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()
                                     .debug_selector(move || detail_selector.into())
                                     .min_w_0()
-                                    .text_size(px(theme::font_meta()))
+                                    .text_size(px(detail_size))
                                     .text_color(if error {
                                         theme::text()
                                     } else {
                                         theme::text_muted()
                                     })
                                     .overflow_hidden()
-                                    .whitespace_nowrap()
+                                    .line_clamp(2)
                                     .text_ellipsis()
+                                    .when(listening, |text| text.line_height(relative(1.2)))
                                     .child(detail),
-                            )
-                            .when(listening, |column| {
-                                column.child(
-                                    div()
-                                        .debug_selector(|| "scribe-overlay-bands".into())
-                                        .flex()
-                                        .items_end()
-                                        .gap_1()
-                                        .h(px(28.))
-                                        .children((0..BANDS).map(move |index| {
-                                            let band = bands[index].clamp(0.0, 1.0);
-                                            div()
-                                                .debug_selector(move || {
-                                                    format!("scribe-overlay-band-{index}")
-                                                })
-                                                .w(px(6.))
-                                                .h(px(4. + 24. * band))
-                                                .rounded_full()
-                                                .bg(if band > 0.03 {
-                                                    theme::accent()
-                                                } else {
-                                                    theme::line_strong()
-                                                })
-                                        })),
-                                )
-                            }),
+                            ),
                     ),
             )
     }
@@ -524,7 +537,7 @@ mod tests {
     }
 
     #[test]
-    fn partial_and_error_text_are_bounded_single_lines() {
+    fn partial_and_error_text_are_flattened_and_bounded() {
         let long = format!("hello\n\t{}", "x".repeat(200));
         let partial = safe_partial(&long);
         assert!(partial.chars().count() <= crate::hud::PARTIAL_TAIL_CHARS + 1);

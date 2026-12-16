@@ -113,7 +113,10 @@ the provenance rules that are easy to break.
   `gpui_kit::open_window`: the kit opener wraps the view in `base::Root`, whose
   component `WindowState` paints an opaque window background and border that
   show as a rectangular plate around the rounded card on a layer surface. Tray
-  (ksni) runs on its own thread; GPUI never touches D-Bus.
+  (ksni) runs on its own thread; GPUI never touches D-Bus. Listening layout:
+  keep the 520×124 window / 480×92 card footprint; the live partial is the main
+  read, using `font_list_title()` with a 1.2 line height and a 2-line clamp, and
+  the 13 bands sit in the heading row so two lines still fit.
 - Titlebar controls: on Hyprland the kit hides minimize, and Warp Scribe also
   hides zoom/maximize on Hyprland/Wayland (skipping the kit's
   `zoom_control_in_render`, whose floating probe spawns `hyprctl`); only Close is

@@ -74,7 +74,8 @@ current checkout and the remaining release/owner checks and code gaps.
   `ELEVENLABS_API_KEY` takes precedence without being copied.
 - **A non-focusing overlay.** A Wayland layer-shell card (`KeyboardInteractivity
   ::None`, pointer-transparent, never activated) shows preparing, listening
-  with live partial text and 13-band levels, transcribing, done/copied,
+  with larger live partial text (up to two lines) and 13-band levels,
+  transcribing, done/copied,
   no-speech and error states. `show_popup = false` turns it off; `reduce_motion`
   disables animation. A compositor without layer-shell gets no overlay rather
   than a focus-stealing fallback.

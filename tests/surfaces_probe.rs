@@ -24,7 +24,8 @@ use warp_scribe::core_host::{
 };
 use warp_scribe::host::{Host, HostConfig, HostEnvironment, HostEvent, Launch, MainSection};
 use warp_scribe::overlay::{
-    COPIED_MS, DONE_MS, ERROR_MS, NO_SPEECH_MS, OverlayMode, OverlayPolicy, OverlayView,
+    COPIED_MS, DONE_MS, ERROR_MS, NO_SPEECH_MS, OVERLAY_HEIGHT, OVERLAY_WIDTH, OverlayMode,
+    OverlayPolicy, OverlayView,
 };
 use warp_scribe::tray::TrayPhase;
 use warp_scribe::ui::window::MainWindow;
@@ -1410,6 +1411,11 @@ fn the_overlay_view_renders_listening_partial_and_thirteen_bands(cx: &mut TestAp
     assert!(view.debug_bounds("scribe-overlay-heading").is_some());
     assert!(view.debug_bounds("scribe-overlay-detail").is_some());
     assert!(view.debug_bounds("scribe-overlay-bands").is_some());
+    let card = view
+        .debug_bounds("scribe-overlay-card")
+        .expect("the overlay card is drawn");
+    assert_eq!(card.size.width, px(OVERLAY_WIDTH - 40.));
+    assert_eq!(card.size.height, px(OVERLAY_HEIGHT - 32.));
     let band_selectors = [
         "scribe-overlay-band-0",
         "scribe-overlay-band-1",
@@ -1428,6 +1434,95 @@ fn the_overlay_view_renders_listening_partial_and_thirteen_bands(cx: &mut TestAp
     for selector in band_selectors {
         assert!(view.debug_bounds(selector).is_some(), "{selector} is drawn");
     }
+}
+
+#[gpui_kit::gpui::test]
+fn the_live_detail_uses_the_larger_title_size_and_bands_sit_in_the_header(cx: &mut TestAppContext) {
+    let core = FakeCore::new();
+    let probe = start_probe(
+        cx,
+        Launch { background: true },
+        OverlayPolicy::WaylandLayerShell,
+        core,
+    );
+    probe.core.set_phase(Phase::Recording);
+    probe
+        .core
+        .push_update(CoreUpdate::Partial(Some("…merhaba".into())));
+    probe.core.push_update(CoreUpdate::Level(LevelFrame {
+        level: 0.8,
+        bands: [0.7; 13],
+    }));
+    pump(cx);
+    let overlay = overlay_window(&probe, cx).expect("listening shows the overlay");
+    let view = VisualTestContext::from_window(overlay, cx).into_mut();
+    view.run_until_parked();
+    view.update(|window, cx| drop(window.draw(cx)));
+
+    let card = view
+        .debug_bounds("scribe-overlay-card")
+        .expect("the overlay card is drawn");
+    let detail = view
+        .debug_bounds("scribe-overlay-detail")
+        .expect("the live detail is drawn");
+    let bands = view
+        .debug_bounds("scribe-overlay-bands")
+        .expect("the bands are drawn");
+
+    assert_eq!(card.size.width, px(OVERLAY_WIDTH - 40.));
+    assert_eq!(card.size.height, px(OVERLAY_HEIGHT - 32.));
+    assert!(
+        detail.size.height > px(22.),
+        "the live text uses the larger title step: {detail:?}"
+    );
+    assert!(
+        detail.size.width > px(380.),
+        "the live text uses the card's content width: {detail:?}"
+    );
+    assert!(
+        detail.origin.y + detail.size.height <= card.origin.y + card.size.height,
+        "the live text stays inside the card: detail={detail:?} card={card:?}"
+    );
+    assert!(
+        bands.origin.y + bands.size.height <= detail.origin.y,
+        "the bands sit in the heading row above the live text: bands={bands:?} detail={detail:?}"
+    );
+}
+
+#[gpui_kit::gpui::test]
+fn a_long_overlay_detail_clamps_to_two_lines_inside_the_card(cx: &mut TestAppContext) {
+    let core = FakeCore::new();
+    let probe = start_probe(
+        cx,
+        Launch { background: true },
+        OverlayPolicy::WaylandLayerShell,
+        core,
+    );
+    probe
+        .core
+        .push_update(CoreUpdate::Outcome(FinishOutcome::Error {
+            message: "W".repeat(200),
+        }));
+    pump(cx);
+    let overlay = overlay_window(&probe, cx).expect("error shows the overlay");
+    let view = VisualTestContext::from_window(overlay, cx).into_mut();
+    view.run_until_parked();
+    view.update(|window, cx| drop(window.draw(cx)));
+
+    let card = view
+        .debug_bounds("scribe-overlay-card")
+        .expect("the overlay card is drawn");
+    let detail = view
+        .debug_bounds("scribe-overlay-error")
+        .expect("the error detail is drawn");
+    assert!(
+        detail.size.height > px(35.),
+        "a long detail wraps to two lines: {detail:?}"
+    );
+    assert!(
+        detail.origin.y + detail.size.height <= card.origin.y + card.size.height,
+        "the clamped detail stays inside the card: detail={detail:?} card={card:?}"
+    );
 }
 
 #[gpui_kit::gpui::test]
