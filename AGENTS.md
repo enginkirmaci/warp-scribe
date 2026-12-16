@@ -130,8 +130,8 @@ the provenance rules that are easy to break.
   The titlebar X and compositor/WM closes through `window.on_window_should_close`
   both queue `HostEvent::CloseMain`; the pump applies `close_to_tray`: keep the
   process/tray alive when true, take the explicit quit path when false.
-- v0.1 release surface (0.1.41; T01–T38 code baseline 0.1.36 `006cb29`, with
-  0.1.39–0.1.41 carrying the titlebar, overlay live-text and watchdog fixes):
+- v0.1 release surface (0.1.42; T01–T38 code baseline 0.1.36 `006cb29`, with
+  0.1.39–0.1.42 carrying the titlebar, overlay live-text and watchdog fixes):
   the T22 shell/rail,
   About screen (`Copy version`, MIT identity/licence dialog, installed-sibling
   scan), T25 History view (newest-first list, Turkish-lenient search,
@@ -258,7 +258,7 @@ the provenance rules that are easy to break.
   `SHA256SUMS` verification and uploads the tarball + `SHA256SUMS` artifact
   without creating a release; publishing from a dispatch requires
   `dry_run=false` on a `v<version>` tag ref, while a tag push publishes as
-  before. The v0.1.41 tag was published under the owner's T39/T40 approval; a
+  before. The v0.1.42 tag was published under the owner's T39/T40 approval; a
   later public tag/release/pin still needs explicit owner approval, and a local
   dry run plus `sha256sum -c` is the safe local check.
 - Packaging assets: `packaging/linux/warp-scribe.desktop` keeps

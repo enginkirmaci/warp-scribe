@@ -6,7 +6,7 @@ sending audio to ElevenLabs. This page describes exactly what leaves the
 machine and what is stored locally, based on the current code and the v0.1
 plan. It is not copied from the old Omarchy app's documentation.
 
-> **Documentation status:** current documentation for the v0.1.41 Linux
+> **Documentation status:** current documentation for the v0.1.42 Linux
 > release. See [Status and coverage](parity.md) for the release status and
 > documented differences.
 

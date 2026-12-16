@@ -945,9 +945,14 @@ fn about_lists_installed_siblings_copies_version_and_opens_the_mit_license(
         copied.starts_with(&format!("Warp Scribe {version} (")),
         "copy line names Warp Scribe and its version: {copied:?}"
     );
+    // The release workflow stamps the build facts (including the stable
+    // channel on a tag); a plain local/CI build has no channel env and says
+    // dev. Match the channel this build was compiled with instead of assuming
+    // the untagged case.
+    let expected_channel = option_env!("WARP_SUITE_CHANNEL").unwrap_or("dev");
     assert!(
-        copied.ends_with("· dev"),
-        "a plain build says dev: {copied:?}"
+        copied.ends_with(&format!("· {expected_channel}")),
+        "the support line uses the build channel: {copied:?}"
     );
 
     click(view, "about-link-license");

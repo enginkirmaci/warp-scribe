@@ -3,17 +3,17 @@
 This page is the documentation coverage map and current implementation status
 for v0.1 Linux. It is deliberately explicit about what is implemented and
 verified now. The T39 parity audit and owner acceptance are recorded, and the
-T40 app release (`v0.1.41`) and suite pin are in place; the combined suite
+T40 app release (`v0.1.42`) and suite pin are in place; the combined suite
 release dispatch remains a separate owner decision.
 
-> **Final release snapshot:** app **0.1.41** (tag `v0.1.41`), the Linux v0.1
+> **Final release snapshot:** app **0.1.42** (tag `v0.1.42`), the Linux v0.1
 > release. T01–T39 are complete and recorded in warp-suite's plan/task
 > evidence; the T40 app release/suite pin is in place, while the combined
 > suite release dispatch is a separate owner decision. The T11 old-app
 > importer and its onboarding/diagnostics/CLI
 > surfaces were removed by owner direction on 2026-12-16. Final local gate:
 > **131 app tests; 426 core tests + 3 ignored**, fmt/clippy and locked bins
-> green. 0.1.39–0.1.41 carry the titlebar/close-to-tray, overlay live-text and
+> green. 0.1.39–0.1.42 carry the titlebar/close-to-tray, overlay live-text and
 > five-second overlay-watchdog fixes.
 
 ## Coverage map
@@ -62,7 +62,7 @@ owner-assisted desktop checks remaining where the task card records them;
 | Walking-skeleton host | T21 | verified (live spot check); internal build only | `src/main.rs`, `host.rs`, `core_link.rs`, probes |
 | Main window shell + About | T22 | **landed in 0.1.26** — family titlebar/rail, History view landed in 0.1.34, About (MIT identity, version/commit/channel, installed siblings, `Copy version`, licence dialog), Settings panes landed in 0.1.30; window box persistence/capture hooks | `src/ui/window.rs`, `src/ui/history.rs`, `src/ui/about.rs`, `src/ui/settings.rs`, `src/host.rs`, `tests/surfaces_probe.rs`, `tests/settings_probe.rs`, `tests/history_probe.rs` |
 | Tray, autostart, close-to-tray | T23 | **landed in 0.1.26** — full tray menu/tooltip/icons, XDG `--background` autostart, live `close_to_tray`/`start_at_login`; owner-assisted live tray/login check remains per card where unrecorded | `tray.rs`, `autostart.rs`, `host.rs`; docs describe the landed behaviour |
-| Overlay states/presentation | T24 | **landed in 0.1.26** — preparing/listening (partial + 13 bands)/transcribing/done/copied/no-speech/error, timings, reduce motion, `show_popup`; 0.1.41 adds the five-second overdue-card watchdog with a two-second quiet-session heartbeat; owner live still/animation/focus checks passed on 0.1.40 | `overlay.rs`, `hud.rs`, `host.rs`, `core_link.rs` |
+| Overlay states/presentation | T24 | **landed in 0.1.26** — preparing/listening (partial + 13 bands)/transcribing/done/copied/no-speech/error, timings, reduce motion, `show_popup`; 0.1.42 adds the five-second overdue-card watchdog with a two-second quiet-session heartbeat; owner live still/animation/focus checks passed on 0.1.40 | `overlay.rs`, `hud.rs`, `host.rs`, `core_link.rs` |
 | History view/re-paste | T25 | **landed in 0.1.34** — newest-first list, Turkish-lenient search, selectable full-text detail with metadata, Copy, Delete, two-step exact-count clear, usage line, empty states and keyboard list navigation; Paste hides the window without the quit path, settles for external focus, calls the core target/token-verified path once (committed leaves window hidden/external target focused; copied/error reopens History with safe message); Paste disabled during a take; tests `history_probe` (4) | `src/ui/history.rs`, `src/host.rs`, `src/ui/window.rs`, `tests/history_probe.rs`, CLI `tests/cli_parity_a/b_probe.rs`, core `tests/paste_history.rs` |
 | Recovery/retry-last | T26 | core/tray landed; **T34 `retry-last` CLI landed in 0.1.27**; retry marker is an empty `0600` metadata-only `<take>.txt` (no transcript text); recovered text is recorded in history when history is enabled (once, source `retry-last`; usage reflects stored entries); delivery remains clipboard-copy under T06 | `recovery.rs`, `spool.rs`, `control.rs`, `tests/recovery.rs`, `tests/cli_parity_b_probe.rs` |
 | MPRIS media pause/resume | T27 | core/tray + **T33 `media status`/`media resume` CLI landed**; `media status --json` reads the passive ticket | `media.rs`, `control.rs`, `tests/media.rs`, `tests/cli_parity_a_probe.rs` |
@@ -73,13 +73,13 @@ owner-assisted desktop checks remaining where the task card records them;
 | First-run/onboarding | T32 | **landed in 0.1.30** — onboarding page: privacy/cost disclosure, masked key verify/save or env key (env wins, not copied), addon status/install (never restarts fcitx5), generated Right Alt snippet with CLI path/layout variants/load line/manual check, diagnostics, autostart, finish/skip; `onboarding.json` marker, Continue setup/Open setup route; non-blocking; `PanelServices` off foreground; tests `onboarding_probe` | `src/ui/onboarding.rs`, `src/ui/window.rs`, `src/host.rs`, `crates/warp-scribe-core/src/onboarding.rs`, `tests/onboarding_probe.rs`, `tests/panel_support/mod.rs` |
 | CLI parity A (offline) | T33 | **landed in 0.1.26** — `config path|check`, `history [--json] [--limit]`, `history search`, `usage [--json]`, `copy-last [--id]`, `media status|resume`, `transcribe --file` (batch/realtime), doctor/verify-key | `src/bin/warp-scribe-cli.rs`, `transcribe.rs`, `tests/cli_parity_a_probe.rs` |
 | CLI parity B (live) | T34 | **landed in 0.1.27** — `settings`/`settings get`/`settings set`, `retry-last`, `history clear [--yes]` (count/confirm through the door), and `paste-last [--id]` (token-verified insert with one clipboard-copy fallback) all implemented and tested; History UI/re-paste action landed in 0.1.34 | `src/bin/warp-scribe-cli.rs`, `door.rs`, `control.rs`, `inject.rs`, `tests/cli_parity_b_probe.rs`, `crates/warp-scribe-core/tests/paste_history.rs`, `tests/history_probe.rs` |
-| App release pipeline | T35 | verified locally and remotely; `v0.1.41` published from the tag push under owner approval; safe `workflow_dispatch` dry-run path and earlier dry-runs 49659695296 and 49668531487 stay recorded | `.github/workflows/release.yml`, `scripts/stage-release`; GitHub release `v0.1.41`; tarball + `SHA256SUMS`; no Windows job |
+| App release pipeline | T35 | verified locally and remotely; `v0.1.42` published from the tag push under owner approval; safe `workflow_dispatch` dry-run path and earlier dry-runs 49659695296 and 49668531487 stay recorded | `.github/workflows/release.yml`, `scripts/stage-release`; GitHub release `v0.1.42`; tarball + `SHA256SUMS`; no Windows job |
 | Suite build knobs/payload/hook | T36 | verified (suite commit 5215037a) | `app.toml`: `gui_bin`, `linux_extra_build`, `windows_skip = true`; suite `manifest.py`/`build.sh`/`build.ps1`; fixture tests |
 | Suite assembly/install support | T37 | verified (suite commit 5215037a) | `suite-assemble.sh` share merge; `bundle-install.sh` payload install + exact uninstall; scratch-HOME double install/locator check |
 | App asset source | baseline 0.1.26 | **landed** — app-local `src/assets.rs` `EmbedAssets` loads app assets first with `gpui-kit::assets::AllAssets` fallback; `warpui-kit-platform` `assets` feature removed so the CLI stays GPUI-free | `src/assets.rs`, `Cargo.toml` |
-| Documentation and AGENTS | T38 | **final read-through updated for the 0.1.41 release**; import/migration and watchdog docs updated; all implementation docs verified; T39/T40 recorded | README, AGENTS, docs/configuration, privacy, troubleshooting, cli, parity |
+| Documentation and AGENTS | T38 | **final read-through updated for the 0.1.42 release**; import/migration and watchdog docs updated; all implementation docs verified; T39/T40 recorded | README, AGENTS, docs/configuration, privacy, troubleshooting, cli, parity |
 | Parity audit | T39 | **complete** — owner acceptance recorded; T24 watchdog implemented and T11 import removed by owner direction; remaining documented differences accepted | `warp-suite/tasks/warp-scribe-parity.md`, `warp-suite/tasks/warp-scribe-t39-candidate.md` |
-| v0.1 release/pin | T40 | **complete for the app release and suite pin** — `v0.1.41` published; `[apps.warp-scribe]` pin added at `v0.1.41`; suite build/assembly/install verification recorded | Combined suite release dispatch remains separate owner approval |
+| v0.1 release/pin | T40 | **complete for the app release and suite pin** — `v0.1.42` published; `[apps.warp-scribe]` pin added at `v0.1.42`; suite build/assembly/install verification recorded | Combined suite release dispatch remains separate owner approval |
 | Windows slice | T41–T45 | out of scope for v0.1; `windows_skip = true` keeps local Windows build green | No Windows asset in the app release; packaging has `.ico`/resource only |
 
 ## Documented deliberate differences
@@ -87,7 +87,7 @@ owner-assisted desktop checks remaining where the task card records them;
 All v0.1 implementation tasks are complete; T39 recorded the owner's acceptance
 on 2026-12-16, and the T11 old-app importer was removed by that direction,
 along with its onboarding, diagnostics and CLI surfaces. These documented
-behavioural choices remain part of the v0.1.41 release, not hidden by the docs:
+behavioural choices remain part of the v0.1.42 release, not hidden by the docs:
 
 1. **`clipboard = "restore"` and `paste_settle_ms` are inert.** The T06
    owner-approved route is clipboard-only; `WaylandClipboard::paste` is never
@@ -151,7 +151,7 @@ behavioural choices remain part of the v0.1.41 release, not hidden by the docs:
   with the panel fakes in `tests/panel_support/`.
 - The release workflow dry-run path is in `.github/workflows/release.yml`
   (commit d11c5ca); GitHub dry-run runs 49659695296 and 49668531487 (`006cb29`)
-  succeeded on main; the v0.1.41 release publishes from tag `v0.1.41` under the
+  succeeded on main; the v0.1.42 release publishes from tag `v0.1.42` under the
   owner's T39/T40 approval.
 - Import removal: `paths.rs` no longer resolves the old tree; `control::prepare`
   has no import step; there is no import module or tests/fixtures; the onboarding

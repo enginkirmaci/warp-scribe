@@ -8,7 +8,7 @@ Warp Scribe ships two binaries from the same package:
   `warp-scribe-core` directly and never imports the GPUI application library.
   It answers `--version` before any core, lock, log or window starts.
 
-> **Documentation status:** current documentation for the v0.1.41 Linux
+> **Documentation status:** current documentation for the v0.1.42 Linux
 > release. The CLI, doctor, History view/re-paste, Settings and onboarding
 > surfaces are all part of the release; T39 and T40 are recorded. See
 > [Status and coverage](parity.md).
@@ -67,7 +67,7 @@ exits. Under `QuitMode::Explicit` no window closure ends the process by itself.
 Support line (`--version` / `-V`):
 
 ```text
-Warp Scribe 0.1.41 (commit) · channel
+Warp Scribe 0.1.42 (commit) · channel
 ```
 
 `--help`, `-h` or `help` as the first argument prints the usage and exits 0.
@@ -434,7 +434,7 @@ exits 1; with no running app it prints `Warp Scribe is not running` and exits 1.
 
 ## Implementation status
 
-v0.1.41 is the v0.1 Linux release: the T33/T34 CLI, T25 History view/re-paste,
+v0.1.42 is the v0.1 Linux release: the T33/T34 CLI, T25 History view/re-paste,
 T30–T31 Settings panes and T32 onboarding (with the T39 parity audit and T40
 release/suite pin) are complete. See [Status and coverage](parity.md).
 

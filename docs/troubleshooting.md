@@ -16,11 +16,11 @@ handshake (network, no audio uploaded). The standalone `config`, `history`,
 `usage`, `copy-last`, `media` and `transcribe` commands and the app-required
 `settings`, `retry-last`, `history clear` and `paste-last` commands are
 implemented (T33/T34). The History view/re-paste (T25), Settings panes
-(T30–T31) and onboarding (T32) are part of the v0.1.41 release. See
+(T30–T31) and onboarding (T32) are part of the v0.1.42 release. See
 [CLI reference](cli.md) and
 [Status and coverage](parity.md).
 
-> **Documentation status:** current documentation for the v0.1.41 Linux
+> **Documentation status:** current documentation for the v0.1.42 Linux
 > release (T39 parity audit and T40 release/suite pin recorded). See
 > [Status and coverage](parity.md).
 

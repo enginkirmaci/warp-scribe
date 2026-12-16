@@ -7,7 +7,7 @@ watch words land at the cursor in the focused app while an overlay shows the
 live transcript. It is the Linux-first member of the MIT side of the warp
 suite.
 
-**Status:** v0.1 Linux is released as [**0.1.41**](https://github.com/enginkirmaci/warp-scribe/releases/tag/v0.1.41) (`v0.1.41`), with the T39
+**Status:** v0.1 Linux is released as [**0.1.42**](https://github.com/enginkirmaci/warp-scribe/releases/tag/v0.1.42) (`v0.1.42`), with the T39
 parity audit and owner acceptance recorded and the T40 app release and suite
 pin in place. It includes the History view (newest-first list,
 Turkish-lenient search, selectable detail with metadata, Copy, target-verified
@@ -16,7 +16,7 @@ Settings panes, key verify/store flow, doctor display, Feedback
 held-player/Resume, explicit T06 inert clipboard labels, first-run onboarding
 with its `onboarding.json` marker, generated Right Alt snippet and production
 `PanelServices`. The T01–T38 code baseline remains 0.1.36 (commit `006cb29`);
-0.1.39–0.1.41 carry the titlebar/close-to-tray, overlay live-text and
+0.1.39–0.1.42 carry the titlebar/close-to-tray, overlay live-text and
 overlay-watchdog fixes. The old-app importer was removed by owner direction on
 2026-12-16; no import/migration feature ships. Windows is **not** supported
 in v0.1; a Windows slice is planned after the Linux release (T41–T45). See
@@ -452,7 +452,7 @@ Two binaries: `warp-scribe` (GUI/core/tray/overlay) and `warp-scribe-cli`
 Exit codes: `0` success, `1` command/state/verification failure, `2` usage
 error. Full flags, output shapes, status JSON and doctor check ids are in
 [docs/cli.md](docs/cli.md); see [Status and coverage](docs/parity.md) for the
-current v0.1.41 status and the documented deliberate differences.
+current v0.1.42 status and the documented deliberate differences.
 
 ## Configuration
 
@@ -572,8 +572,8 @@ safe `workflow_dispatch` dry-run path (`dry_run` input, default `true`): a
 dispatch on any ref runs the gate/build/stage/checksum verification and
 uploads the tarball + `SHA256SUMS` as a workflow artifact without creating or
 publishing a release. Publishing from a dispatch requires `dry_run=false` on a
-`v<version>` tag ref; a tag push publishes as before. The v0.1.41 release was
-published from tag `v0.1.41` under the owner's T39/T40 approval.
+`v<version>` tag ref; a tag push publishes as before. The v0.1.42 release was
+published from tag `v0.1.42` under the owner's T39/T40 approval.
 
 The app's `app.toml` declares `gui_bin = "warp-scribe"`,
 `linux_extra_build = "scripts/build-addon"`, `icon_prefix = "warpscribe"`,

@@ -11,7 +11,7 @@ flat, snake_case JSON object:
 It is written `0600` in a `0700` directory, atomically, and never contains the
 API key (see [Privacy](privacy.md)).
 
-> **Documentation status:** current documentation for the v0.1.41 Linux
+> **Documentation status:** current documentation for the v0.1.42 Linux
 > release. See [Status and coverage](parity.md) for the release status and
 > documented differences.
 
