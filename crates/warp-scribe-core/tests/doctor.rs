@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -450,7 +450,6 @@ async fn doctor_all_checks_pass_on_a_healthy_setup_and_never_write() {
         ids::AUTOSTART,
         ids::SPOOL,
         ids::HISTORY,
-        ids::IMPORT_REPORT,
     ];
     for id in expected {
         let found = check(&report, id);
@@ -1175,7 +1174,7 @@ async fn doctor_reports_addon_probe_dbus_failures() {
 }
 
 // ---------------------------------------------------------------------------
-// App, media ticket, autostart, spool/history, import report
+// App, media ticket, autostart, spool and history
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -1440,91 +1439,6 @@ async fn doctor_reports_spool_and_history_issues_without_repairing_them() {
     );
     assert_eq!(check(&report, ids::RECOVERY).level, Level::Warn);
     assert_eq!(fs::read(recordings).unwrap(), b"not a directory");
-}
-
-#[tokio::test]
-async fn doctor_reports_old_import_report_states_without_writing() {
-    let fixture = Fixture::new();
-    let probe = fixture.probe(true);
-    let addon = FakeAddonClient::ok();
-    let provider = FakeProvider::valid();
-    let deps = healthy_deps(&probe, &addon, &provider);
-
-    let report = doctor::check_with(&fixture.env(), &Options::default(), &deps).await;
-    assert_eq!(check(&report, ids::IMPORT_REPORT).level, Level::Ok);
-    assert!(
-        check(&report, ids::IMPORT_REPORT)
-            .message
-            .contains("no old-app import report")
-    );
-
-    let report_path = &fixture.paths.import_report_file;
-    let mut imported = json!({
-        "schema_version": 1,
-        "status": "imported",
-        "imported_at": "2026-01-02T03:04:05Z",
-        "old_config": "/tmp/old/config.toml",
-        "old_config_present": true,
-        "settings_written": true,
-        "settings_path": "/tmp/new/settings.json",
-        "key": {"outcome": "imported", "written": true, "path": "/tmp/new/api-key"},
-        "keys": [],
-        "notes": {
-            "old_history_present": true,
-            "old_history_imported": false,
-            "old_history_path": "/tmp/old/history.json",
-            "history": "Old history was not imported.",
-            "old_recordings_present": true,
-            "old_recordings_imported": false,
-            "old_recordings_path": "/tmp/old/recordings",
-            "audio": "Old audio was not imported."
-        }
-    });
-    fixture.write(
-        report_path,
-        &serde_json::to_string(&imported).unwrap(),
-        0o600,
-    );
-    let report = doctor::check_with(&fixture.env(), &Options::default(), &deps).await;
-    let import = check(&report, ids::IMPORT_REPORT);
-    assert_eq!(import.level, Level::Ok);
-    assert!(import.message.contains("imported"));
-    assert!(import.message.contains("old history imported=false"));
-
-    imported["status"] = json!("malformed_config");
-    imported["parser_error"] = json!("line 2, column 3: invalid TOML");
-    fixture.write(
-        report_path,
-        &serde_json::to_string(&imported).unwrap(),
-        0o600,
-    );
-    let report = doctor::check_with(&fixture.env(), &Options::default(), &deps).await;
-    let import = check(&report, ids::IMPORT_REPORT);
-    assert_eq!(import.level, Level::Warn);
-    assert!(import.message.contains("did not complete"));
-    assert!(import.message.contains("malformed_config"));
-    assert!(import.message.contains("line 2, column 3"));
-    assert_eq!(report.exit_code(), 0);
-
-    imported["status"] = json!("needs_confirmation");
-    fixture.write(
-        report_path,
-        &serde_json::to_string(&imported).unwrap(),
-        0o600,
-    );
-    let report = doctor::check_with(&fixture.env(), &Options::default(), &deps).await;
-    assert_eq!(check(&report, ids::IMPORT_REPORT).level, Level::Warn);
-    assert!(
-        check(&report, ids::IMPORT_REPORT)
-            .message
-            .contains("needs confirmation")
-    );
-
-    let malformed = "{not a report";
-    fixture.write(report_path, malformed, 0o600);
-    let report = doctor::check_with(&fixture.env(), &Options::default(), &deps).await;
-    assert_eq!(check(&report, ids::IMPORT_REPORT).level, Level::Warn);
-    assert_eq!(fs::read_to_string(report_path).unwrap(), malformed);
 }
 
 // ---------------------------------------------------------------------------

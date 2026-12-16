@@ -6,9 +6,9 @@ sending audio to ElevenLabs. This page describes exactly what leaves the
 machine and what is stored locally, based on the current code and the v0.1
 plan. It is not copied from the old Omarchy app's documentation.
 
-> **Documentation status:** current documentation for v0.1 Linux (app baseline
-> 0.1.36, commit `006cb29`). See [Status and coverage](parity.md) for what is implemented and
-> the remaining T39/T40 release gates.
+> **Documentation status:** current documentation for the v0.1.41 Linux
+> release. See [Status and coverage](parity.md) for the release status and
+> documented differences.
 
 ## What leaves the machine
 
@@ -64,7 +64,6 @@ Logs share `~/.warp/logs`, the suite's shared log folder.
 | `cues/` | dir `0700` | Three generated tone WAVs (48 kHz mono 16-bit PCM, `0600`) synthesised on first use; no recorded audio and no committed binary assets. |
 | `ipc.port`, `ipc.token` | `0600` | Loopback door endpoint on `127.0.0.1` with a fresh 32-byte random hex token per core run. Token is published first, port second, and both are removed on graceful quit. They are the app's own door files, not a Unix socket. |
 | `instance.lock` | `0600` | Single-instance lock; the kernel releases it when the process ends, and a stale lock is recoverable by the next start. |
-| `import-omarchy-scribe.json` | `0600` | One-time old-app import report: status, per-key outcomes/reasons, key outcome/source (never the key value), language resolution and notes that old history/audio were not imported. |
 | `hyprland/warp-scribe.lua` | `0600` | The generated Right Alt snippet with the installed CLI path. The app writes only this file and never edits `~/.config/hypr/*`. |
 | `~/.warp/logs/warpscribe-.log.<date>` | suite logging | Daily-rolling readable log lines: state and error sentences, never the API key or transcript text. The last transcript is kept in memory and is only printed intentionally as the `last_transcript` field of `status` / `status --json` (and shown in the bounded tray tooltip/overlay/UI); it is not written to the log or history by error paths. |
 
@@ -81,11 +80,9 @@ The installed addon files are user-owned:
   directory (normally `/usr/lib/fcitx5`). The app runs `systemctl --user
   daemon-reload` after changing the drop-in and **never restarts fcitx5**.
 
-The old `omarchy-scribe` tree under `~/.config/omarchy-scribe`,
-`~/.local/share/omarchy-scribe`, `~/.local/state/omarchy-scribe` and the legacy
-`~/.config/elevenlabs/api-key` are read-only import sources. Warp Scribe never
-writes, moves or removes them, and never touches the old `/scribe` addon or its
-service. See [Migration](#migration).
+Warp Scribe reads and writes only its own `~/.warp` tree and the user addon
+files above; it does not read another app's config, key, history, recordings or
+service.
 
 ## History, usage and recovery
 
@@ -96,8 +93,7 @@ removes one entry, and the two-step clear (exact count; CLI `history clear
 --yes` through the running app) clears the shared history document by writing
 an empty versioned history — the CLI counts entries without `--yes` and never
 removes the file itself. Usage sums stored durations for this month (UTC) and
-all time without a network call; the History view shows the usage line. Old
-history is not imported.
+all time without a network call; the History view shows the usage line.
 
 A failed take keeps its audio for `retry-last`; nothing retries automatically.
 A retry sends the WAV to Scribe batch once, writes an **empty** `0600`
@@ -108,33 +104,7 @@ history is enabled (once, with source `retry-last`; usage sums stored
 entries), and deletes the WAV. A second retry of the same take is a quiet
 no-op because the marker exists. Delete old markers in
 `recordings/` if you no longer want them; an old text sidecar copied from the
-old app is not rewritten by Warp Scribe. The old app's history and failed
-audio are never imported; the import report records that skip.
-
-## Migration
-
-On the first start that finds old data, Warp Scribe runs a one-time read-only
-import before loading its settings. It reads the old `config.toml`, key
-sources and (for `language = "auto"`) the old desktop language file. It maps
-direct old keys 1:1, renames `osd` to `show_popup`, resolves an old `auto`
-language to an explicit code when the old language file is available, skips
-`keep_audio` and `key_file` with reasons, reports unknown fields by name only,
-and never imports old history or old audio. A malformed old config imports
-nothing and records the parser error (line/column/message only; no source
-values). It copies a usable old key into the new `0600` key file only when the
-environment does not already provide one and new files do not require
-confirmation. It never writes the old tree; the old config, key, history,
-recordings and state remain byte-identical.
-
-If new Warp Scribe settings already exist, the importer reports
-`needs_confirmation` and writes nothing until explicitly confirmed; onboarding
-and Settings → Diagnostics display that report, but no shipped UI/CLI action
-currently invokes the core's confirmed-overwrite path (see
-[Status and coverage](parity.md)). A written
-report marks the one-time import complete; a malformed/failed report does not,
-so it is retried once the old config is fixed. All outcomes are in
-`~/.warp/scribe/import-omarchy-scribe.json`; no key value or transcript is in
-the report.
+old app is not rewritten by Warp Scribe.
 
 ## Clipboard
 
@@ -180,7 +150,7 @@ The key is plaintext at mode `0600` in `~/.warp/scribe/api-key` (or in
 `$ELEVENLABS_API_KEY`). It is readable by the user, root, a compromised process
 running as the user, and anything the user grants that access to. Treat it like
 a password. `ApiKey`'s `Debug` output is redacted; the key is never printed by
-`doctor`, `status`, `verify-key`, the importer report, errors, Settings or
+`doctor`, `status`, `verify-key`, errors, Settings or
 onboarding (masked input, presence/source only after entry), or tests. The
 Settings and onboarding key flow verifies a candidate in memory through the
 background `PanelServices` seam before `key::store` writes `0600`; an
@@ -235,11 +205,9 @@ scripts/deploy/deploy.sh --uninstall
 ```
 
 To remove Warp Scribe's own state as well, delete `~/.warp/scribe` (this
-includes settings, key, history, recordings, cues, ticket, endpoint files,
-import report and generated snippet) and remove the installed fcitx5 files
+includes settings, key, history, recordings, cues, ticket, endpoint files and
+generated snippet) and remove the installed fcitx5 files
 with `warp-scribe-cli addon uninstall` (owned payload, `.conf` and managed
-drop-in only; never system directories). The old `omarchy-scribe` tree and its
-service are never part of that removal; delete those yourself only if you no
-longer use the old app. If you used the documented administrator fallback for
-fcitx5, its system files are owned by the administrator/package manager, not
-by Warp Scribe.
+drop-in only; never system directories). If you used the documented
+administrator fallback for fcitx5, its system files are owned by the
+administrator/package manager, not by Warp Scribe.

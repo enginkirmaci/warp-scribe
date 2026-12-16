@@ -238,12 +238,16 @@ pub struct HistoryPasteReply {
 }
 
 /// A live update from the core between snapshots: partial text, voice level,
-/// finish outcomes, and settings refreshes/results.
+/// finish outcomes, liveness heartbeats, and settings refreshes/results.
 #[derive(Clone, Debug, PartialEq)]
 pub enum CoreUpdate {
     Partial(Option<String>),
     Level(LevelFrame),
     Outcome(FinishOutcome),
+    /// The running session is alive; carries no data. Emitted at the
+    /// session's heartbeat cadence while recording so a quiet take is not
+    /// mistaken for an overdue overlay.
+    Heartbeat,
     /// Settings changed elsewhere (CLI/door `settings_set`): a fresh snapshot.
     SettingsUpdated(SettingsSnapshot),
     /// Result of [`CoreBackend::set_settings`].

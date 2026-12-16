@@ -59,12 +59,11 @@ fn main() {
         default_hook(info);
     }));
 
-    // One-time importer first, then settings/history load (T19's prepare), then
-    // the production T17 session and the T19 controller/door/instance lock.
-    // prepare() takes the instance lock first, then runs the one-time importer
-    // and loads settings/history. A racing second launch fails here before it
-    // can write an import report, settings or history backup.
-    let prepared = match control::prepare(&env, false) {
+    // Lock-first prepare, then the production T17 session and the T19
+    // controller/door/instance lock. prepare() takes the instance lock first,
+    // then loads settings/history. A racing second launch fails here before it
+    // can write settings or a history backup.
+    let prepared = match control::prepare(&env) {
         Ok(prepared) => prepared,
         Err(ControlError::AlreadyRunning) => {
             // Lost the startup race to another instance: a normal launch may
@@ -86,7 +85,7 @@ fn main() {
         }
     };
     for warning in &prepared.warnings {
-        // Settings/history/import sentences only; never an API key.
+        // Settings/history sentences only; never an API key.
         tracing::warn!("{warning}");
     }
     let core = match core_link::start_prepared(prepared, None, LiveStatus::default()) {

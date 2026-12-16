@@ -29,7 +29,6 @@ use crate::addon_install::{self, AddonStatusReport, LoaderRoute, SystemProbe};
 use crate::autostart;
 use crate::door::{DoorClient, DoorError};
 use crate::fcitx::{AddonClient, AddonError, ZbusAddonClient};
-use crate::import::{ImportReport, ImportStatus};
 use crate::key::{self, ApiKey, KeySource, LoadedKey};
 use crate::media::{TICKET_VERSION, Ticket as MediaTicket};
 use crate::paths::{Env, Paths};
@@ -82,7 +81,6 @@ pub mod ids {
     pub const RECOVERY: &str = "recovery";
     pub const SPOOL: &str = "spool";
     pub const HISTORY: &str = "history";
-    pub const IMPORT_REPORT: &str = "import_report";
 }
 
 /// Above this the spool earns a warning: takes are kept until the user acts.
@@ -399,7 +397,6 @@ async fn check_paths(paths: &Paths, env: &Env, options: &Options, deps: &DoctorD
 
     checks.push(spool_check(paths));
     checks.push(history_check(paths));
-    checks.push(import_report_check(paths));
 
     let mut report = Report::new(checks);
     if let Some(secret) = loaded.key.as_ref().map(ApiKey::expose) {
@@ -1098,7 +1095,7 @@ fn inject_fallback_check(settings: &Settings, report: Option<&AddonStatusReport>
 }
 
 // ---------------------------------------------------------------------------
-// Running app, spool/history and old-app import report
+// Running app, spool and history
 // ---------------------------------------------------------------------------
 
 fn probe_app(paths: &Paths) -> AppStatus {
@@ -1411,93 +1408,6 @@ fn history_check(paths: &Paths) -> Check {
                 path.display()
             ),
         ),
-    }
-}
-
-fn import_report_check(paths: &Paths) -> Check {
-    let path = &paths.import_report_file;
-    let text = match fs::read_to_string(path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Check::ok(
-                ids::IMPORT_REPORT,
-                "no old-app import report yet (nothing imported or first run has not happened)",
-                "the app runs the one-time import on first start and writes its report here; doctor never runs it",
-            );
-        }
-        Err(error) => {
-            return Check::warn(
-                ids::IMPORT_REPORT,
-                format!(
-                    "cannot read the old-app import report at {}: {error}",
-                    path.display()
-                ),
-                "check the file permissions; doctor never modifies it",
-            );
-        }
-        Ok(text) => text,
-    };
-    let report: ImportReport = match serde_json::from_str(&text) {
-        Ok(report) => report,
-        Err(error) => {
-            return Check::warn(
-                ids::IMPORT_REPORT,
-                format!(
-                    "the old-app import report at {} is not valid JSON (line {}, column {})",
-                    path.display(),
-                    error.line(),
-                    error.column()
-                ),
-                "restart Warp Scribe to rewrite the report; doctor never modifies it",
-            );
-        }
-    };
-    match report.status {
-        ImportStatus::Imported | ImportStatus::AlreadyImported => Check::ok(
-            ids::IMPORT_REPORT,
-            format!(
-                "old-app import report: {} (settings_written={}, key_written={}, old history imported={})",
-                report.status.as_str(),
-                report.settings_written,
-                report.key.written,
-                report.notes.old_history_imported
-            ),
-            format!(
-                "see {}; the old app's files were left untouched and old audio/history were not imported",
-                path.display()
-            ),
-        ),
-        ImportStatus::NothingToImport => Check::ok(
-            ids::IMPORT_REPORT,
-            "old-app import report: nothing to import",
-            format!(
-                "no old config/key files existed; report at {}",
-                path.display()
-            ),
-        ),
-        ImportStatus::NeedsConfirmation => Check::warn(
-            ids::IMPORT_REPORT,
-            "old-app import needs confirmation because new Warp Scribe settings already exist",
-            "confirm the old import in Warp Scribe's first-run/settings if you want its values; otherwise new settings stay in place",
-        ),
-        ImportStatus::MalformedConfig | ImportStatus::Failed => {
-            let detail = report
-                .error
-                .as_deref()
-                .or(report.parser_error.as_deref())
-                .unwrap_or("no detail");
-            Check::warn(
-                ids::IMPORT_REPORT,
-                format!(
-                    "old-app import did not complete ({}): {}",
-                    report.status.as_str(),
-                    clean(detail, MAX_DETAIL)
-                ),
-                format!(
-                    "fix the old config or new settings and restart Warp Scribe; the old files were left untouched (report: {})",
-                    path.display()
-                ),
-            )
-        }
     }
 }
 

@@ -2,14 +2,10 @@
 //!
 //! Warp Scribe owns its own tree: `~/.warp/scribe` for settings, the key,
 //! history, the private recording spool, the media-pause ticket, the cues,
-//! the door endpoint, the instance lock, the import report and the generated
-//! Hyprland snippet, and the suite's shared `~/.warp/logs` for logs.
-//!
-//! The old `omarchy-scribe` tree (`~/.config/omarchy-scribe`,
-//! `~/.local/share/omarchy-scribe`, `~/.local/state/omarchy-scribe` and the
-//! legacy `~/.config/elevenlabs/api-key`) is modelled as *read-only* import
-//! sources: nothing in this crate writes them. Ported from omarchy-scribe's
-//! `paths.rs` (MIT; see NOTICE).
+//! the door endpoint, the instance lock and the generated Hyprland snippet,
+//! and the suite's shared `~/.warp/logs` for logs. It never reads or resolves
+//! the old app's directories. Ported from omarchy-scribe's `paths.rs` (MIT; see
+//! NOTICE).
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -62,22 +58,7 @@ pub enum PathsError {
     NoHome,
 }
 
-/// Read-only locations belonging to the old `omarchy-scribe` install.
-#[derive(Debug, Clone)]
-pub struct OldPaths {
-    pub config_home: PathBuf,
-    pub config_dir: PathBuf,
-    pub config_file: PathBuf,
-    pub key_file: PathBuf,
-    pub legacy_key_file: PathBuf,
-    pub data_dir: PathBuf,
-    pub history_file: PathBuf,
-    pub state_dir: PathBuf,
-    pub recordings_dir: PathBuf,
-    pub language_file: PathBuf,
-}
-
-/// The Warp Scribe locations plus the old import sources.
+/// The Warp Scribe locations.
 #[derive(Debug, Clone)]
 pub struct Paths {
     pub home: PathBuf,
@@ -94,17 +75,13 @@ pub struct Paths {
     pub ipc_port_file: PathBuf,
     pub ipc_token_file: PathBuf,
     pub instance_lock_file: PathBuf,
-    pub import_report_file: PathBuf,
     pub hyprland_dir: PathBuf,
     pub hyprland_snippet_file: PathBuf,
-    /// The old tree, read-only, for the one-time importer and diagnostics.
-    pub old: OldPaths,
 }
 
 impl Paths {
-    /// Resolve the layout from `env`. Warp Scribe's own files always live
-    /// under `$HOME/.warp`; the old tree honours its XDG overrides so the
-    /// importer finds a real old install and tests can point at a fixture.
+    /// Resolve the layout from `env`. Every file lives under `$HOME/.warp`;
+    /// XDG overrides and the old app's tree are deliberately not consulted.
     pub fn discover(env: &Env) -> Result<Self, PathsError> {
         let home = env
             .non_empty("HOME")
@@ -116,40 +93,6 @@ impl Paths {
         let config_dir = suite_root.join("scribe");
         let logs_dir = suite_root.join("logs");
 
-        // The old app's locations, used read-only by the importer.
-        let old_config_home = env
-            .non_empty("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".config"));
-        let old_state_home = env
-            .non_empty("XDG_STATE_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".local/state"));
-        let old_data_home = env
-            .non_empty("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".local/share"));
-        let old_config_dir = old_config_home.join("omarchy-scribe");
-        let old_state_dir = old_state_home.join("omarchy-scribe");
-        let old_data_dir = old_data_home.join("omarchy-scribe");
-        let language_file = env
-            .non_empty("OMARCHY_LANGUAGE_FILE")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| old_config_home.join("omarchy/language"));
-
-        let old = OldPaths {
-            config_file: old_config_dir.join("config.toml"),
-            key_file: old_config_dir.join("api-key"),
-            legacy_key_file: old_config_home.join("elevenlabs/api-key"),
-            history_file: old_data_dir.join("history.json"),
-            recordings_dir: old_state_dir.join("recordings"),
-            config_home: old_config_home,
-            config_dir: old_config_dir,
-            data_dir: old_data_dir,
-            state_dir: old_state_dir,
-            language_file,
-        };
-
         Ok(Self {
             settings_file: config_dir.join("settings.json"),
             history_file: config_dir.join("history.json"),
@@ -160,13 +103,11 @@ impl Paths {
             ipc_port_file: config_dir.join("ipc.port"),
             ipc_token_file: config_dir.join("ipc.token"),
             instance_lock_file: config_dir.join("instance.lock"),
-            import_report_file: config_dir.join("import-omarchy-scribe.json"),
             hyprland_dir: config_dir.join("hyprland"),
             hyprland_snippet_file: config_dir.join("hyprland").join("warp-scribe.lua"),
             home,
             config_dir,
             logs_dir,
-            old,
         })
     }
 
@@ -250,7 +191,7 @@ pub(crate) fn prepare_private_file(path: &Path) -> io::Result<()> {
 /// The temporary file is created exclusively beside the target with `0600`,
 /// flushed to disk, then renamed over the target; a crash leaves either the
 /// old file or the complete new one. This is the write used for the API key
-/// and the import report, and the mode pre-flight for the suite store.
+/// and the mode pre-flight for the suite store.
 pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::fs::OpenOptions;
 
@@ -311,7 +252,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn xdg_overrides_are_used_for_the_old_tree_only() {
+    fn xdg_overrides_do_not_move_warp_scribe_paths() {
         let env = Env::new([
             ("HOME", "/home/u"),
             ("XDG_CONFIG_HOME", "/cfg"),
@@ -323,29 +264,8 @@ mod tests {
         assert_eq!(paths.config_dir, PathBuf::from("/home/u/.warp/scribe"));
         assert_eq!(paths.logs_dir, PathBuf::from("/home/u/.warp/logs"));
         assert_eq!(
-            paths.old.config_file,
-            PathBuf::from("/cfg/omarchy-scribe/config.toml")
-        );
-        assert_eq!(
-            paths.old.key_file,
-            PathBuf::from("/cfg/omarchy-scribe/api-key")
-        );
-        assert_eq!(
-            paths.old.legacy_key_file,
-            PathBuf::from("/cfg/elevenlabs/api-key")
-        );
-        assert_eq!(paths.old.state_dir, PathBuf::from("/state/omarchy-scribe"));
-        assert_eq!(
-            paths.old.history_file,
-            PathBuf::from("/data/omarchy-scribe/history.json")
-        );
-        assert_eq!(
-            paths.old.language_file,
-            PathBuf::from("/cfg/omarchy/language")
-        );
-        assert_eq!(
-            paths.old.recordings_dir,
-            PathBuf::from("/state/omarchy-scribe/recordings")
+            paths.settings_file,
+            PathBuf::from("/home/u/.warp/scribe/settings.json")
         );
     }
 
@@ -370,34 +290,10 @@ mod tests {
             PathBuf::from("/home/u/.warp/scribe/ipc.port")
         );
         assert_eq!(
-            paths.import_report_file,
-            PathBuf::from("/home/u/.warp/scribe/import-omarchy-scribe.json")
-        );
-        assert_eq!(
             paths.hyprland_snippet_file,
             PathBuf::from("/home/u/.warp/scribe/hyprland/warp-scribe.lua")
         );
         assert_eq!(paths.logs_dir, PathBuf::from("/home/u/.warp/logs"));
-        assert_eq!(
-            paths.old.config_file,
-            PathBuf::from("/home/u/.config/omarchy-scribe/config.toml")
-        );
-        assert_eq!(
-            paths.old.legacy_key_file,
-            PathBuf::from("/home/u/.config/elevenlabs/api-key")
-        );
-        assert_eq!(
-            paths.old.recordings_dir,
-            PathBuf::from("/home/u/.local/state/omarchy-scribe/recordings")
-        );
-        assert_eq!(
-            paths.old.history_file,
-            PathBuf::from("/home/u/.local/share/omarchy-scribe/history.json")
-        );
-        assert_eq!(
-            paths.old.language_file,
-            PathBuf::from("/home/u/.config/omarchy/language")
-        );
     }
 
     #[test]

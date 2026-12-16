@@ -13,7 +13,6 @@ pub mod doctor;
 pub mod door;
 pub mod fcitx;
 pub mod history;
-pub mod import;
 pub mod inject;
 pub mod instance;
 pub mod key;

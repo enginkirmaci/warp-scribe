@@ -471,7 +471,34 @@ two lines.
   listening probe asserts the card size. The T07-era 480×96 figure in the exact
   options list above is superseded by the current 520×124 / 480×92 footprint.
 
-The owner still needs to re-test the live overlay visually before T39 sign-off.
+The owner re-tested the live overlay on 0.1.40 and passed the larger live text,
+two-line wrap and heading-row band checks.
+
+### Owner direction — no old-app import, five-second overlay watchdog (2026-12-16)
+
+The owner's next T39 review removed two open dispositions and added one:
+
+- **Remove the old-app import completely.** There is no migration feature: no
+  reading of the old `omarchy-scribe` settings, key, history or language file,
+  no `import-omarchy-scribe.json`, no onboarding/Settings import report, no
+  `doctor` import check, no `config path` import field, and no import tests,
+  fixtures or TOML direct dependencies. `Paths` resolves only the new tree;
+  `control::prepare(env)` has no import confirmation parameter; onboarding
+  still completes without the removed card.
+- **Add the five-second overlay watchdog.** `host::OVERLAY_WATCHDOG` is five
+  seconds. The host tracks core activity while the overlay is active (phase or
+  status change, `Partial`, `Level`, `Outcome` and the session heartbeat);
+  when the deadline passes it hides the overdue window without faking a phase
+  change, clears stale partial/bands, and restores the card on the next fresh
+  report. `AppEffects` forwards the recording session's two-second heartbeat as
+  `CoreUpdate::Heartbeat`, so quietly recording takes stay visible.
+- Tests: `the_overlay_watchdog_hides_an_overdue_active_card_until_the_core_reports_again`,
+  `quiet_recording_heartbeats_keep_the_active_overlay_alive`, the AppEffects
+  heartbeat assertion, and the updated onboarding/settings probes that assert
+  no import surface is rendered while old files remain untouched.
+
+The owner's T39/T40 direction treats the remaining documented differences as
+accepted; the parity audit and release records carry the final disposition.
 
 ## Consequences
 

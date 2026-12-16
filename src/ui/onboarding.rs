@@ -1,6 +1,5 @@
 //! First-run onboarding (T32): welcome and cost/privacy disclosure, API key
-//! entry or imported/env key, the one-time import report, fcitx5 addon
-//! status/install (never restarting the service), the generated Right Alt
+//! entry or env key, fcitx5 addon status/install (never restarting the service), the generated Right Alt
 //! snippet and its one owner-owned load line, diagnostics, autostart and the
 //! ready/not-ready state.
 //!
@@ -26,17 +25,13 @@ use gpui::{
 };
 use gpui_kit::component::input::{InputEvent, InputState};
 use warp_scribe_core::doctor::Report;
-use warp_scribe_core::import::ImportReport;
 use warp_scribe_core::key;
 use warp_scribe_core::snippet::{self, HYPRLAND_LOAD_LINE, WriteOutcome};
 use warpui_kit_core::palette;
 use warpui_kit_core::settings as kit;
 use warpui_kit_core::{field, scroll, shell};
 
-use super::settings::{
-    DoctorUi, ImportUi, doctor_summary, import_summary_lines, read_import_report,
-    render_doctor_checks, render_import_lines, spawn_polled,
-};
+use super::settings::{DoctorUi, doctor_summary, render_doctor_checks, spawn_polled};
 use super::widgets::keyboard_button;
 use super::window::MainWindow;
 use crate::host::Host;
@@ -83,7 +78,6 @@ pub struct OnboardingUi {
     pub key_error: Option<String>,
     pub key_notice: Option<String>,
     pub key_clear_pending: bool,
-    pub import: ImportUi,
     pub addon: AddonUi,
     pub snippet: SnippetUi,
     pub doctor: DoctorUi,
@@ -100,7 +94,6 @@ struct KeyInfo {
 
 struct OnboardingLoad {
     key: KeyInfo,
-    import: Result<Option<ImportReport>, String>,
     addon: Result<AddonStatusView, String>,
     doctor: Report,
     snippet: Result<(WriteOutcome, PathBuf, PathBuf), String>,
@@ -177,7 +170,6 @@ impl OnboardingUi {
             key_error: None,
             key_notice: None,
             key_clear_pending: false,
-            import: ImportUi::default(),
             addon: AddonUi::default(),
             snippet: SnippetUi::default(),
             doctor: DoctorUi::default(),
@@ -266,7 +258,6 @@ impl MainWindow {
                     warnings: loaded_key.warnings.clone(),
                 };
                 drop(loaded_key);
-                let import = read_import_report(&environment.paths.import_report_file);
                 let addon = services.addon_status(&environment.env);
                 let doctor = services.doctor(&environment.env);
                 let cli_path = services.cli_path(&environment.executable);
@@ -281,7 +272,6 @@ impl MainWindow {
                     .map_err(|error| error.to_string());
                 OnboardingLoad {
                     key,
-                    import,
                     addon,
                     doctor,
                     snippet,
@@ -296,17 +286,6 @@ impl MainWindow {
                 this.onboarding_ui.key_warnings = load.key.warnings;
                 this.settings_ui.key_present = load.key.present;
                 this.settings_ui.key_source = load.key.source;
-                this.onboarding_ui.import.loaded = true;
-                match load.import {
-                    Ok(report) => {
-                        this.onboarding_ui.import.report = report;
-                        this.onboarding_ui.import.error = None;
-                    }
-                    Err(error) => {
-                        this.onboarding_ui.import.report = None;
-                        this.onboarding_ui.import.error = Some(error);
-                    }
-                }
                 this.onboarding_ui.addon.checking = false;
                 this.onboarding_ui.addon.checking_started = true;
                 match load.addon {
@@ -850,7 +829,7 @@ impl MainWindow {
                             .text_size(px(theme::font_body()))
                             .text_color(theme::text_dim())
                             .whitespace_normal()
-                            .child("A short guided first run: disclosure, key, import report, fcitx5 addon, Right Alt keybinding, diagnostics and autostart. You can skip and come back from History or Settings."),
+                            .child("A short guided first run: disclosure, key, fcitx5 addon, Right Alt keybinding, diagnostics and autostart. You can skip and come back from History or Settings."),
                     ),
             )
             .child(
@@ -893,7 +872,7 @@ impl MainWindow {
                             .whitespace_normal()
                             .text_size(px(theme::font_body()))
                             .text_color(theme::text_dim())
-                            .child("Verifying an API key uses the realtime session_started handshake with no audio upload. History stores text and metadata locally and never audio paths. Successful and empty takes delete their temporary WAV; failed takes stay in a private local spool for retry. Old history and recordings are never imported."),
+                            .child("Verifying an API key uses the realtime session_started handshake with no audio upload. History stores text and metadata locally and never audio paths. Successful and empty takes delete their temporary WAV; failed takes stay in a private local spool for retry. Warp Scribe keeps its own history and recordings."),
                     )
                     .child(
                         div()
@@ -1006,39 +985,7 @@ impl MainWindow {
         }
         content = content.child(key_card);
 
-        // 3. Old-data import report.
-        let mut import_card = card("onboarding-import", "Import from omarchy-scribe");
-        if let Some(error) = self.onboarding_ui.import.error.clone() {
-            import_card = import_card.child(message_line(
-                "onboarding-import-error".into(),
-                error,
-                palette::DANGER,
-            ));
-        } else if let Some(report) = self.onboarding_ui.import.report.as_ref() {
-            let lines = import_summary_lines(report);
-            import_card = import_card.child(render_import_lines(
-                &lines,
-                "onboarding-import-report",
-                "No old data was found to import.",
-            ));
-        } else if self.onboarding_ui.loading {
-            import_card = import_card.child(
-                div()
-                    .debug_selector(|| "onboarding-import-loading".into())
-                    .text_size(px(theme::font_meta()))
-                    .text_color(theme::text_dim())
-                    .child("Reading the import report…"),
-            );
-        } else {
-            import_card = import_card.child(message_line(
-                "onboarding-import-empty".into(),
-                "No import report found; nothing from omarchy-scribe was imported.".to_string(),
-                theme::text_dim(),
-            ));
-        }
-        content = content.child(import_card);
-
-        // 4. fcitx5 addon status and install.
+        // 3. fcitx5 addon status and install.
         let addon_checking = self.onboarding_ui.addon.checking;
         let addon_installing = self.onboarding_ui.addon.installing;
         let addon_busy = addon_checking || addon_installing;
@@ -1208,7 +1155,7 @@ impl MainWindow {
         }
         content = content.child(addon_card);
 
-        // 5. Right Alt keybinding snippet.
+        // 4. Right Alt keybinding snippet.
         let default_path = self
             .host
             .read(cx)
@@ -1342,7 +1289,7 @@ impl MainWindow {
         }
         content = content.child(snippet_card);
 
-        // 6. Diagnostics.
+        // 5. Diagnostics.
         let doctor_busy = self.onboarding_ui.doctor.busy;
         let doctor_refresh = self.onboarding_action_button(
             "onboarding-doctor-refresh",
@@ -1393,7 +1340,7 @@ impl MainWindow {
         }
         content = content.child(diagnostics_card);
 
-        // 7. Autostart and finish/skip actions.
+        // 6. Autostart and finish/skip actions.
         let start_at_login = self.host.read(cx).settings().start_at_login;
         let entity = cx.entity();
         let autostart_row = kit::switch_row_with_desc(
@@ -1578,16 +1525,6 @@ impl MainWindow {
             self.onboarding_ui.addon.error.clone(),
             self.onboarding_ui.addon.notice.clone(),
         )
-    }
-
-    #[doc(hidden)]
-    pub fn onboarding_import_lines(&self) -> Vec<String> {
-        self.onboarding_ui
-            .import
-            .report
-            .as_ref()
-            .map(import_summary_lines)
-            .unwrap_or_default()
     }
 
     #[doc(hidden)]

@@ -8,13 +8,9 @@ Warp Scribe ships two binaries from the same package:
   `warp-scribe-core` directly and never imports the GPUI application library.
   It answers `--version` before any core, lock, log or window starts.
 
-> **Documentation status:** current documentation for v0.1 Linux against the
-> 0.1.36 app baseline (commit `006cb29`). T33's standalone commands (`config`, `history`, `usage`,
-> `copy-last`, `media`, `transcribe`), `doctor`/`verify-key`, all of T34
-> (`settings`/`settings get`/`settings set`, `retry-last`, `history clear`,
-> `paste-last`), and the T25 History view/re-paste, T30–T31 Settings and T32
-> onboarding UIs are implemented. All v0.1 implementation tasks through T34
-> are landed; only T39/T40 release gates remain; see
+> **Documentation status:** current documentation for the v0.1.41 Linux
+> release. The CLI, doctor, History view/re-paste, Settings and onboarding
+> surfaces are all part of the release; T39 and T40 are recorded. See
 > [Status and coverage](parity.md).
 
 ## Conventions
@@ -71,7 +67,7 @@ exits. Under `QuitMode::Explicit` no window closure ends the process by itself.
 Support line (`--version` / `-V`):
 
 ```text
-Warp Scribe 0.1.36 (commit) · channel
+Warp Scribe 0.1.41 (commit) · channel
 ```
 
 `--help`, `-h` or `help` as the first argument prints the usage and exits 0.
@@ -226,7 +222,6 @@ The stable check ids emitted by the current code are:
 | `autostart` | `start_at_login` matches the user autostart entry; warns on drift, never writes it. |
 | `spool` | Recordings count/bytes; warns above 50 MB or on read errors. |
 | `history` | History entry count/mode; warns on loose mode or corrupt file. |
-| `import_report` | Old-app import report status; shows imported/nothing/needs-confirmation/failed and that old history/audio were not imported. |
 
 `doctor --help` prints usage and exits 0; an unknown argument prints the error
 and usage and exits 2. If `HOME` is unset the report has only the `paths` fail
@@ -245,9 +240,9 @@ nothing. Warnings about settings/key-file permissions go to stderr.
 
 Standalone and read-only (never needs the app, never creates state):
 
-- `config path` prints six lines: `config=…`, `key=…`, `history=…`,
-  `recordings=…`, `logs=…`, `import_report=…` for the resolved paths. Old
-  Omarchy paths are intentionally not listed (they are import sources only).
+- `config path` prints five lines: `config=…`, `key=…`, `history=…`,
+  `recordings=…`, `logs=…` for the resolved paths. Other apps' paths are never
+  resolved or listed.
 - `config check` loads `settings.json` (missing file = defaults), prints
   sanitization/permission/language warnings to stderr with a `warning:` prefix,
   then stdout `config: ok (<path>)` and `key: present (<source>)` or
@@ -439,10 +434,9 @@ exits 1; with no running app it prints `Warp Scribe is not running` and exits 1.
 
 ## Implementation status
 
-All v0.1 implementation tasks through T34 are landed in 0.1.34 (T33/T34 CLI,
-T25 History view/re-paste, T30–T31 Settings panes, T32 onboarding). The
-remaining release gates are T39 parity audit/owner acceptance and T40
-tag/publish/suite pin; see [Status and coverage](parity.md).
+v0.1.41 is the v0.1 Linux release: the T33/T34 CLI, T25 History view/re-paste,
+T30–T31 Settings panes and T32 onboarding (with the T39 parity audit and T40
+release/suite pin) are complete. See [Status and coverage](parity.md).
 
 ## App-required vs standalone behaviour
 

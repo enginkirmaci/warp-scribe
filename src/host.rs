@@ -60,6 +60,11 @@ use crate::ui::window::MainWindow;
 /// core snapshot.
 const POLL_INTERVAL: Duration = Duration::from_millis(40);
 
+/// An active live overlay with no fresh core report for this long is treated
+/// as overdue and hidden by the watchdog. A quiet session still heartbeats
+/// every two seconds, so only a stalled core thread trips it.
+pub const OVERLAY_WATCHDOG: Duration = Duration::from_secs(5);
+
 /// How long the main window stays hidden before a history re-paste asks the
 /// core to confirm the external target and insert. The delay gives the window
 /// manager time to return focus to the previously focused external window.
@@ -268,6 +273,12 @@ pub struct Host {
     panel_services: Arc<dyn PanelServices>,
     overlay_mode: OverlayMode,
     overlay_until: Option<Instant>,
+    /// When the active overlay last heard a fresh core report (phase/status
+    /// change, partial, level, outcome or heartbeat).
+    overlay_report_at: Option<Instant>,
+    /// The watchdog has hidden the active overlay until the core reports
+    /// again; the phase itself is unchanged.
+    overlay_stale: bool,
     /// A creation/policy failure for this mode is not retried every pump;
     /// the next phase/settings change clears it.
     overlay_failed_mode: Option<OverlayMode>,
@@ -349,6 +360,8 @@ impl Host {
             panel_services: Arc::new(NoopServices),
             overlay_mode: OverlayMode::Hidden,
             overlay_until: None,
+            overlay_report_at: None,
+            overlay_stale: false,
             overlay_failed_mode: None,
             pending_delivery: false,
             snapshot: CoreSnapshot::default(),
@@ -457,6 +470,7 @@ impl Host {
         // events and queues host requests, so an `open`/`quit` relayed by the
         // CLI in this tick is handled immediately below.
         let updates = self.core.take_updates();
+        let mut core_activity = false;
         for request in self.core.take_host_requests() {
             match request {
                 HostRequest::Open => {
@@ -479,15 +493,21 @@ impl Host {
                         .map(|text| overlay::safe_partial(&text))
                         .filter(|text| !text.is_empty());
                     changed = true;
+                    core_activity = true;
                 }
                 CoreUpdate::Level(frame) => {
                     self.level = frame.level.clamp(0.0, 1.0);
                     self.target_bands = frame.bands;
                     changed = true;
+                    core_activity = true;
                 }
                 CoreUpdate::Outcome(outcome) => {
                     self.handle_finish_outcome(outcome, cx);
                     changed = true;
+                    core_activity = true;
+                }
+                CoreUpdate::Heartbeat => {
+                    core_activity = true;
                 }
                 CoreUpdate::SettingsUpdated(snapshot) => {
                     self.apply_settings_snapshot(snapshot, cx);
@@ -510,6 +530,13 @@ impl Host {
             self.snapshot = snapshot;
         }
         let now = cx.background_executor().now();
+        if core_activity && self.overlay_mode.is_active() {
+            self.overlay_report_at = Some(now);
+            if self.overlay_stale {
+                self.overlay_stale = false;
+                changed = true;
+            }
+        }
         if self.advance_overlay(now, cx) {
             changed = true;
         }
@@ -688,6 +715,14 @@ impl Host {
             self.partial = None;
         }
 
+        if self.overlay_mode.is_active() {
+            self.overlay_report_at = Some(now);
+            self.overlay_stale = false;
+        } else {
+            self.overlay_report_at = None;
+            self.overlay_stale = false;
+        }
+
         self.push_tray_state();
         self.sync_overlay(cx);
         cx.notify();
@@ -741,6 +776,8 @@ impl Host {
     fn start_finished(&mut self, mode: OverlayMode, now: Instant) {
         self.overlay_until = mode.finished_duration().map(|duration| now + duration);
         self.overlay_mode = mode;
+        self.overlay_report_at = None;
+        self.overlay_stale = false;
         self.pending_delivery = false;
         self.partial = None;
         self.level = 0.0;
@@ -753,6 +790,27 @@ impl Host {
     /// the view draws changed.
     fn advance_overlay(&mut self, now: Instant, cx: &mut Context<Self>) -> bool {
         let mut changed = false;
+        if self.overlay_mode.is_active() {
+            if self.overlay_report_at.is_none() {
+                self.overlay_report_at = Some(now);
+            }
+            let overdue = self
+                .overlay_report_at
+                .is_some_and(|last| now.saturating_duration_since(last) >= OVERLAY_WATCHDOG);
+            if overdue && !self.overlay_stale {
+                self.overlay_stale = true;
+                self.overlay_until = None;
+                self.partial = None;
+                self.level = 0.0;
+                self.target_bands = [0.0; BANDS];
+                self.displayed_bands = [0.0; BANDS];
+                tracing::warn!(
+                    "overlay watchdog: hiding the active card after {}s without a core report",
+                    OVERLAY_WATCHDOG.as_secs()
+                );
+                changed = true;
+            }
+        }
         if self.overlay_until.is_some_and(|until| now >= until) {
             self.overlay_until = None;
             if self.overlay_mode.is_finished() {
@@ -807,7 +865,10 @@ impl Host {
 
     /// Whether a layer-shell overlay should currently be mapped.
     fn overlay_should_show(&self) -> bool {
-        !self.quitting && self.settings.show_popup && self.overlay_mode.is_visible()
+        !self.quitting
+            && self.settings.show_popup
+            && self.overlay_mode.is_visible()
+            && !self.overlay_stale
     }
 
     fn sync_overlay(&mut self, cx: &mut Context<Self>) {
@@ -1132,6 +1193,11 @@ impl Host {
 
     pub fn overlay_until(&self) -> Option<Instant> {
         self.overlay_until
+    }
+
+    /// Whether the overlay watchdog has hidden an overdue active card.
+    pub fn overlay_watchdog_tripped(&self) -> bool {
+        self.overlay_stale
     }
 
     pub fn retry_available(&self) -> bool {

@@ -16,14 +16,13 @@ handshake (network, no audio uploaded). The standalone `config`, `history`,
 `usage`, `copy-last`, `media` and `transcribe` commands and the app-required
 `settings`, `retry-last`, `history clear` and `paste-last` commands are
 implemented (T33/T34). The History view/re-paste (T25), Settings panes
-(T30–T31) and onboarding (T32) are landed; all v0.1 implementation tasks
-through T34 are complete. See [CLI reference](cli.md) and
+(T30–T31) and onboarding (T32) are part of the v0.1.41 release. See
+[CLI reference](cli.md) and
 [Status and coverage](parity.md).
 
-> **Documentation status:** current documentation for v0.1 Linux (app baseline
-> 0.1.36, commit `006cb29`). All v0.1 implementation tasks through T34 are
-> landed; remaining work is the T39 parity audit/owner acceptance and T40
-> release/pin.
+> **Documentation status:** current documentation for the v0.1.41 Linux
+> release (T39 parity audit and T40 release/suite pin recorded). See
+> [Status and coverage](parity.md).
 
 ## Common failures
 
@@ -54,6 +53,7 @@ through T34 are complete. See [CLI reference](cli.md) and
 | `wl-paste` warning | Only the restore helper uses `wl-paste`; restore is inert in v0.1. | Install `wl-clipboard` if you want the helper available; it does not affect the current clipboard-only route. |
 | `wayland_protocols` warning | The compositor does not advertise the wlroots foreign-toplevel/virtual-keyboard protocols. | Live typing through fcitx5 does not need them; the fallback stays clipboard-only. Run inside a Wayland session for an accurate check. |
 | Overlay does not appear, or `Overlay: disabled` | `show_popup = false`, the session is not Wayland/layer-shell capable, or layer-shell creation failed; the app never substitutes a focus-stealing window. | Set `show_popup = true`; check the Wayland session and compositor layer-shell support. Tray and main window still show the state. |
+| Overlay disappears after about five seconds during a take | The five-second watchdog hid an overdue active card because no fresh core report (phase/status, partial, level or heartbeat) arrived; the core thread may be stalled. The core phase is untouched and a fresh report maps the card again. | Check `~/.warp/logs` for `overlay watchdog`; stop the take if needed and restart Warp Scribe from the tray. The tray and main window still show the last phase. |
 | Tray icon missing (`tray unavailable`) | No StatusNotifierItem host/D-Bus or the tray thread could not register; the app keeps running without a tray. | Start the desktop's SNI host; use `--background`/main window or CLI; check the log for the reason. |
 | App starts at login and leaves a window open | The autostart entry was created without `--background` or is stale. | Check `doctor`'s `autostart` check and `$XDG_CONFIG_HOME/autostart/warp-scribe.desktop`; toggle `start_at_login` off/on in settings to rewrite it (doctor never writes it). |
 | Closing the main window quits the app | `close_to_tray = false` is set. | Set `close_to_tray = true` to leave the tray/core running; with it false closing is the explicit quit path. |
@@ -71,8 +71,6 @@ through T34 are complete. See [CLI reference](cli.md) and
 | History Copy/Delete/clear do not behave as expected | Copy writes the selected transcript to the clipboard and shows a notice; Delete removes one entry (a missing entry reports `That history entry is no longer in history.`); Clear is two-step with the exact count and runs through the core's serialized history path; usage reflects stored entries. | Retry the action; if a clear/delete error appears, check permissions on `~/.warp/scribe/history.json` (`0600` in a `0700` directory) and run `doctor`. A corrupt history is backed up to `history.json.bak` and starts fresh. |
 | A notification is missing or has no Retry button | The notification server may lack action support or `notify-send` may be missing; failure and lost-live/copy notices are best-effort and never fail dictation. | Install libnotify (`notify-send`); the tray/overlay/status still show the error/copied state. Failure notifications fall back to a plain bounded message when actions are unsupported. |
 | `history.json` warning / history lost | A corrupt or unknown-version history is copied to `history.json.bak` and a fresh empty history starts. | Inspect the backup; fix permissions (`chmod 600`). Doctor never modifies history. `history = false` stops writes but keeps the file. |
-| Import report says `malformed_config` or `failed` | The old config could not be read/parsed. Nothing was imported; a failed/malformed report is retried on the next start once fixed. | Fix the old `~/.config/omarchy-scribe/config.toml` or inspect `import-omarchy-scribe.json` for the line/column/message; the old tree is never written by Warp Scribe. |
-| Import report says `needs_confirmation` | New Warp Scribe settings already exist; the importer will not overwrite them. The report is shown in onboarding and Settings → Diagnostics, but this build has no UI/CLI action that performs the confirmed overwrite (the core exposes `control::prepare(env, true)` / `ImportOptions::confirmed`). | Copy wanted settings by hand (or use the confirmed core path); existing new settings stay in place. This missing confirmation route is recorded as a gap in [Status and coverage](parity.md). |
 | First-run setup says `Not ready yet` or keeps showing Continue setup | Setup is not ready until a key is present, the addon is loaded or restart-needed, and the Right Alt snippet is generated. Skipping/finishing-not-ready never writes `onboarding.json`, so History shows Continue setup and Settings → General has Open setup. | Complete the missing cards (or use `verify-key`/`addon install` from the CLI); restart fcitx5 yourself if addon status says restart needed. Finishing once writes the marker and stops the launch flow. |
 | Settings key Verify & save says the key was rejected | The free realtime handshake refused the candidate key; nothing was stored/echoed and the existing key/file is untouched. | Check the key/account/model in the ElevenLabs dashboard; Verify current key checks the environment/file key without uploading audio. An `ELEVENLABS_API_KEY` environment key takes precedence and is not copied into the key file. |
 | Settings Injection says Restore / Paste settle is inert | Under T06 Option A (clipboard-only) `clipboard = restore` and `paste_settle_ms` are guarded-paste-only and inert; the Settings panes label them explicitly. | Use `clipboard = keep` and paste manually; no synthetic paste or restore is attempted in v0.1. |
@@ -93,14 +91,13 @@ through T34 are complete. See [CLI reference](cli.md) and
   `last_transcript` field before posting), `warp-scribe-cli addon status
   --json`, and the generated snippet path check. Never include a transcript,
   an API key, an audio file or your private `settings.json` in a public issue.
-- The old `omarchy-scribe` service, addon and files are not part of Warp
-  Scribe's lifecycle; do not remove or reconfigure them while diagnosing Warp
-  Scribe.
+- Warp Scribe is a separate app: its logs and troubleshooting steps touch only
+  its own `~/.warp` files and user addon files.
 
 ## Reset and repair
 
-To make Warp Scribe start with default settings without touching the old app,
-move the settings file aside and restart the app:
+To make Warp Scribe start with default settings, move the settings file aside
+and restart the app:
 
 ```sh
 mv ~/.warp/scribe/settings.json ~/.warp/scribe/settings.json.bak

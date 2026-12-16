@@ -22,7 +22,9 @@ use warp_scribe::core_host::{
     CoreBackend, CoreCommand, CoreSnapshot, CoreUpdate, FinishOutcome, HeldPlayer, HostRequest,
     InsertOutcome, LevelFrame, SettingsApplyResult,
 };
-use warp_scribe::host::{Host, HostConfig, HostEnvironment, HostEvent, Launch, MainSection};
+use warp_scribe::host::{
+    Host, HostConfig, HostEnvironment, HostEvent, Launch, MainSection, OVERLAY_WATCHDOG,
+};
 use warp_scribe::overlay::{
     COPIED_MS, DONE_MS, ERROR_MS, NO_SPEECH_MS, OVERLAY_HEIGHT, OVERLAY_WIDTH, OverlayMode,
     OverlayPolicy, OverlayView,
@@ -1486,6 +1488,105 @@ fn the_live_detail_uses_the_larger_title_size_and_bands_sit_in_the_header(cx: &m
     assert!(
         bands.origin.y + bands.size.height <= detail.origin.y,
         "the bands sit in the heading row above the live text: bands={bands:?} detail={detail:?}"
+    );
+}
+
+#[gpui_kit::gpui::test]
+fn the_overlay_watchdog_hides_an_overdue_active_card_until_the_core_reports_again(
+    cx: &mut TestAppContext,
+) {
+    let core = FakeCore::new();
+    let probe = start_probe(
+        cx,
+        Launch { background: true },
+        OverlayPolicy::WaylandLayerShell,
+        core,
+    );
+    probe.core.set_phase(Phase::Recording);
+    probe
+        .core
+        .push_update(CoreUpdate::Partial(Some("…merhaba".into())));
+    probe.core.push_update(CoreUpdate::Level(LevelFrame {
+        level: 0.8,
+        bands: [0.7; 13],
+    }));
+    pump(cx);
+    assert_eq!(mode(&probe, cx), OverlayMode::Listening);
+    assert!(overlay_window(&probe, cx).is_some());
+
+    // Four seconds alone is not overdue.
+    advance(cx, OVERLAY_WATCHDOG - Duration::from_millis(900));
+    assert!(
+        overlay_window(&probe, cx).is_some(),
+        "the card stays while the deadline has not elapsed"
+    );
+    assert!(
+        !probe
+            .host
+            .read_with(cx, |host, _| host.overlay_watchdog_tripped())
+    );
+
+    // Five seconds without a core report hides the window; the core phase is
+    // unchanged.
+    advance(cx, Duration::from_millis(1_200));
+    assert!(
+        overlay_window(&probe, cx).is_none(),
+        "the watchdog hides the overdue active card"
+    );
+    assert_eq!(
+        mode(&probe, cx),
+        OverlayMode::Listening,
+        "watching the deadline does not fake a phase change"
+    );
+    assert!(
+        probe
+            .host
+            .read_with(cx, |host, _| host.overlay_watchdog_tripped())
+    );
+
+    // The first fresh report clears the watchdog and maps the card again.
+    probe.core.push_update(CoreUpdate::Heartbeat);
+    pump(cx);
+    assert!(
+        overlay_window(&probe, cx).is_some(),
+        "a fresh core report brings the active card back"
+    );
+    assert!(
+        !probe
+            .host
+            .read_with(cx, |host, _| host.overlay_watchdog_tripped())
+    );
+}
+
+#[gpui_kit::gpui::test]
+fn quiet_recording_heartbeats_keep_the_active_overlay_alive(cx: &mut TestAppContext) {
+    let core = FakeCore::new();
+    let probe = start_probe(
+        cx,
+        Launch { background: true },
+        OverlayPolicy::WaylandLayerShell,
+        core,
+    );
+    probe.core.set_phase(Phase::Recording);
+    probe
+        .core
+        .push_update(CoreUpdate::Partial(Some("…merhaba".into())));
+    pump(cx);
+    // Four beats across more than five seconds: no gap reaches the watchdog.
+    for beat in 0..4 {
+        advance(cx, Duration::from_millis(2_000));
+        assert!(
+            overlay_window(&probe, cx).is_some(),
+            "beat {beat}: heartbeats keep a quiet live card visible"
+        );
+        probe.core.push_update(CoreUpdate::Heartbeat);
+        pump(cx);
+        assert_eq!(mode(&probe, cx), OverlayMode::Listening);
+    }
+    assert!(
+        !probe
+            .host
+            .read_with(cx, |host, _| host.overlay_watchdog_tripped())
     );
 }
 

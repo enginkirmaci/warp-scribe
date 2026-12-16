@@ -1,11 +1,10 @@
 //! Versioned Warp Scribe settings, their defaults, clamps and validation.
 //!
 //! `~/.warp/scribe/settings.json` is one flat snake_case JSON object with a
-//! top-level `"schema_version": 1`. Every old `omarchy-scribe` key with a
-//! direct equivalent keeps its name; `osd` is renamed `show_popup`;
-//! `keep_audio` and `key_file` are gone (successful audio is never kept and
-//! the key is imported). `start_at_login`, `close_to_tray`, `reduce_motion`
-//! and `window_box` are new.
+//! top-level `"schema_version": 1`. `osd` is named `show_popup`; `keep_audio`
+//! and `key_file` are not settings (successful audio is never kept and the key
+//! lives in its own private file). `start_at_login`, `close_to_tray`,
+//! `reduce_motion` and `window_box` are app-level switches.
 //!
 //! Load/save ride the suite's versioned [`Store`]: unknown keys a newer build
 //! wrote survive the next save, a newer `schema_version` is left untouched and
@@ -228,7 +227,7 @@ pub const PANEL_FIELDS: [&str; 14] = [
     "pause_media",
 ];
 
-/// Every old config key with an equivalent plus the new switches, accepted by
+/// Every app setting and switch, accepted by
 /// [`apply_changes`]. `keep_audio`, `key_file` and the old `osd` name are not
 /// settings in Warp Scribe.
 pub const FIELDS: [&str; 26] = [

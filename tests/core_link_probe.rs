@@ -138,9 +138,9 @@ fn core_link_starts_serves_forwards_quits_and_cleans_up() {
     let home = tempfile::tempdir().expect("scratch home");
     let env = scratch_env(home.path());
 
-    // prepare() takes the instance lock first, then runs the one-time importer
-    // and loads settings/history; start_prepared() reuses the carried lock.
-    let prepared = control::prepare(&env, false).expect("the core prepares");
+    // prepare() takes the instance lock first, then loads settings/history;
+    // start_prepared() reuses the carried lock.
+    let prepared = control::prepare(&env).expect("the core prepares");
     let paths = prepared.paths.clone();
     let fake = FakeSession::new();
     let handle = control::start_prepared(fake.clone(), prepared, None, LiveStatus::default())
@@ -210,9 +210,9 @@ fn core_link_starts_serves_forwards_quits_and_cleans_up() {
     assert!(fake.stops() >= 1);
 
     // While the first core holds the lock, a second lock-first prepare is
-    // refused before it can import or load settings/history, and the live
-    // endpoint is untouched.
-    let second = control::prepare(&env, false);
+    // refused before it can load settings/history, and the live endpoint is
+    // untouched.
+    let second = control::prepare(&env);
     match second {
         Err(ControlError::AlreadyRunning) => {}
         Err(other) => panic!("expected AlreadyRunning, got {other:?}"),
@@ -220,8 +220,7 @@ fn core_link_starts_serves_forwards_quits_and_cleans_up() {
     }
     assert!(port_file.is_file());
     assert!(token_file.is_file());
-    // The lock-first path did not create an import report or new settings.
-    assert!(!paths.import_report_file.exists());
+    // The lock-first path did not create new settings.
     assert!(!paths.settings_file.exists());
 
     // The door's quit stops the session, unpublishes the endpoint and releases
@@ -251,7 +250,7 @@ fn core_link_starts_serves_forwards_quits_and_cleans_up() {
     assert!(!door::forward_ping(&paths.config_dir));
 
     // The lock was released with the core: a fresh core can start again.
-    let prepared_three = control::prepare(&env, false).expect("third prepare");
+    let prepared_three = control::prepare(&env).expect("third prepare");
     let third = control::start_prepared(
         FakeSession::new(),
         prepared_three,
@@ -268,7 +267,7 @@ fn core_link_starts_serves_forwards_quits_and_cleans_up() {
 fn core_link_exposes_live_settings_updates_and_retry_media_commands() {
     let home = tempfile::tempdir().expect("scratch home");
     let env = scratch_env(home.path());
-    let prepared = control::prepare(&env, false).expect("the core prepares");
+    let prepared = control::prepare(&env).expect("the core prepares");
     let paths = prepared.paths.clone();
     let handle = control::start_prepared(FakeSession::new(), prepared, None, LiveStatus::default())
         .expect("the core starts");
@@ -396,7 +395,7 @@ fn core_link_window_box_goes_through_the_door_and_refreshes_the_snapshot() {
         r#"{"schema_version":1,"future_knob":true,"reduce_motion":false}"#,
     )
     .expect("seed settings with an unknown key");
-    let prepared = control::prepare(&env, false).expect("the core prepares");
+    let prepared = control::prepare(&env).expect("the core prepares");
     let handle = control::start_prepared(FakeSession::new(), prepared, None, LiveStatus::default())
         .expect("the core starts");
     let link = CoreLink::new(Arc::new(handle));
@@ -478,7 +477,7 @@ fn core_link_window_box_goes_through_the_door_and_refreshes_the_snapshot() {
 fn core_link_serializes_rapid_settings_writes_in_call_order() {
     let home = tempfile::tempdir().expect("scratch home");
     let env = scratch_env(home.path());
-    let prepared = control::prepare(&env, false).expect("the core prepares");
+    let prepared = control::prepare(&env).expect("the core prepares");
     let paths = prepared.paths.clone();
     let handle = control::start_prepared(FakeSession::new(), prepared, None, LiveStatus::default())
         .expect("the core starts");

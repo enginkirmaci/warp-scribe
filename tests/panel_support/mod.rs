@@ -25,7 +25,6 @@ use warp_scribe::panel::{AddonInstallView, AddonStatusView, PanelServices};
 use warp_scribe::ui::window::MainWindow;
 use warp_scribe_core::doctor::{Check, Report};
 use warp_scribe_core::history::{Entry, History};
-use warp_scribe_core::import::{self, ImportOptions, ImportOutcome};
 use warp_scribe_core::paths::{Env, Paths};
 use warp_scribe_core::provider::KeyCheck;
 use warp_scribe_core::settings::{Settings, SettingsSnapshot, WindowBox};
@@ -710,33 +709,4 @@ pub fn bounds_inside_viewport(
         && bounds.top() >= px(-1.)
         && bounds.right() <= px(width) + px(1.)
         && bounds.bottom() <= px(height) + px(1.)
-}
-
-/// Create an old omarchy-scribe config tree (read-only fixture) and run the
-/// real one-time importer into the scratch HOME. The old tree is left
-/// untouched; the report lands at `paths.import_report_file`.
-pub fn seed_old_data(paths: &Paths, env: &Env) -> ImportOutcome {
-    if let Some(parent) = paths.old.config_file.parent() {
-        std::fs::create_dir_all(parent).expect("old config dir");
-    }
-    std::fs::write(
-        &paths.old.config_file,
-        "model = \"scribe_v2_realtime\"\n\
-         language = \"auto\"\n\
-         osd = true\n\
-         keep_audio = true\n\
-         key_file = \"/tmp/old-key-not-present\"\n\
-         history_retention_days = 14\n",
-    )
-    .expect("old config fixture");
-    if let Some(parent) = paths.old.language_file.parent() {
-        std::fs::create_dir_all(parent).expect("old language dir");
-    }
-    std::fs::write(&paths.old.language_file, "tr\n").expect("old desktop language");
-    if let Some(parent) = paths.old.history_file.parent() {
-        std::fs::create_dir_all(parent).expect("old history dir");
-    }
-    std::fs::write(&paths.old.history_file, "old history body\n").expect("old history fixture");
-    std::fs::create_dir_all(&paths.old.recordings_dir).expect("old recordings dir");
-    import::run(paths, env, &ImportOptions::first_run())
 }

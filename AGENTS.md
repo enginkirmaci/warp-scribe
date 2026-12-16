@@ -60,7 +60,7 @@ the provenance rules that are easy to break.
   `settings.json`; unknown keys survive, newer schema is left untouched,
   malformed files are reported without crashing startup, and the API key is
   never in settings. `keep_audio`, `key_file` and `osd` do not exist here
-  (`osd` → `show_popup`; `keep_audio`/`key_file` are skipped import-only).
+  (`osd` → `show_popup`).
 
 ## Input, addon and focus safety
 
@@ -116,7 +116,12 @@ the provenance rules that are easy to break.
   (ksni) runs on its own thread; GPUI never touches D-Bus. Listening layout:
   keep the 520×124 window / 480×92 card footprint; the live partial is the main
   read, using `font_list_title()` with a 1.2 line height and a 2-line clamp, and
-  the 13 bands sit in the heading row so two lines still fit.
+  the 13 bands sit in the heading row so two lines still fit. The 5-second
+  overlay watchdog (`host::OVERLAY_WATCHDOG`) hides an active card after five
+  seconds without a fresh core report (phase/status change, partial, level,
+  outcome or session heartbeat) while keeping the phase; a fresh report
+  restores it. Recording sessions heartbeat every two seconds, so a quiet take
+  stays visible; keep that heartbeat wired to `CoreUpdate::Heartbeat`.
 - Titlebar controls: on Hyprland the kit hides minimize, and Warp Scribe also
   hides zoom/maximize on Hyprland/Wayland (skipping the kit's
   `zoom_control_in_render`, whose floating probe spawns `hyprctl`); only Close is
@@ -125,9 +130,9 @@ the provenance rules that are easy to break.
   The titlebar X and compositor/WM closes through `window.on_window_should_close`
   both queue `HostEvent::CloseMain`; the pump applies `close_to_tray`: keep the
   process/tray alive when true, take the explicit quit path when false.
-- Main-window state at the 0.1.36 baseline (commit `006cb29`; all v0.1
-  implementation tasks through T34 are landed; 0.1.30 landed T30–T32, 0.1.27
-  landed T34/T28 fixes, 0.1.26 landed T22–T24/T26–T29/T33): the T22 shell/rail,
+- v0.1 release surface (0.1.41; T01–T38 code baseline 0.1.36 `006cb29`, with
+  0.1.39–0.1.41 carrying the titlebar, overlay live-text and watchdog fixes):
+  the T22 shell/rail,
   About screen (`Copy version`, MIT identity/licence dialog, installed-sibling
   scan), T25 History view (newest-first list, Turkish-lenient search,
   selectable detail with metadata, Copy, Paste, Delete, two-step exact-count
@@ -137,8 +142,8 @@ the provenance rules that are easy to break.
   opens it; Finish requires key + addon loaded/restart-needed + generated
   snippet and writes the marker; Skip never writes it and leaves the Continue
   setup route; it never blocks tray/quit and can be reopened from Settings →
-  General → Open setup) are implemented. Only T39 parity audit/T40 release
-  gates (and owner-assisted desktop checks where cards record them) remain.
+  General → Open setup) are implemented. T39 acceptance and the T40 app
+  release/suite pin are recorded; no old-app import/migration ships.
 - **Settings/onboarding side effects go through `src/panel.rs`'s
   `PanelServices` seam** off the GPUI foreground thread (background executor +
   timer poll): key verification via the free realtime handshake (no audio),
@@ -221,18 +226,11 @@ the provenance rules that are easy to break.
   `~/.warp/scribe/api-key` (`0600`, `Debug` redacted). Never log or print a
   key/transcript; `status` intentionally exposes `last_transcript`, and logs
   carry state/error sentences only.
-- One-time import from the old app is read-only: map compatible settings
-  (`osd` → `show_popup`), skip/report `keep_audio`/`key_file`, resolve old
-  `language = "auto"` when the old desktop language file is available, never
-  import old history/audio, never write the old tree, require explicit
-  confirmation before overwriting existing new settings, and write a report
-  without the key value. Legacy/malformed/failed reports are handled as
-  documented in `import.rs` (a malformed/failed config is retried once fixed).
-  Onboarding and Settings → Diagnostics display the import report, but there
-  is currently no UI/CLI action that performs the confirmed overwrite
-  (`needs_confirmation`); the core exposes `control::prepare(env, true)` /
-  `ImportOptions::confirmed`. That missing confirmation route is a known gap
-  for the T39 parity review.
+- There is **no old-app import or migration**. The T11 importer and the
+  onboarding/diagnostics import-report surfaces were removed by owner direction
+  on 2026-12-16; the core, UI and CLI must not read `~/.config/omarchy-scribe`,
+  its key files, its history or its language file. Warp Scribe starts with its
+  own settings, key and history only.
 
 ## Suite packaging and release
 
@@ -260,8 +258,9 @@ the provenance rules that are easy to break.
   `SHA256SUMS` verification and uploads the tarball + `SHA256SUMS` artifact
   without creating a release; publishing from a dispatch requires
   `dry_run=false` on a `v<version>` tag ref, while a tag push publishes as
-  before. A real public tag/release/pin still needs explicit T39/T40 owner
-  approval; a local dry run plus `sha256sum -c` is the safe local check.
+  before. The v0.1.41 tag was published under the owner's T39/T40 approval; a
+  later public tag/release/pin still needs explicit owner approval, and a local
+  dry run plus `sha256sum -c` is the safe local check.
 - Packaging assets: `packaging/linux/warp-scribe.desktop` keeps
   `Exec=__WARP_SUITE_BIN__/warp-scribe`, `Icon=warpscribe`,
   `StartupWMClass=warp-scribe`; icons are `packaging/linux/icons/warpscribe-*.png`

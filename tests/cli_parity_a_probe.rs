@@ -113,7 +113,7 @@ fn config_path_and_check_work_without_the_app() {
     assert!(output.status.success(), "{output:?}");
     let text = stdout(&output);
     let lines: Vec<&str> = text.lines().collect();
-    assert_eq!(lines.len(), 6, "{text}");
+    assert_eq!(lines.len(), 5, "{text}");
     assert_eq!(
         lines[0],
         format!(
@@ -128,12 +128,11 @@ fn config_path_and_check_work_without_the_app() {
     assert!(lines[2].starts_with("history="));
     assert!(lines[3].starts_with("recordings="));
     assert!(lines[4].starts_with("logs="));
-    assert!(lines[5].starts_with("import_report="));
     assert!(!text.contains("legacy_key"), "{text}");
     assert!(!text.contains("old_config"), "{text}");
     assert!(
         !text.contains(".config/omarchy-scribe"),
-        "old legacy paths are import sources only: {text}"
+        "old legacy paths are not consulted: {text}"
     );
     assert!(!text.contains(SECRET));
 

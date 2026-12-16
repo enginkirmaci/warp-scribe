@@ -362,7 +362,6 @@ fn config_command(rest: &[String]) -> ExitCode {
             println!("history={}", paths.history_file.display());
             println!("recordings={}", paths.recordings_dir.display());
             println!("logs={}", paths.logs_dir.display());
-            println!("import_report={}", paths.import_report_file.display());
             ExitCode::SUCCESS
         }
         "check" => config_check(&env, &paths),

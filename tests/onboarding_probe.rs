@@ -9,12 +9,11 @@ use std::path::Path;
 use panel_support::{
     FakeCore, FakeServices, ProbeOptions, click, focus_and_type, main_window,
     onboarding_field_focus, onboarding_field_value, press_action, pump, pump_until, redraw,
-    root_entity, scratch_environment, scratch_environment_with, seed_old_data, start_probe, visual,
+    root_entity, scratch_environment, scratch_environment_with, start_probe, visual,
 };
 use warp_scribe::host::MainSection;
 use warp_scribe_core::onboarding;
 use warp_scribe_core::provider::KeyCheck;
-use warp_scribe_core::settings::{Settings, SettingsSnapshot};
 use warp_scribe_core::snippet::{self, HYPRLAND_LOAD_LINE};
 
 const FAKE_GOOD_KEY: &str = "probe_fake_onboarding_key_12345";
@@ -141,34 +140,24 @@ fn fresh_home_opens_onboarding_with_disclosure_snippet_and_skip_route(
 }
 
 #[gpui_kit::gpui::test]
-fn onboarding_shows_env_key_and_old_data_import_report_without_copying(
-    cx: &mut gpui::TestAppContext,
-) {
+fn onboarding_ignores_old_omarchy_scribe_data_and_shows_env_key(cx: &mut gpui::TestAppContext) {
     let home = tempfile::tempdir().unwrap();
     let environment = scratch_environment_with(
         home.path(),
         "/opt/warp-scribe/bin/warp-scribe",
         &[("ELEVENLABS_API_KEY", FAKE_ENV_KEY)],
     );
-    let old_config_before = {
-        let imported = seed_old_data(&environment.paths, &environment.env);
-        assert!(imported.imported());
-        let (settings, _warnings) = Settings::load(&environment.paths.settings_file).unwrap();
-        // Seed the fake core with the imported settings snapshot.
-        (
-            settings,
-            std::fs::read_to_string(&environment.paths.old.config_file).unwrap(),
-        )
-    };
-    let (settings, old_config_contents) = old_config_before;
-    assert_eq!(settings.language, "tr");
-    assert!(!environment.paths.key_file.exists());
+    let old_dir = home.path().join(".config/omarchy-scribe");
+    std::fs::create_dir_all(&old_dir).unwrap();
+    std::fs::write(
+        old_dir.join("config.toml"),
+        "model = \"scribe_v2_realtime\"\nlanguage = \"tr\"\n",
+    )
+    .unwrap();
+    std::fs::write(old_dir.join("api-key"), "old-fixture-key\n").unwrap();
+    let old_config_before = std::fs::read(old_dir.join("config.toml")).unwrap();
+    let old_key_before = std::fs::read(old_dir.join("api-key")).unwrap();
     let core = FakeCore::new();
-    core.set_settings_snapshot(SettingsSnapshot::new(
-        &settings,
-        &environment.paths.settings_file,
-        true,
-    ));
     let services = FakeServices::default();
     let probe = start_probe(
         cx,
@@ -208,27 +197,21 @@ fn onboarding_shows_env_key_and_old_data_import_report_without_copying(
         assert!(!line.contains(FAKE_ENV_KEY));
     }
 
-    assert!(view.debug_bounds("onboarding-import-report").is_some());
-    let lines = view.update(|_, cx| root.read(cx).onboarding_import_lines());
-    let joined = lines.join("\n");
-    let folded = joined.to_lowercase();
-    assert!(folded.contains("old history"), "{joined}");
-    assert!(folded.contains("old recordings"), "{joined}");
-    assert!(folded.contains("was not imported"), "{joined}");
-    assert!(joined.contains("Language: old `auto` → `tr`"), "{joined}");
-    assert!(folded.contains("found in the environment"), "{joined}");
-    assert!(folded.contains("keep_audio"), "{joined}");
-    assert!(folded.contains("key_file"), "{joined}");
-    assert!(!joined.contains(FAKE_ENV_KEY));
-    // The old tree is read-only and untouched; the old history and recordings
-    // remain where they were.
+    assert!(view.debug_bounds("onboarding-import").is_none());
     assert_eq!(
-        std::fs::read_to_string(&environment.paths.old.config_file).unwrap(),
-        old_config_contents
+        std::fs::read(old_dir.join("config.toml")).unwrap(),
+        old_config_before,
+        "the old config is not read or changed by onboarding"
     );
-    assert!(environment.paths.old.history_file.is_file());
-    assert!(environment.paths.old.recordings_dir.is_dir());
-
+    assert_eq!(
+        std::fs::read(old_dir.join("api-key")).unwrap(),
+        old_key_before,
+        "the old key file is not read or changed by onboarding"
+    );
+    assert!(
+        !environment.paths.settings_file.exists(),
+        "old data is not imported into new settings"
+    );
     // Verify the current key through the fake service: no key file is written
     // and the key is never shown.
     assert!(view.debug_bounds("onboarding-key-verify-current").is_some());

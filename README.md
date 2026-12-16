@@ -5,29 +5,23 @@ Live dictation at the cursor for Linux, built on ElevenLabs Scribe.
 Warp Scribe is a tray-first desktop app: hold or toggle dictation, speak, and
 watch words land at the cursor in the focused app while an overlay shows the
 live transcript. It is the Linux-first member of the MIT side of the warp
-suite, meant as a full parity replacement for the old MIT `omarchy-scribe`
-app while leaving the old app installed and untouched.
+suite.
 
-**Status:** v0.1 Linux implementation is complete. The current baseline
-(0.1.36, commit `006cb29`) lands T25 and completes all v0.1 implementation
-tasks through T34: the History view (newest-first list, Turkish-lenient search,
-selectable detail with metadata, Copy, target-verified Paste, Delete, two-step
-clear with exact count and usage) joins the T30–T32 Settings panes,
-key verify/store flow, doctor/import display, Feedback held-player/Resume,
-explicit T06 inert clipboard labels, first-run onboarding with its
-`onboarding.json` marker, generated Right Alt snippet and production
-`PanelServices`. 0.1.30 landed T30–T32; 0.1.27 landed all T34
-(`settings`/`get`/`set`, `retry-last`, `history clear`, `paste-last`) and T28
-notice/cue/marker fixes; 0.1.26 landed the main-window shell/About, tray,
-autostart, overlay, recovery/media/tones/notifications core, doctor and
-offline CLI. The remaining release gates are the T39 parity audit/owner
-acceptance and T40's v0.1 tag/publish/suite pin. The T35 release workflow
-dry-runs have passed (GitHub runs 49659695296 and 49668531487 on
-`006cb29`, artifact build only); publishing
-still needs the owner's explicit approval. Windows is **not** supported
+**Status:** v0.1 Linux is released as [**0.1.41**](https://github.com/enginkirmaci/warp-scribe/releases/tag/v0.1.41) (`v0.1.41`), with the T39
+parity audit and owner acceptance recorded and the T40 app release and suite
+pin in place. It includes the History view (newest-first list,
+Turkish-lenient search, selectable detail with metadata, Copy, target-verified
+Paste, Delete, two-step clear with exact count and usage), the T30–T32
+Settings panes, key verify/store flow, doctor display, Feedback
+held-player/Resume, explicit T06 inert clipboard labels, first-run onboarding
+with its `onboarding.json` marker, generated Right Alt snippet and production
+`PanelServices`. The T01–T38 code baseline remains 0.1.36 (commit `006cb29`);
+0.1.39–0.1.41 carry the titlebar/close-to-tray, overlay live-text and
+overlay-watchdog fixes. The old-app importer was removed by owner direction on
+2026-12-16; no import/migration feature ships. Windows is **not** supported
 in v0.1; a Windows slice is planned after the Linux release (T41–T45). See
-[Status and coverage](docs/parity.md) for exactly what is verified in the
-current checkout and the remaining release/owner checks and code gaps.
+[Status and coverage](docs/parity.md) for exactly what is verified and the
+documented deliberate differences.
 
 **Docs:** [Configuration](docs/configuration.md) ·
 [CLI reference](docs/cli.md) · [Privacy](docs/privacy.md) ·
@@ -59,13 +53,13 @@ current checkout and the remaining release/owner checks and code gaps.
   labels for `clipboard = restore` and `paste_settle_ms`); History links to the
   full History view and its clear action; Feedback lists held media players (identity and
   mode only) with Resume media; Diagnostics refreshes the read-only doctor
-  checks and shows the import report. About shows Warp Scribe's MIT identity,
+  checks. About shows Warp Scribe's MIT identity,
   version/commit/channel facts, installed sibling apps, `Copy version` and the
   full MIT licence dialog.
 - **Guided first-run onboarding.** A fresh HOME opens a page in the main
   window (not a blocking modal): privacy/cost disclosure, API key entry with
   in-memory verification before an optional `0600` save (or an existing
-  environment/imported key), the one-time import report, user-local fcitx5
+  environment key), user-local fcitx5
   addon status/install (never restarting fcitx5), the generated Right Alt
   snippet with its one load line and manual check, read-only diagnostics and
   the autostart default. Finishing marks `~/.warp/scribe/onboarding.json`
@@ -76,7 +70,9 @@ current checkout and the remaining release/owner checks and code gaps.
   ::None`, pointer-transparent, never activated) shows preparing, listening
   with larger live partial text (up to two lines) and 13-band levels,
   transcribing, done/copied,
-  no-speech and error states. `show_popup = false` turns it off; `reduce_motion`
+  no-speech and error states. A five-second watchdog hides an overdue active
+  card if the core stops reporting while the process stays alive, and a fresh
+  report restores it. `show_popup = false` turns it off; `reduce_motion`
   disables animation. A compositor without layer-shell gets no overlay rather
   than a focus-stealing fallback.
 - **Full recognizer controls.** Scribe Realtime with model fallback, commit
@@ -127,10 +123,8 @@ current checkout and the remaining release/owner checks and code gaps.
   [--online]` explains common failures with stable check ids and hints;
   `verify-key` proves the key with a free realtime handshake that uploads no
   audio. Neither starts the app, touches the microphone or prints the key.
-- **Migration from the old app.** First use imports compatible settings and
-  the API key from `omarchy-scribe` read-only, reports every key's outcome, and
-  never imports old history or old audio. The old tree, addon and service are
-  never modified or removed.
+- **Own data only.** Warp Scribe keeps its settings, key, history and
+  recordings under `~/.warp/scribe`; it does not import another app's data.
 
 ## Linux-only status
 
@@ -144,9 +138,8 @@ current checkout and the remaining release/owner checks and code gaps.
 - The app never edits `~/.config/hypr/*`, never restarts fcitx5 on its own and
   never writes root-owned fcitx5 directories. The Right Alt snippet is generated
   for the owner to load; addon installation defaults to the user-local route.
-- `omarchy-scribe` is read-only from Warp Scribe's point of view: its files,
-  addon (`/scribe`, `scribe_commit`) and service are left untouched and the two
-  can coexist.
+- Warp Scribe writes only its own `~/.warp` tree and never modifies another
+  app's files, addon or service.
 
 ## Requirements
 
@@ -258,7 +251,7 @@ has **Open setup** to reopen it. Onboarding covers:
 - **Welcome and disclosure:** what Warp Scribe does, that microphone audio
   goes to ElevenLabs and can count against the account's plan/usage, that
   successful/empty takes delete their WAV while failed takes stay for retry,
-  that old history/recordings are never imported, and that the app never
+  that Warp Scribe keeps its own history and recordings, and that the app never
   edits `~/.config/hypr` or restarts fcitx5.
 - **API key:** enter a new key in a masked field; **Verify & save** checks it
   in memory with the free realtime handshake (no audio upload) through the
@@ -267,10 +260,6 @@ has **Open setup** to reopen it. Onboarding covers:
   never echoed. **Verify current key** verifies the existing environment/file
   key. An `$ELEVENLABS_API_KEY` key is reported as present and used directly,
   never copied into the key file; the key value is never displayed after entry.
-- **Import report:** the one-time `omarchy-scribe` import outcome is shown
-  readably (mapped/skipped settings, transformed language, key outcome, old
-  history/audio not imported). See [Migration](#migration) for the
-  `needs_confirmation` limitation.
 - **Addon:** read-only status and **Install addon** for the user-local payload,
   `.conf` and discovered systemd user drop-in; installation runs only
   `systemctl --user daemon-reload` when the drop-in changes and never restarts
@@ -291,8 +280,7 @@ The underlying CLI commands remain available:
 
 - Put the key in `$ELEVENLABS_API_KEY` or save it at
   `~/.warp/scribe/api-key` with mode `0600` (the app reads the environment
-  first). The old app's key file is an import source only. See
-  [Configuration](docs/configuration.md#key-precedence-and-storage).
+  first). See [Configuration](docs/configuration.md#key-precedence-and-storage).
 - Check it with `warp-scribe-cli verify-key` (free realtime handshake, no
   audio) or `warp-scribe-cli doctor --online`.
 - `warp-scribe-cli config path` prints the resolved files; `config check`
@@ -300,9 +288,6 @@ The underlying CLI commands remain available:
 - `warp-scribe-cli settings`/`settings get`/`settings set` read or change
   settings through the running app (T34); `warp-scribe-cli retry-last` runs the
   newest failed-take retry.
-- The one-time importer runs on the first start when old data exists and
-  writes `~/.warp/scribe/import-omarchy-scribe.json`; see
-  [Migration](#migration).
 - `start_at_login` defaults to true, so launching the app creates the user
   autostart entry with `--background`. Closing the main window leaves the app
   in the tray by default.
@@ -465,10 +450,9 @@ Two binaries: `warp-scribe` (GUI/core/tray/overlay) and `warp-scribe-cli`
 | `warp-scribe-cli --version` / `--help` | Support line before any state / usage. |
 
 Exit codes: `0` success, `1` command/state/verification failure, `2` usage
-error. All v0.1 implementation tasks through T34 are landed, including the
-History view/re-paste UI (T25). Full flags, output shapes, status JSON and
-doctor check ids are in [docs/cli.md](docs/cli.md); see
-[Status and coverage](docs/parity.md) for the remaining T39/T40 release gates.
+error. Full flags, output shapes, status JSON and doctor check ids are in
+[docs/cli.md](docs/cli.md); see [Status and coverage](docs/parity.md) for the
+current v0.1.41 status and the documented deliberate differences.
 
 ## Configuration
 
@@ -481,14 +465,14 @@ Highlights: `inject` (`auto`/`live`/`deferred`), `language` (`auto` or a code),
 `close_to_tray`, `reduce_motion`, `max_session_secs`, and the Scribe recognizer
 options. Unknown keys from a newer build survive a save; a newer schema is left
 untouched; malformed JSON never crashes startup (the app reports a warning and
-runs defaults). The key is never stored in settings. `keep_audio` and
-`key_file` do not exist in Warp Scribe; the old key file is imported into the
-new private key store.
+  runs defaults). The key is never stored in settings. `keep_audio` and
+  `key_file` do not exist in Warp Scribe; the key lives only in the environment
+  or the private key store.
 
 The Settings UI (T30–T31) is implemented with six sections: **General**
 (start at login, close to tray, show popup, reduce motion, shared suite text
-size/palette, API-key presence and verify-current/verify-and-save flow, Open
-setup, Open import report), **Dictation** (model, language, commit, VAD,
+  size/palette, API-key presence and verify-current/verify-and-save flow, Open
+  setup), **Dictation** (model, language, commit, VAD,
 keyterms, secondary languages, background filter, multilang mode, keepalive,
 reconnect context, max session, with inline validation and the provider
 fallback note), **Injection** (injection mode, live preedit, hold live, commit
@@ -496,8 +480,8 @@ timeout, clipboard policy and paste settle with explicit T06 Option A inert
 labels/notes), **History** (history enable, retention days/entries, Open
 History and the Clear-history link to the History page's exact-count
 confirmation), **Feedback** (tones, pause media, held media players
-identity/mode and Resume media), and **Diagnostics** (Refresh diagnostics
-showing read-only doctor checks/hints and the import report). Edits apply live;
+  identity/mode and Resume media), and **Diagnostics** (Refresh diagnostics
+  showing read-only doctor checks/hints). Edits apply live;
 an invalid value is refused inline before anything is written; during a take
 only keyterms is accepted (forwarded live) and every other change is visibly
 refused with the running settings and file untouched. Shared text size/palette
@@ -510,35 +494,6 @@ being copied, and the key value is never displayed after entry. The
 `config` (standalone read-only) and `settings` (app-required `get`/`set`) CLI
 commands are implemented (T33/T34) alongside the UI; editing `settings.json`
 while the app is stopped remains supported.
-
-## Migration from `omarchy-scribe`
-
-On the first start with old data present, the importer runs before settings
-load, reading only:
-
-- `~/.config/omarchy-scribe/config.toml` (old TOML; `osd` → `show_popup`,
-  direct keys mapped 1:1, `keep_audio` and `key_file` skipped and reported);
-- old key sources (`~/.config/omarchy-scribe/api-key`,
-  `~/.config/elevenlabs/api-key` or an explicit old `key_file`) only to copy a
-  usable key into `~/.warp/scribe/api-key` (`0600`) when the environment does
-  not provide one;
-- the old language file for `language = "auto"` resolution when available.
-
-It **never imports old history or old audio**, never writes/moves/removes the
-old tree, and records every key's outcome in
-`~/.warp/scribe/import-omarchy-scribe.json`. A malformed old config imports
-nothing and records the parser error (line/column/message, not values); a
-failed/malformed report is retried on the next start once fixed. If new Warp
-Scribe settings already exist, the importer reports `needs_confirmation` and
-writes nothing until explicitly confirmed. Onboarding and Settings →
-Diagnostics display the report, but this build has no UI/CLI action that
-performs the confirmed overwrite (the core exposes
-`control::prepare(env, true)` / `ImportOptions::confirmed`); existing new
-settings stay in place. That missing confirmation route is listed in
-[Status and coverage](docs/parity.md) for the parity review. The old app, its
-addon (`/scribe`, `scribe_commit`) and its service stay installed and
-untouched. Old history/audio remain where they were; remove them yourself only
-if you no longer use the old app.
 
 ## Privacy
 
@@ -567,7 +522,7 @@ prints a hint for every warning/failure. `doctor --online` checks the key
 without uploading audio. Common failures (missing key, fcitx5/addon not
 loaded, restart needed, focus token empty, clipboard-only fallback, missing
 `pw-record`/`wl-copy`/`pw-play`, overlay/tray unavailable, failed-take retry,
-history/import warnings, autostart and Right Alt binding) and exact fixes are
+  history warnings, autostart and Right Alt binding) and exact fixes are
 in [Troubleshooting](docs/troubleshooting.md). Application logs are under
 `~/.warp/logs`; the app never restarts fcitx5 or edits Hyprland config for you.
 
@@ -617,8 +572,8 @@ safe `workflow_dispatch` dry-run path (`dry_run` input, default `true`): a
 dispatch on any ref runs the gate/build/stage/checksum verification and
 uploads the tarball + `SHA256SUMS` as a workflow artifact without creating or
 publishing a release. Publishing from a dispatch requires `dry_run=false` on a
-`v<version>` tag ref; a tag push publishes as before. A real public release
-still requires the T39/T40 owner approval.
+`v<version>` tag ref; a tag push publishes as before. The v0.1.41 release was
+published from tag `v0.1.41` under the owner's T39/T40 approval.
 
 The app's `app.toml` declares `gui_bin = "warp-scribe"`,
 `linux_extra_build = "scripts/build-addon"`, `icon_prefix = "warpscribe"`,
@@ -642,7 +597,7 @@ packaging contract.
 | `src/panel.rs` | `PanelServices` seam (key verification, diagnostics, addon setup, installed CLI path); production wired in `main`, fakes in probes |
 | `src/ui/` | Main window shell, About, History view (`history.rs`: list/search/detail/copy/paste/delete/two-step clear/usage), six Settings panes (`settings.rs`), first-run onboarding (`onboarding.rs`), widgets |
 | `src/bin/warp-scribe-cli.rs` | Console client and CLI commands |
-| `crates/warp-scribe-core/` | Headless core: settings, key, import, paths, audio, spool, provider, session, inject, fcitx/addon install, control/door/instance, history/usage, recovery, media, notify, tones, autostart, snippet, onboarding, transcribe, doctor |
+| `crates/warp-scribe-core/` | Headless core: settings, key, paths, audio, spool, provider, session, inject, fcitx/addon install, control/door/instance, history/usage, recovery, media, notify, tones, autostart, snippet, onboarding, transcribe, doctor |
 | `addon/` | C++ fcitx5 addon (`warp_scribe_commit`), CMake and CTest/D-Bus tests |
 | `packaging/linux/`, `packaging/windows/` | Desktop entry, `warpscribe` hicolor icons + SVG, Windows `.ico` |
 | `scripts/` | `version.py`, `build-addon` hook, `stage-release` |

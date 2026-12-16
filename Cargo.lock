@@ -7884,7 +7884,7 @@ dependencies = [
 
 [[package]]
 name = "warp-scribe"
-version = "0.1.40"
+version = "0.1.41"
 dependencies = [
  "anyhow",
  "chrono",
@@ -7908,7 +7908,7 @@ dependencies = [
 
 [[package]]
 name = "warp-scribe-core"
-version = "0.1.40"
+version = "0.1.41"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -7924,8 +7924,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite",
- "toml 0.8.23",
- "toml_edit 0.22.27",
  "tracing",
  "url",
  "warpui-kit-build",

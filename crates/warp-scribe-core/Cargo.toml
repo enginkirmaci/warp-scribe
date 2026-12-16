@@ -2,7 +2,7 @@
 
 [package]
 name = "warp-scribe-core"
-version = "0.1.40"
+version = "0.1.41"
 edition = "2024"
 description = "Headless dictation core for Warp Scribe — settings, capture, provider and input routing"
 license = "MIT"
@@ -27,8 +27,6 @@ serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
-toml = "0.8"
-toml_edit = "0.22"
 tracing = "0.1"
 # Kept as a normal dependency, not a dev-dependency: cargo refuses `-p` tests
 # for a non-workspace path package that declares dev-dependencies.

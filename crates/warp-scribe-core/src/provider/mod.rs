@@ -41,9 +41,8 @@ pub const RECONNECT_CONTEXT_CHARS: usize = 50;
 
 /// Provider-neutral live session options.
 ///
-/// `language: None` means "let Scribe detect" (the new runtime's `auto`;
-/// the old `language = "auto"` desktop-file resolution happens once in the
-/// importer, not on every take).
+/// `language: None` means "let Scribe detect"; Warp Scribe never rewrites it
+/// from the old desktop language file.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LiveOptions {
     pub model: String,

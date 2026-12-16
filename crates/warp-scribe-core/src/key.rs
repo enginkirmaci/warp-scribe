@@ -5,9 +5,7 @@
 //! 1. `$ELEVENLABS_API_KEY` in the environment;
 //! 2. `~/.warp/scribe/api-key` (`0600` in the `0700` app folder).
 //!
-//! The old app's `config.toml` `key_file`, `~/.config/omarchy-scribe/api-key`
-//! and `~/.config/elevenlabs/api-key` are import sources only; the importer
-//! copies the usable key into the new store. The key value is never printed,
+//! The old app's key files are never read. The key value is never printed,
 //! logged or serialized: `ApiKey`'s `Debug` is redacted and no `Display` exists.
 //! Ported from omarchy-scribe's `key.rs` (MIT; see NOTICE).
 

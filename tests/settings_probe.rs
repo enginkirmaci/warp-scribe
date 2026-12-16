@@ -686,12 +686,10 @@ fn settings_history_link_clears_and_feedback_tracks_held_players(cx: &mut gpui::
 }
 
 #[gpui_kit::gpui::test]
-fn settings_diagnostics_and_import_report_render_and_refresh(cx: &mut gpui::TestAppContext) {
+fn settings_diagnostics_renders_and_refreshes(cx: &mut gpui::TestAppContext) {
     let home = tempfile::tempdir().unwrap();
     let environment = scratch_environment(home.path(), "/opt/warp-scribe/bin/warp-scribe");
-    let imported = panel_support::seed_old_data(&environment.paths, &environment.env);
-    assert!(imported.imported());
-    let (settings, _warnings) = Settings::load(&environment.paths.settings_file).unwrap();
+    let settings = Settings::default();
     onboarding::mark_complete(&environment.paths).unwrap();
     let core = FakeCore::new();
     core.set_settings_snapshot(snapshot_of(&settings));
@@ -720,10 +718,7 @@ fn settings_diagnostics_and_import_report_render_and_refresh(cx: &mut gpui::Test
 
     click(view, "settings-section-diagnostics");
     pump_until(cx, view, |view| {
-        view.read(|cx| {
-            let window = root.read(cx);
-            window.settings_import_loaded() && window.settings_doctor_report().is_some()
-        })
+        view.read(|cx| root.read(cx).settings_doctor_report().is_some())
     });
     redraw(view);
     assert!(view.debug_bounds("settings-doctor-summary").is_some());
@@ -742,29 +737,6 @@ fn settings_diagnostics_and_import_report_render_and_refresh(cx: &mut gpui::Test
         warp_scribe_core::doctor::Level::Fail
     );
 
-    assert!(view.debug_bounds("settings-import-report").is_some());
-    let lines = view.update(|_, cx| root.read(cx).settings_import_lines());
-    let joined = lines.join("\n");
-    let folded = joined.to_lowercase();
-    assert!(
-        folded.contains("old history"),
-        "history skip note rendered: {joined}"
-    );
-    assert!(
-        folded.contains("old recordings"),
-        "audio skip note rendered: {joined}"
-    );
-    assert!(
-        folded.contains("was not imported"),
-        "skip note rendered: {joined}"
-    );
-    assert!(
-        joined.contains("Language: old `auto` → `tr`"),
-        "transformed language rendered: {joined}"
-    );
-    assert!(joined.contains("keep_audio") || joined.contains("`keep_audio`"));
-    assert!(joined.contains("`key_file`"));
-
     // Refresh picks up a new doctor report without restarting.
     probe.services.set_doctor(Report::new(vec![
         Check::ok("config", "settings.json is valid", "edit in the app"),
@@ -780,15 +752,6 @@ fn settings_diagnostics_and_import_report_render_and_refresh(cx: &mut gpui::Test
     });
     redraw(view);
     assert!(view.debug_bounds("settings-doctor-check-runtime").is_some());
-
-    // A malformed report shows a readable error, not raw file contents.
-    std::fs::write(&environment.paths.import_report_file, "{not json").unwrap();
-    click(view, "settings-import-refresh");
-    pump_until(cx, view, |view| {
-        view.update(|_, cx| root.read(cx).settings_import_lines().is_empty())
-    });
-    redraw(view);
-    assert!(view.debug_bounds("settings-import-error").is_some());
 }
 
 #[gpui_kit::gpui::test]

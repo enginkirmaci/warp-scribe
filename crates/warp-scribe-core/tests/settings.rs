@@ -609,13 +609,9 @@ fn paths_use_the_scribe_layout_under_a_scratch_home() {
         dir.path().join(".warp/scribe/settings.json")
     );
     assert_eq!(paths.key_file, dir.path().join(".warp/scribe/api-key"));
-    assert_eq!(
-        paths.old.config_file,
-        dir.path().join("cfg/omarchy-scribe/config.toml")
-    );
-    assert_eq!(
-        paths.old.language_file,
-        dir.path().join("cfg/omarchy/language")
+    assert!(
+        !paths.config_dir.starts_with(dir.path().join("cfg")),
+        "XDG overrides do not move Warp Scribe's own tree"
     );
 }
 
@@ -659,14 +655,16 @@ fn the_new_key_file_is_used_and_legacy_sources_are_not() {
     assert_eq!(loaded.key.as_ref().unwrap().expose(), "new-key");
     assert!(loaded.source_line().unwrap().contains("api-key"));
 
-    // A legacy key file alone is an import source only: it is never loaded.
-    fs::create_dir_all(paths.old.legacy_key_file.parent().unwrap()).unwrap();
-    fs::create_dir_all(paths.old.key_file.parent().unwrap()).unwrap();
-    fs::write(&paths.old.legacy_key_file, "legacy\n").unwrap();
-    fs::write(&paths.old.key_file, "old\n").unwrap();
+    // Old-app key files are never runtime sources.
+    let legacy_key = dir.path().join(".config/elevenlabs/api-key");
+    let old_key = dir.path().join(".config/omarchy-scribe/api-key");
+    fs::create_dir_all(legacy_key.parent().unwrap()).unwrap();
+    fs::create_dir_all(old_key.parent().unwrap()).unwrap();
+    fs::write(&legacy_key, "legacy\n").unwrap();
+    fs::write(&old_key, "old\n").unwrap();
     fs::remove_file(&paths.key_file).unwrap();
     let loaded = load_key(&paths, &env);
-    assert!(loaded.key.is_none(), "legacy keys are not runtime sources");
+    assert!(loaded.key.is_none(), "old keys are not runtime sources");
     assert!(loaded.source.is_none());
 }
 

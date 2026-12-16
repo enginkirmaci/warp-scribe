@@ -13,12 +13,11 @@
 //! 1. resolve the app paths and take the single-instance lock (a second core
 //!    fails with [`ControlError::AlreadyRunning`] without touching the live
 //!    endpoint or settings);
-//! 2. run the one-time importer (T11) **before** loading settings;
-//! 3. load settings (clamping/defaulting, never crashing on a broken file) and
+//! 2. load settings (clamping/defaulting, never crashing on a broken file) and
 //!    history (corrupt files are backed up by the history module);
-//! 4. bind the loopback door inside the core thread and publish `ipc.token`
+//! 3. bind the loopback door inside the core thread and publish `ipc.token`
 //!    first and `ipc.port` last;
-//! 5. serve commands serialized in the run loop, with the shared status cache
+//! 4. serve commands serialized in the run loop, with the shared status cache
 //!    answering `ping`/`status` directly from connection tasks.
 //!
 //! `settings_set` validates and writes through T10's `apply_changes`; while a
@@ -37,7 +36,6 @@ use tokio::sync::{mpsc, watch};
 
 use crate::door::{self, Command, DoorClient, DoorCommand, DoorError, DoorState, HostEventQueue};
 use crate::history::History;
-use crate::import::{self, ImportOptions, ImportOutcome};
 use crate::inject::DictationVerb;
 use crate::instance::InstanceLock;
 use crate::media::{self, Media};
@@ -62,9 +60,6 @@ pub struct ControlConfig {
     pub host_events: Option<Sender<HostEvent>>,
     /// The injected live addon capability/fallback state for status snapshots.
     pub live: LiveStatus,
-    /// Explicitly allow replacing new settings with the old import; false is
-    /// the first-use default and never overwrites an existing new file.
-    pub confirm_import: bool,
     /// Optional MPRIS player backend. `None` disables the media driver (safe
     /// for fake-only tests/probes); production injects [`media::Mpris`].
     pub media: Option<Arc<dyn media::Backend>>,
@@ -86,7 +81,6 @@ impl ControlConfig {
             env,
             host_events: None,
             live: LiveStatus::default(),
-            confirm_import: false,
             media: None,
             media_verify: None,
             media_resume_delay: media::MEDIA_RESUME_DELAY,
@@ -106,11 +100,6 @@ impl ControlConfig {
 
     pub fn with_live(mut self, live: LiveStatus) -> Self {
         self.live = live;
-        self
-    }
-
-    pub fn confirm_import(mut self) -> Self {
-        self.confirm_import = true;
         self
     }
 
@@ -195,19 +184,17 @@ impl Default for ControlConfig {
     }
 }
 
-/// The prepared state after the first-use import and settings/history load.
-/// `prepare` takes the instance lock first, loads settings/history, and lets a
-/// host build its session from the loaded settings (with async work if it
-/// needs it) before handing the same state to [`start_prepared`] without
-/// running the importer twice. The carried lock is held for this whole window
-/// and passed to the core thread at [`start_prepared`], so a racing second
-/// launch fails with [`ControlError::AlreadyRunning`] before it can write an
-/// import report, settings or history backup.
+/// The prepared state after the settings/history load. `prepare` takes the
+/// instance lock first, loads settings/history, and lets a host build its
+/// session from the loaded settings (with async work if it needs it) before
+/// handing the same state to [`start_prepared`]. The carried lock is held for
+/// this whole window and passed to the core thread at [`start_prepared`], so a
+/// racing second launch fails with [`ControlError::AlreadyRunning`] before it
+/// can write settings or a history backup.
 #[derive(Debug)]
 pub struct PreparedCore {
     pub env: Env,
     pub paths: Paths,
-    pub import: ImportOutcome,
     pub settings: Settings,
     pub warnings: Vec<String>,
     /// Shared with the controller: session effects may clone this handle to
@@ -233,27 +220,10 @@ pub enum ControlError {
     Publish(String),
 }
 
-fn build_prepared(env: &Env, paths: &Paths, confirm_import: bool) -> PreparedCore {
-    // First-use import runs before settings are loaded. The importer itself is
-    // one-time and refuses to overwrite existing new settings without explicit
-    // confirmation.
-    let import = if confirm_import {
-        import::run(paths, env, &ImportOptions::confirmed())
-    } else {
-        import::import(paths, env)
-    };
+fn build_prepared(env: &Env, paths: &Paths) -> PreparedCore {
     let (settings, mut warnings, settings_error) = Settings::load_or_default(&paths.settings_file);
     if let Some(error) = settings_error {
         warnings.push(error);
-    }
-    if import.report.failed()
-        && let Some(error) = import
-            .report
-            .parser_error
-            .clone()
-            .or_else(|| import.report.error.clone())
-    {
-        warnings.push(format!("old omarchy-scribe import: {error}"));
     }
     let (mut history, history_warnings) = History::open(&paths.history_file);
     warnings.extend(history_warnings);
@@ -261,7 +231,6 @@ fn build_prepared(env: &Env, paths: &Paths, confirm_import: bool) -> PreparedCor
     PreparedCore {
         env: env.clone(),
         paths: paths.clone(),
-        import,
         settings,
         warnings,
         history: Arc::new(Mutex::new(history)),
@@ -269,26 +238,25 @@ fn build_prepared(env: &Env, paths: &Paths, confirm_import: bool) -> PreparedCor
     }
 }
 
-/// Lock-first preparation: take the single-instance lock, then run the
-/// one-time importer and load settings/history. A second launch fails with
-/// [`ControlError::AlreadyRunning`] here, before the importer, settings or
-/// history loader can touch any file. A host that needs async setup before
-/// creating its session can call this, build the session, then call
-/// [`start_prepared`] (which reuses the carried lock).
-pub fn prepare(env: &Env, confirm_import: bool) -> Result<PreparedCore, ControlError> {
+/// Lock-first preparation: take the single-instance lock, then load
+/// settings/history. A second launch fails with
+/// [`ControlError::AlreadyRunning`] here, before the settings or history loader
+/// can touch any file. A host that needs async setup before creating its
+/// session can call this, build the session, then call [`start_prepared`]
+/// (which reuses the carried lock).
+pub fn prepare(env: &Env) -> Result<PreparedCore, ControlError> {
     let paths = Paths::discover(env).map_err(|error| ControlError::Paths(error.to_string()))?;
     let lock = InstanceLock::acquire(&paths.instance_lock_file)
         .map_err(|error| ControlError::Instance(error.to_string()))?;
     let Some(lock) = lock else {
         return Err(ControlError::AlreadyRunning);
     };
-    let mut prepared = build_prepared(env, &paths, confirm_import);
+    let mut prepared = build_prepared(env, &paths);
     prepared.lock = Some(lock);
     Ok(prepared)
 }
 
-/// Start a core around an already-built session. The first-use import runs
-/// before settings are loaded and before the session is handed to the core.
+/// Start a core around an already-built session.
 pub fn start<S>(session: S, config: ControlConfig) -> Result<CoreHandle, ControlError>
 where
     S: SessionControl + Send + 'static,
@@ -296,8 +264,8 @@ where
     start_with(config, |_, _, _| session)
 }
 
-/// Like [`start`], but builds the session from the imported/loaded settings,
-/// paths and environment after the instance lock and importer ran.
+/// Like [`start`], but builds the session from the loaded settings, paths and
+/// environment after the instance lock was taken.
 pub fn start_with<S, F>(config: ControlConfig, build: F) -> Result<CoreHandle, ControlError>
 where
     F: FnOnce(&Settings, &Paths, &Env) -> S,
@@ -310,17 +278,14 @@ where
     let Some(lock) = lock else {
         return Err(ControlError::AlreadyRunning);
     };
-    let prepared = build_prepared(&config.env, &paths, config.confirm_import);
+    let prepared = build_prepared(&config.env, &paths);
     let session = build(&prepared.settings, &prepared.paths, &prepared.env);
     start_prepared_inner(session, prepared, config, lock)
 }
 
 /// Start a core from a lock-first [`PreparedCore`]: takes over the instance
 /// lock that `prepare` acquired and carried (a second core was already refused
-/// there), binds and publishes the door and serves on a dedicated thread. The
-/// importer does not run again here; a second startup with a previous report
-/// or existing new settings leaves them untouched unless [`prepare`] was
-/// called with confirmation.
+/// there), binds and publishes the door and serves on a dedicated thread.
 pub fn start_prepared<S>(
     session: S,
     prepared: PreparedCore,
@@ -368,7 +333,6 @@ where
     let PreparedCore {
         env,
         paths,
-        import,
         settings,
         warnings,
         history,
@@ -391,7 +355,6 @@ where
     let thread_history = history.clone();
     let config_dir = paths.config_dir.clone();
     let handle_history = history.clone();
-    let handle_import = import;
     let handle_warnings = warnings;
 
     let join = thread::Builder::new()
@@ -448,7 +411,6 @@ where
         commands: command_tx,
         host_queue,
         config_dir,
-        import: handle_import,
         warnings: handle_warnings,
         history: handle_history,
     })
@@ -467,7 +429,6 @@ pub struct CoreHandle {
     commands: mpsc::Sender<DoorCommand>,
     host_queue: Arc<HostEventQueue>,
     config_dir: std::path::PathBuf,
-    import: ImportOutcome,
     warnings: Vec<String>,
     history: Arc<Mutex<History>>,
 }
@@ -491,12 +452,7 @@ impl CoreHandle {
         self.cache.set_live(live);
     }
 
-    /// The one-time importer outcome from startup (readable for onboarding).
-    pub fn import_outcome(&self) -> &ImportOutcome {
-        &self.import
-    }
-
-    /// Non-fatal startup warnings (settings/history/import).
+    /// Non-fatal startup warnings (settings/history).
     pub fn warnings(&self) -> &[String] {
         &self.warnings
     }

@@ -352,7 +352,9 @@ impl SessionEffects for AppEffects {
         }));
     }
 
-    async fn heartbeat(&mut self) {}
+    async fn heartbeat(&mut self) {
+        self.emit(CoreUpdate::Heartbeat);
+    }
 
     async fn level(&mut self, chunk: &[i16]) {
         let now = std::time::Instant::now();
@@ -974,6 +976,12 @@ mod tests {
             "the spectrum follows the 500 Hz tone: {:?}",
             frame.bands
         );
+        updates.lock().unwrap().clear();
+
+        // The quiet-session heartbeat is a liveness update the host's overlay
+        // watchdog can see; it carries no text or level data.
+        SessionEffects::heartbeat(&mut effects).await;
+        assert_eq!(updates.lock().unwrap().clone(), vec![CoreUpdate::Heartbeat]);
         updates.lock().unwrap().clear();
 
         // Finish callbacks become the overlay's finish outcomes.

@@ -11,10 +11,9 @@ flat, snake_case JSON object:
 It is written `0600` in a `0700` directory, atomically, and never contains the
 API key (see [Privacy](privacy.md)).
 
-> **Documentation status:** current documentation for v0.1 Linux (app baseline
-> 0.1.36, commit `006cb29`). See [Status and coverage](parity.md) for the current implementation
-> status; all v0.1 implementation tasks through T34 (including T25 History
-> view/re-paste and T30–T32 Settings/onboarding) are landed.
+> **Documentation status:** current documentation for the v0.1.41 Linux
+> release. See [Status and coverage](parity.md) for the release status and
+> documented differences.
 
 ## Shape and defaults
 
@@ -61,7 +60,7 @@ reported. Writes are private and atomic.
 | Key | Default | Accepted values | Effect |
 |---|---|---|---|
 | `model` | `"scribe_v3_live"` | 1–64 characters of letters, digits, `.`, `_` or `-` | Model requested for live dictation. If the server rejects it as an unavailable model, the client retries once with `scribe_v2_realtime`. Batch retries use `scribe_v3`, then `scribe_v2`. |
-| `language` | `"auto"` | `"auto"` or a 2–3 letter code such as `"tr"`, `"de"` | Language sent to Scribe. `auto` omits the language field and lets the service detect it. The one-time importer may turn an old `language = "auto"` into an explicit code when the old desktop language is known. |
+| `language` | `"auto"` | `"auto"` or a 2–3 letter code such as `"tr"`, `"de"` | Language sent to Scribe. `auto` omits the language field and lets the service detect it; Warp Scribe never resolves it from a desktop language file. |
 | `commit` | `"turn_prediction"` | `"turn_prediction"`, `"vad"`, `"manual"` | Realtime commit strategy. `turn_prediction` lets Scribe v3 Live decide when a turn ends; the voice-activity detector remains a fallback. The `scribe_v2_realtime` fallback is sent `vad` instead. Warp Scribe sends an explicit commit when a take stops, so `manual` still yields a final segment. |
 | `vad_silence_threshold_secs` | `2.5` | finite number `0.192`–`3.0` | Silence in seconds at which the server commits a segment if turn prediction has not done so. Values outside the range are clamped on load with a warning and refused when edited. |
 | `keyterms` | `[]` | at most 100 terms of at most 50 characters, 1000 characters total | Vocabulary the recognizer should favour (names, products, jargon). Sent only when non-empty; a non-empty list incurs the API's keyterm surcharge for audio transcribed while it applies. CLI/UI list edits are comma-separated. |
@@ -187,7 +186,7 @@ unchanged. A rejected value changes nothing.
 The Settings UI (T30–T31) has General, Dictation, Injection, History, Feedback
 and Diagnostics sections covering the fields above plus the shared suite text
 size/palette controls, the API-key verify/store flow, the held-media-player
-list with Resume media, the read-only doctor checks and the import report.
+list with Resume media and the read-only doctor checks.
 The History pane links to the full History view (newest-first list,
 Turkish-lenient search, selectable detail with metadata, Copy, target-verified
 Paste, Delete, two-step exact-count clear and usage line).
@@ -220,13 +219,9 @@ The ElevenLabs API key is resolved in this order:
 The key file is plaintext, readable by the user and anything running as that
 user. A key file readable by group/other still loads with a warning naming the
 file and mode; its value is never printed. The key value never appears in
-settings, the import report, logs, doctor output, status output or errors. It
-is trimmed when read and written with a trailing newline. The old app's
-`key_file`, `~/.config/omarchy-scribe/api-key` and legacy
-`~/.config/elevenlabs/api-key` are **import sources only** and are never
-written by Warp Scribe. The importer copies a usable old key into the new
-key file only when the environment does not already provide one and explicit
-confirmation is not needed for an existing new key.
+settings, logs, doctor output, status output or errors. It is trimmed when
+read and written with a trailing newline. The old app's key files are never
+read or copied.
 
 The Settings → General pane and first-run onboarding (T30–T32) provide the
 key flow: enter a new key in a masked field; **Verify & save** verifies it in
@@ -264,7 +259,7 @@ glance, `~/.warp/scribe` holds `settings.json`, `history.json`, `api-key`,
 `recordings/` (private WAV spool and empty retry `<take>.txt` markers),
 `media-pause.json`, `onboarding.json`,
 `cues/` (generated tone WAVs), `ipc.port`/`ipc.token`, `instance.lock`,
-`import-omarchy-scribe.json` and `hyprland/warp-scribe.lua`; logs go to
+and `hyprland/warp-scribe.lua`; logs go to
 `~/.warp/logs`. The installed fcitx5 payload lives separately at
 `$XDG_DATA_HOME/warp-scribe/fcitx5` (normally `~/.local/share/warp-scribe/fcitx5`),
 with its `.conf` copied to `$XDG_DATA_HOME/fcitx5/addon/`.

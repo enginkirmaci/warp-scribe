@@ -11,8 +11,8 @@
 //!
 //! Key replacement runs the free realtime handshake off the foreground thread
 //! and calls `key::store` only after a valid result; the key value is never
-//! shown, logged or stored in panel state. Diagnostics, import-report parsing
-//! and addon checks run through the `PanelServices` seam off the UI thread.
+//! shown, logged or stored in panel state. Diagnostics and addon checks run
+//! through the `PanelServices` seam off the UI thread.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -25,7 +25,6 @@ use gpui::{
 };
 use gpui_kit::component::input::{InputEvent, InputState};
 use warp_scribe_core::doctor::{Level, Report};
-use warp_scribe_core::import::{FieldOutcome, ImportReport, ImportStatus, KeyImportOutcome};
 use warp_scribe_core::key;
 use warp_scribe_core::settings as core_settings;
 use warp_scribe_core::settings::Settings;
@@ -84,7 +83,7 @@ impl SettingsSection {
             Self::Injection => "Insertion, focus and clipboard",
             Self::History => "Recording history and retention",
             Self::Feedback => "Tones, media and held players",
-            Self::Diagnostics => "Doctor and import report",
+            Self::Diagnostics => "Doctor checks and hints",
         }
     }
 
@@ -118,15 +117,6 @@ pub struct DoctorUi {
     pub busy: bool,
     pub error: Option<String>,
     pub started: bool,
-}
-
-/// Import-report state rendered in Diagnostics (and reusable by onboarding).
-#[derive(Default)]
-pub struct ImportUi {
-    pub report: Option<ImportReport>,
-    pub error: Option<String>,
-    pub loaded: bool,
-    pub busy: bool,
 }
 
 /// The app-owned state of the Settings view.
@@ -166,9 +156,8 @@ pub struct SettingsUi {
     pub key_verified: Option<String>,
     pub key_error: Option<String>,
     pub key_notice: Option<String>,
-    // diagnostics/import
+    // diagnostics
     pub doctor: DoctorUi,
-    pub import: ImportUi,
 }
 
 /// Spawn a blocking/expensive job on the background executor and poll its
@@ -321,7 +310,6 @@ impl SettingsUi {
             "open_history",
             "open_diagnostics",
             "doctor_refresh",
-            "import_refresh",
             "resume_media",
             "verify_current_key",
             "verify_save_key",
@@ -364,7 +352,6 @@ impl SettingsUi {
             key_error: None,
             key_notice: None,
             doctor: DoctorUi::default(),
-            import: ImportUi::default(),
         }
     }
 
@@ -486,129 +473,6 @@ pub fn doctor_summary(report: &Report) -> String {
     }
 }
 
-/// Human lines for the one-time import report. The report never contains the
-/// key value; these lines only name outcomes, paths and reasons.
-pub fn import_summary_lines(report: &ImportReport) -> Vec<String> {
-    let mut lines = Vec::new();
-    lines.push(format!(
-        "Import status: {}",
-        import_status_label(report.status)
-    ));
-    lines.push(format!(
-        "Old config: {} ({})",
-        report.old_config,
-        if report.old_config_present {
-            "present"
-        } else {
-            "not found"
-        }
-    ));
-    if let Some(error) = &report.error {
-        lines.push(format!("Error: {error}"));
-    }
-    if let Some(parser_error) = &report.parser_error {
-        lines.push(format!("Parser error: {parser_error}"));
-    }
-    lines.push(format!(
-        "Settings: {}",
-        if report.settings_written {
-            format!("written to {}", report.settings_path)
-        } else {
-            "not written".to_string()
-        }
-    ));
-    if let Some(language) = &report.language {
-        lines.push(format!(
-            "Language: old `{}` → `{}` ({})",
-            language.old, language.imported, language.reason
-        ));
-    }
-    let mut key_line = format!("API key: {}", key_outcome_label(report.key.outcome));
-    if report.key.written {
-        key_line.push_str(" (copied into the private key file)");
-    }
-    if let Some(source) = &report.key.source {
-        key_line.push_str(&format!("; source: {source}"));
-    }
-    if let Some(reason) = &report.key.reason {
-        key_line.push_str(&format!("; {reason}"));
-    }
-    lines.push(key_line);
-    for field in &report.keys {
-        match field.outcome {
-            FieldOutcome::Imported => {
-                lines.push(format!("Setting `{}`: imported", field.key));
-            }
-            FieldOutcome::Mapped => {
-                let new_key = field.new_key.as_deref().unwrap_or("?");
-                let mut line = format!("Setting `{}` → `{new_key}`: mapped", field.key);
-                if let Some(reason) = &field.reason {
-                    line.push_str(&format!(" ({reason})"));
-                }
-                lines.push(line);
-            }
-            FieldOutcome::Skipped => {
-                let mut line = format!("Setting `{}`: skipped", field.key);
-                if let Some(reason) = &field.reason {
-                    line.push_str(&format!(" ({reason})"));
-                }
-                lines.push(line);
-            }
-            FieldOutcome::Unknown => {
-                let mut line = format!("Unknown setting `{}`: not imported", field.key);
-                if let Some(reason) = &field.reason {
-                    line.push_str(&format!(" ({reason})"));
-                }
-                lines.push(line);
-            }
-            FieldOutcome::Absent => {}
-        }
-    }
-    lines.push(report.notes.history.clone());
-    lines.push(report.notes.audio.clone());
-    lines
-}
-
-fn import_status_label(status: ImportStatus) -> &'static str {
-    match status {
-        ImportStatus::Imported => "imported",
-        ImportStatus::NothingToImport => "nothing to import",
-        ImportStatus::NeedsConfirmation => "existing settings need confirmation",
-        ImportStatus::AlreadyImported => "already imported",
-        ImportStatus::MalformedConfig => "malformed old config",
-        ImportStatus::Failed => "failed",
-    }
-}
-
-fn key_outcome_label(outcome: KeyImportOutcome) -> &'static str {
-    match outcome {
-        KeyImportOutcome::Imported => "imported from old key source",
-        KeyImportOutcome::FoundInEnv => "found in the environment (no copy)",
-        KeyImportOutcome::Missing => "missing",
-        KeyImportOutcome::SkippedExisting => "skipped (existing key file)",
-        KeyImportOutcome::WriteFailed => "write failed",
-        KeyImportOutcome::NotChecked => "not checked",
-    }
-}
-
-/// Read the import report file without ever exposing raw file contents in an
-/// error. A missing report is `Ok(None)`.
-pub fn read_import_report(path: &std::path::Path) -> Result<Option<ImportReport>, String> {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(format!("cannot read the import report: {error}")),
-    };
-    match serde_json::from_slice::<ImportReport>(&bytes) {
-        Ok(report) => Ok(Some(report)),
-        Err(error) => Err(format!(
-            "the import report is not valid JSON at line {}, column {}",
-            error.line(),
-            error.column()
-        )),
-    }
-}
-
 /// Rendered doctor checks, readable as level / id / message / hint.
 pub fn render_doctor_checks(report: &Report, prefix: &'static str) -> AnyElement {
     let mut list = div()
@@ -680,52 +544,6 @@ pub fn render_doctor_checks(report: &Report, prefix: &'static str) -> AnyElement
         list = list.child(item);
     }
     list.into_any_element()
-}
-
-/// Rendered import-report summary lines in a recessed well; never raw HTML or
-/// a key value.
-pub fn render_import_lines(
-    lines: &[String],
-    selector: &'static str,
-    empty: &'static str,
-) -> AnyElement {
-    let mut panel = div()
-        .id(selector)
-        .debug_selector(move || selector.to_string())
-        .flex()
-        .flex_col()
-        .gap_1()
-        .w_full()
-        .min_w_0()
-        .p_2()
-        .rounded(px(6.))
-        .bg(theme::well())
-        .border_1()
-        .border_color(theme::hairline());
-    if lines.is_empty() {
-        panel = panel.child(
-            div()
-                .text_size(px(theme::font_meta()))
-                .text_color(theme::text_dim())
-                .whitespace_normal()
-                .child(empty),
-        );
-    }
-    for (index, line) in lines.iter().enumerate() {
-        let line_sel = format!("{selector}-line-{index}");
-        panel = panel.child(
-            div()
-                .id(SharedString::from(format!("{selector}-line-id-{index}")))
-                .debug_selector(move || line_sel.clone())
-                .w_full()
-                .min_w_0()
-                .whitespace_normal()
-                .text_size(px(theme::font_meta()))
-                .text_color(theme::text())
-                .child(line.clone()),
-        );
-    }
-    panel.into_any_element()
 }
 
 fn message_line(selector: SharedString, message: String, ink: gpui::Rgba) -> AnyElement {
@@ -976,13 +794,11 @@ impl MainWindow {
         cx: &mut Context<Self>,
     ) {
         self.settings_ui.section = section;
-        if section == SettingsSection::Diagnostics {
-            if !self.settings_ui.doctor.started && !self.settings_ui.doctor.busy {
-                self.settings_refresh_doctor(cx);
-            }
-            if !self.settings_ui.import.loaded && !self.settings_ui.import.busy {
-                self.settings_refresh_import(cx);
-            }
+        if section == SettingsSection::Diagnostics
+            && !self.settings_ui.doctor.started
+            && !self.settings_ui.doctor.busy
+        {
+            self.settings_refresh_doctor(cx);
         }
         cx.notify();
     }
@@ -1155,41 +971,6 @@ impl MainWindow {
             },
         );
     }
-
-    fn settings_refresh_import(&mut self, cx: &mut Context<Self>) {
-        if self.settings_ui.import.busy {
-            return;
-        }
-        let Some(environment) = self.host.read(cx).environment().cloned() else {
-            self.settings_ui.import.error =
-                Some("The import report needs the app's data folder.".to_string());
-            self.settings_ui.import.loaded = true;
-            cx.notify();
-            return;
-        };
-        self.settings_ui.import.busy = true;
-        self.settings_ui.import.error = None;
-        cx.notify();
-        spawn_polled(
-            cx,
-            move || read_import_report(&environment.paths.import_report_file),
-            |this, result, cx| {
-                this.settings_ui.import.busy = false;
-                this.settings_ui.import.loaded = true;
-                match result {
-                    Ok(report) => {
-                        this.settings_ui.import.report = report;
-                        this.settings_ui.import.error = None;
-                    }
-                    Err(error) => {
-                        this.settings_ui.import.report = None;
-                        this.settings_ui.import.error = Some(error);
-                    }
-                }
-                cx.notify();
-            },
-        );
-    }
 }
 
 // ---- rendering -------------------------------------------------------------
@@ -1202,13 +983,11 @@ impl MainWindow {
     ) -> AnyElement {
         self.settings_sync_fields(window, cx);
         let active = self.settings_ui.section;
-        if active == SettingsSection::Diagnostics {
-            if !self.settings_ui.doctor.started && !self.settings_ui.doctor.busy {
-                self.settings_refresh_doctor(cx);
-            }
-            if !self.settings_ui.import.loaded && !self.settings_ui.import.busy {
-                self.settings_refresh_import(cx);
-            }
+        if active == SettingsSection::Diagnostics
+            && !self.settings_ui.doctor.started
+            && !self.settings_ui.doctor.busy
+        {
+            self.settings_refresh_doctor(cx);
         }
 
         let nav = self.render_settings_nav(active, cx);
@@ -1751,23 +1530,6 @@ impl MainWindow {
             open_onboarding,
             first,
         ));
-        let open_import = self.settings_action_button(
-            "settings-open-import",
-            "Open import report",
-            warpui_kit_core::controls::BtnKind::Chip,
-            true,
-            "open_diagnostics",
-            cx,
-            |this, cx| this.select_settings_section(SettingsSection::Diagnostics, cx),
-        );
-        push!(kit::row_with_desc(
-            row_id("import_report"),
-            "Import report",
-            "The one-time omarchy-scribe import outcome, shown readably in Diagnostics.",
-            open_import,
-            first,
-        ));
-
         let _ = first;
         rows
     }
@@ -2199,61 +1961,6 @@ impl MainWindow {
             first,
         ));
 
-        let import_busy = self.settings_ui.import.busy;
-        let refresh_import = self.settings_action_button(
-            "settings-import-refresh",
-            if import_busy {
-                "Loading…"
-            } else {
-                "Refresh report"
-            },
-            warpui_kit_core::controls::BtnKind::Chip,
-            !import_busy,
-            "import_refresh",
-            cx,
-            |this, cx| this.settings_refresh_import(cx),
-        );
-        let mut import_control = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .w_full()
-            .min_w_0()
-            .child(
-                div()
-                    .min_w_0()
-                    .whitespace_normal()
-                    .text_size(px(theme::font_meta()))
-                    .text_color(theme::text_dim())
-                    .child("The one-time omarchy-scribe import report: mapped and skipped settings, the transformed language and the skipped old history/audio. The report never contains a key value."),
-            )
-            .child(div().flex().flex_row().child(refresh_import));
-        if let Some(error) = self.settings_ui.import.error.clone() {
-            import_control = import_control.child(message_line(
-                "settings-import-error".into(),
-                error,
-                palette::DANGER,
-            ));
-        } else if let Some(report) = self.settings_ui.import.report.as_ref() {
-            let lines = import_summary_lines(report);
-            import_control = import_control.child(render_import_lines(
-                &lines,
-                "settings-import-report",
-                "No old data was found to import.",
-            ));
-        } else if self.settings_ui.import.loaded {
-            import_control = import_control.child(message_line(
-                "settings-import-empty".into(),
-                "No import report found.".to_string(),
-                theme::text_dim(),
-            ));
-        }
-        push!(kit::stack_row(
-            row_id("import"),
-            "Import report",
-            import_control,
-            first,
-        ));
         let _ = first;
         rows
     }
@@ -2333,22 +2040,7 @@ impl MainWindow {
     }
 
     #[doc(hidden)]
-    pub fn settings_import_lines(&self) -> Vec<String> {
-        self.settings_ui
-            .import
-            .report
-            .as_ref()
-            .map(import_summary_lines)
-            .unwrap_or_default()
-    }
-
-    #[doc(hidden)]
     pub fn settings_doctor_report(&self) -> Option<Report> {
         self.settings_ui.doctor.report.clone()
-    }
-
-    #[doc(hidden)]
-    pub fn settings_import_loaded(&self) -> bool {
-        self.settings_ui.import.loaded
     }
 }

@@ -1,4 +1,4 @@
-//! T19: core controller, loopback door, first-use import and instance lock.
+//! T19: core controller, loopback door and instance lock.
 //! All tests use scratch HOME/XDG trees and a scripted fake session; no live
 //! audio, API, fcitx5, compositor or session bus is touched.
 
@@ -950,130 +950,8 @@ fn settings_key_presence_never_exposes_the_key() {
 }
 
 // ---------------------------------------------------------------------------
-// Import and single-instance lifecycle
+// Single-instance lifecycle
 // ---------------------------------------------------------------------------
-
-#[test]
-fn first_startup_imports_old_data_before_settings_load_and_second_startup_does_not() {
-    let (dir, env, paths) = scratch();
-    let home = dir.path();
-    let old_dir = home.join(".config/omarchy-scribe");
-    fs::create_dir_all(&old_dir).unwrap();
-    let old_config = "model = \"scribe_v2_realtime\"\nlanguage = \"tr\"\nosd = false\nkeyterms = [\"Warp Scribe\"]\nkeep_audio = true\n";
-    fs::write(old_dir.join("config.toml"), old_config).unwrap();
-    fs::write(old_dir.join("api-key"), "old-fixture-key\n").unwrap();
-    let old_config_before = fs::read(old_dir.join("config.toml")).unwrap();
-    let old_key_before = fs::read(old_dir.join("api-key")).unwrap();
-
-    let (tx, _rx) = std::sync::mpsc::channel();
-    let handle = control::start(
-        FakeSession {
-            state: FakeState::new(),
-        },
-        ControlConfig::new(env.clone()).with_host_events(tx),
-    )
-    .unwrap();
-    let client = DoorClient::from_paths(&paths).unwrap();
-    let settings = client.settings_get().unwrap().settings.unwrap();
-    assert_eq!(settings.settings.model, "scribe_v2_realtime");
-    assert_eq!(settings.settings.language, "tr");
-    assert!(!settings.settings.show_popup);
-    assert_eq!(settings.settings.keyterms, vec!["Warp Scribe"]);
-    assert!(settings.key_present);
-    assert!(
-        !serde_json::to_string(&settings)
-            .unwrap()
-            .contains("old-fixture-key")
-    );
-    assert!(paths.import_report_file.is_file());
-    assert!(paths.key_file.is_file());
-    assert_eq!(handle.import_outcome().status.as_str(), "imported");
-    assert_eq!(
-        fs::read(old_dir.join("config.toml")).unwrap(),
-        old_config_before
-    );
-    assert_eq!(fs::read(old_dir.join("api-key")).unwrap(), old_key_before);
-
-    // The old config changes after the import; a second startup must not
-    // re-import it or overwrite the new settings.
-    fs::write(
-        old_dir.join("config.toml"),
-        "model = \"scribe_v3_live\"\nlanguage = \"de\"\n",
-    )
-    .unwrap();
-    let mut custom = settings::Settings::default();
-    custom.model = "custom_model".to_string();
-    custom.save(&paths.settings_file).unwrap();
-    handle.shutdown();
-
-    let (tx, _rx2) = std::sync::mpsc::channel();
-    let second = control::start(
-        FakeSession {
-            state: FakeState::new(),
-        },
-        ControlConfig::new(env.clone()).with_host_events(tx),
-    )
-    .unwrap();
-    let client = DoorClient::from_paths(&paths).unwrap();
-    assert_eq!(
-        client
-            .settings_get()
-            .unwrap()
-            .settings
-            .unwrap()
-            .settings
-            .model,
-        "custom_model"
-    );
-    assert_eq!(second.import_outcome().status.as_str(), "already_imported");
-    assert_eq!(
-        fs::read(old_dir.join("config.toml")).unwrap(),
-        b"model = \"scribe_v3_live\"\nlanguage = \"de\"\n"
-    );
-    second.shutdown();
-}
-
-#[test]
-fn existing_new_settings_are_not_overwritten_on_first_startup() {
-    let (dir, env, paths) = scratch();
-    let old_dir = dir.path().join(".config/omarchy-scribe");
-    fs::create_dir_all(&old_dir).unwrap();
-    fs::write(
-        old_dir.join("config.toml"),
-        "model = \"scribe_v2_realtime\"\n",
-    )
-    .unwrap();
-    let mut custom = settings::Settings::default();
-    custom.model = "keep_me".to_string();
-    custom.save(&paths.settings_file).unwrap();
-    let before = fs::read(&paths.settings_file).unwrap();
-
-    let (tx, _rx) = std::sync::mpsc::channel();
-    let handle = control::start(
-        FakeSession {
-            state: FakeState::new(),
-        },
-        ControlConfig::new(env).with_host_events(tx),
-    )
-    .unwrap();
-    let client = DoorClient::from_paths(&paths).unwrap();
-    assert_eq!(
-        client
-            .settings_get()
-            .unwrap()
-            .settings
-            .unwrap()
-            .settings
-            .model,
-        "keep_me"
-    );
-    assert_eq!(fs::read(&paths.settings_file).unwrap(), before);
-    assert_eq!(
-        handle.import_outcome().status.as_str(),
-        "needs_confirmation"
-    );
-    assert!(!paths.import_report_file.exists());
-}
 
 #[test]
 fn a_second_core_is_refused_while_the_lock_is_held() {
@@ -1168,26 +1046,15 @@ fn lock_first_prepare_refuses_a_second_instance_without_touching_files() {
     let env = Env::new([("HOME", home.to_string_lossy().into_owned())]);
 
     // While the first core holds the lock, a racing second launch must fail
-    // before the importer/settings/history loaders can touch anything.
-    let old_dir = home.join(".config/omarchy-scribe");
-    fs::create_dir_all(&old_dir).unwrap();
-    fs::write(
-        old_dir.join("config.toml"),
-        "model = \"scribe_v2_realtime\"\nlanguage = \"tr\"\n",
-    )
-    .unwrap();
-    fs::write(old_dir.join("api-key"), "old-fixture-key\n").unwrap();
+    // before the settings/history loaders can touch anything.
     fs::create_dir_all(&paths.config_dir).unwrap();
     let marker_settings = br#"{"schema_version":1,"model":"marker-model"}"#;
     let corrupt_history = br#"{"schema_version":1,"entries":"SECRET_SENTINEL"}"#;
     fs::write(&paths.settings_file, marker_settings).unwrap();
     fs::write(&paths.history_file, corrupt_history).unwrap();
-    assert!(!paths.import_report_file.exists());
 
-    let error = control::prepare(&env, false).unwrap_err();
+    let error = control::prepare(&env).unwrap_err();
     assert!(matches!(error, ControlError::AlreadyRunning), "{error:?}");
-    assert!(!paths.import_report_file.exists(), "no report written");
-    assert!(!paths.key_file.exists(), "no key copied");
     assert_eq!(fs::read(&paths.settings_file).unwrap(), marker_settings);
     assert_eq!(fs::read(&paths.history_file).unwrap(), corrupt_history);
     assert!(
@@ -1206,32 +1073,26 @@ fn lock_first_prepare_refuses_a_second_instance_without_touching_files() {
         matches!(start_error, ControlError::AlreadyRunning),
         "{start_error:?}"
     );
-    assert!(!paths.import_report_file.exists());
     assert_eq!(fs::read(&paths.settings_file).unwrap(), marker_settings);
     assert_eq!(fs::read(&paths.history_file).unwrap(), corrupt_history);
     assert!(!paths.history_file.with_extension("json.bak").exists());
 
     first.handle.shutdown();
-    // Once the lock is free, prepare proceeds normally (existing new settings
-    // still protect themselves from an implicit overwrite).
-    let prepared = control::prepare(&env, false).expect("prepare succeeds after shutdown");
+    // Once the lock is free, prepare proceeds normally.
+    let prepared = control::prepare(&env).expect("prepare succeeds after shutdown");
     let _ = prepared;
 }
 
 #[test]
-fn prepare_then_start_prepared_uses_the_loaded_settings_and_import() {
-    let (dir, env, paths) = scratch();
-    let old_dir = dir.path().join(".config/omarchy-scribe");
-    fs::create_dir_all(&old_dir).unwrap();
-    fs::write(
-        old_dir.join("config.toml"),
-        "model = \"scribe_v2_realtime\"\nosd = false\n",
-    )
-    .unwrap();
-    let prepared = control::prepare(&env, false).unwrap();
+fn prepare_then_start_prepared_uses_the_loaded_settings() {
+    let (_dir, env, paths) = scratch();
+    let mut saved = settings::Settings::default();
+    saved.model = "scribe_v2_realtime".into();
+    saved.show_popup = false;
+    saved.save(&paths.settings_file).unwrap();
+    let prepared = control::prepare(&env).unwrap();
     assert_eq!(prepared.settings.model, "scribe_v2_realtime");
     assert!(!prepared.settings.show_popup);
-    assert_eq!(prepared.import.status.as_str(), "imported");
     assert!(paths.settings_file.is_file());
     let handle = control::start_prepared(
         FakeSession {
