@@ -67,9 +67,12 @@ Exact options (`src/overlay.rs`):
   pointer input at all. `None` would mean the whole surface. This is
   source-verified and exercised (the call succeeds) but not yet pointer-tested
   by clicking through; see the owner steps.
-- `gpui_kit::open_window` / `base::Root` works for the overlay: the real
-  overlay view rendered through it (headless `probe-overlay` bounds and a real
-  Hyprland capture of the card). Raw `cx.open_window` is **not** required.
+- The T07 probe established that both `gpui_kit::open_window` (which mounts
+  `base::Root`) and raw `cx.open_window` open the overlay and render it. The
+  2026-12-16 owner UI review showed that the kit `base::Root` presentation
+  paints an opaque background and border around the rounded card on a layer
+  surface; production now uses raw `cx.open_window` (see the UI review
+  addendum below).
 
 **Hard GPUI constraint found:** `gpui_kit::open_window` draws the new view
 synchronously, and both views read the `Host` entity in their first render.
@@ -394,6 +397,31 @@ the T21 owner-assisted spot-check above (Zenity GTK3 entry and Alacritty
 Wayland terminal); pointer pass-through, raising an already-open window and
 multi-monitor placement remain open.
 
+### UI review follow-up — overlay window plate (2026-12-16)
+
+The owner's live dictation recording (2026-12-16) showed the overlay card
+inside a visible rectangular plate with a thin border at the layer-shell
+window bounds. The card itself rendered correctly, the overlay stayed
+non-focusing and Right Alt dictation worked; the plate was the issue.
+
+Root cause: the production overlay opened through `gpui_kit::open_window`,
+which wraps the view in `gpui_base::Root`. The component `WindowState`
+plugin's style paints `theme.background` on the root and its decorate step
+adds the kit window border. On a normal window that is the intended chrome; on
+a transparent layer-shell surface it becomes an opaque rectangle around the
+rounded card. The window options already requested a transparent background;
+the wrapper, not the layer-shell options, painted the plate.
+
+`src/host.rs::open_overlay_window` now opens the `OverlayView` with raw
+`cx.open_window` (no `gpui_base::Root`), preserving the layer-shell options,
+input-region clear and non-focusing contract. `tests/surfaces_probe.rs` adds
+`the_overlay_is_a_raw_layer_view_without_the_kit_root`, which asserts the kit
+Root is absent and the overlay view itself is the window root. The same
+2026-12-16 review also led to clearer onboarding copy: the ready banner names
+the remaining manual Hyprland load step and the Right Alt card places the load
+line before the file/CLI paths. The owner still needs to re-check the real
+desktop rendering of the corrected overlay before T39/Checkpoint F.
+
 ## Consequences
 
 - T21/T22 must keep the host entity strongly referenced for the app lifetime
@@ -407,7 +435,9 @@ multi-monitor placement remain open.
 - On Wayland, use `KeyboardInteractivity::None`, never call `cx.activate` for
   the overlay, clear the input region, and treat Open overlay failure as
   "no overlay", never as a focusable fallback. On X11, do not request
-  `LayerShell`.
+  `LayerShell`. Open the overlay with raw `cx.open_window`; the kit
+  `gpui_kit::open_window` Root paints window chrome that a layer surface must
+  not show.
 - Raising an already-open main window from the tray should be re-checked with
   the owner; if the compositor declines the activation token, the window still
   exists and the tray row remains a no-op rather than stealing focus.

@@ -1718,8 +1718,7 @@ impl MainWindow {
                 notice,
                 palette::SUCCESS_BRIGHT,
             ));
-        }
-        if key_verified.is_some() {
+        } else if key_verified.is_some() {
             key_control = key_control.child(message_line(
                 "settings-key-verified".into(),
                 "The current key has been verified.".to_string(),

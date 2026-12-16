@@ -422,6 +422,7 @@ fn settings_key_flow_verifies_in_memory_before_storing_and_never_reveals(
         "the masked input is cleared after saving"
     );
     assert!(view.debug_bounds("settings-key-notice").is_some());
+    assert!(view.debug_bounds("settings-key-verified").is_none());
 
     // A refused verification must not touch the stored key and must show the
     // core's safe reason inline.

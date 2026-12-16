@@ -18,7 +18,10 @@
 //!   ([`HostRetainer`]) keeps the entity alive for the app lifetime.
 //! - **Open windows outside `host.update`.** `gpui_kit::open_window` draws the
 //!   new view synchronously and the views read the host, so window creation
-//!   is scheduled with `cx.defer` and runs after the entity lease ends.
+//!   is scheduled with `cx.defer` and runs after the entity lease ends. The
+//!   overlay is the exception to the kit opener: it uses raw `cx.open_window`
+//!   so the kit `base::Root` presentation (opaque background and window
+//!   border) is not painted around the rounded card on the layer surface.
 //! - **Window-closed callbacks only post events.** GPUI fires
 //!   `on_window_closed` inside `update_window`; posting a [`HostEvent`] and
 //!   draining it on the pump avoids re-entering the host entity.
@@ -1637,7 +1640,11 @@ fn open_main_window(
 /// failed input-region clear is an error; a newly created window is removed
 /// before returning the error (a mapped layer with the default full input
 /// region could swallow pointer input), and no focusable fallback window is
-/// ever opened.
+/// ever opened. Deliberately raw `cx.open_window`, not `gpui_kit::open_window`:
+/// the kit opener wraps the view in `base::Root`, whose component `WindowState`
+/// plugin paints a full-window background and border. On a layer surface that
+/// shows as an opaque rectangular plate around the rounded card (owner UI
+/// review, 2026-12-16).
 fn open_overlay_window(
     host: &Entity<Host>,
     cx: &mut App,
@@ -1647,10 +1654,11 @@ fn open_overlay_window(
         anyhow::bail!("layer-shell window kind unavailable");
     };
     let view_host = host.clone();
-    let (window, _view) = gpui_kit::open_window(options, cx, move |_window, cx| {
+    let window = cx.open_window(options, move |_window, cx| {
         let view_host = view_host.clone();
         cx.new(move |cx| OverlayView::new(view_host, cx))
     })?;
+    let window: AnyWindowHandle = window.into();
     // The overlay is not interactive: clear its input region so pointer input
     // passes through the surface (not just the transparent pixels). `None`
     // would mean "the whole surface".

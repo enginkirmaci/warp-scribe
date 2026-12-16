@@ -384,7 +384,9 @@ pub fn fake_addon_status(installed: bool, loaded: bool, restart_needed: bool) ->
         ),
         addon_conf_path: PathBuf::from("/scratch/.config/fcitx5/addon/warp_scribe_commit.conf"),
         notes: if restart_needed {
-            vec!["restart fcitx5 to load the newly installed addon".into()]
+            vec!["restart fcitx5 to load the addon (the app never restarts it)".into()]
+        } else if loaded {
+            vec!["the addon is loaded by the running fcitx5".into()]
         } else {
             Vec::new()
         },

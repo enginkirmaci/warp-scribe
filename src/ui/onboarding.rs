@@ -652,7 +652,7 @@ impl MainWindow {
             missing.push("the fcitx5 addon");
         }
         if !self.onboarding_ui.snippet.generated {
-            missing.push("the Right Alt snippet");
+            missing.push("the Right Alt snippet file");
         }
         missing
     }
@@ -770,17 +770,61 @@ impl MainWindow {
 
         let ready = self.onboarding_ready();
         let missing = self.onboarding_missing_items();
+        let addon_restart_needed = self
+            .onboarding_ui
+            .addon
+            .status
+            .as_ref()
+            .is_some_and(|status| status.restart_needed);
         let ready_selector = if ready {
             "onboarding-ready"
         } else {
             "onboarding-not-ready"
         };
         let ready_text = if ready {
-            "Setup ready: the key, the fcitx5 addon and the Right Alt snippet are in place."
+            "Setup ready: the key, the fcitx5 addon and the Right Alt snippet file are in place."
                 .to_string()
         } else {
             format!("Not ready yet: still needed {}.", missing.join(", "))
         };
+        let manual_step_text = if ready {
+            let mut steps = Vec::new();
+            if addon_restart_needed {
+                steps.push("restart fcitx5 yourself to load the addon");
+            }
+            steps.push(
+                "add the Right Alt load line shown below to the end of ~/.config/hypr/hyprland.lua, then reload Hyprland",
+            );
+            Some(format!(
+                "Manual step{} remaining: {}.",
+                if steps.len() == 1 { "" } else { "s" },
+                steps.join("; ")
+            ))
+        } else {
+            None
+        };
+        let mut ready_text_column = div().flex().flex_col().gap_1().min_w_0().child(
+            div()
+                .text_size(px(theme::font_body()))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if ready {
+                    palette::SUCCESS_BRIGHT
+                } else {
+                    palette::WARN
+                })
+                .whitespace_normal()
+                .child(ready_text),
+        );
+        if let Some(note) = manual_step_text {
+            ready_text_column = ready_text_column.child(
+                div()
+                    .debug_selector(|| "onboarding-ready-next-step".into())
+                    .whitespace_normal()
+                    .text_size(px(theme::font_meta()))
+                    .text_color(theme::text())
+                    .child(note),
+            );
+        }
 
         let mut content = div()
             .flex()
@@ -825,18 +869,7 @@ impl MainWindow {
                     })
                     .bg(theme::well())
                     .p_3()
-                    .child(
-                        div()
-                            .text_size(px(theme::font_body()))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(if ready {
-                                palette::SUCCESS_BRIGHT
-                            } else {
-                                palette::WARN
-                            })
-                            .whitespace_normal()
-                            .child(ready_text),
-                    ),
+                    .child(ready_text_column),
             );
 
         // 1. Welcome, cost and privacy disclosure.
@@ -957,8 +990,7 @@ impl MainWindow {
                 notice,
                 palette::SUCCESS_BRIGHT,
             ));
-        }
-        if key_verified.is_some() {
+        } else if key_verified.is_some() {
             key_card = key_card.child(message_line(
                 "onboarding-key-verified".into(),
                 "The key has been verified.".to_string(),
@@ -1098,7 +1130,21 @@ impl MainWindow {
                         ),
                 );
             }
-            if !status.notes.is_empty() {
+            // The summary line and restart box already say whether the addon
+            // is loaded or needs a restart; do not print the same sentence a
+            // second time as a dim note (owner UI review, 2026-12-16).
+            let visible_notes: Vec<&String> = status
+                .notes
+                .iter()
+                .filter(|note| {
+                    let lower = note.to_ascii_lowercase();
+                    let repeats_summary = (status.loaded
+                        && lower.contains("loaded by the running fcitx5"))
+                        || (status.restart_needed && lower.starts_with("restart fcitx5"));
+                    !repeats_summary
+                })
+                .collect();
+            if !visible_notes.is_empty() {
                 let mut notes = div()
                     .debug_selector(|| "onboarding-addon-notes".into())
                     .flex()
@@ -1106,7 +1152,7 @@ impl MainWindow {
                     .gap_0p5()
                     .w_full()
                     .min_w_0();
-                for note in &status.notes {
+                for note in visible_notes {
                     notes = notes.child(
                         div()
                             .whitespace_normal()
@@ -1177,8 +1223,12 @@ impl MainWindow {
             format!("Snippet generation failed: {error}")
         } else if let Some(outcome) = snippet_outcome {
             match outcome {
-                WriteOutcome::Written => "Generated under the app data folder.".to_string(),
-                WriteOutcome::Unchanged => "Already up to date.".to_string(),
+                WriteOutcome::Written => {
+                    "Snippet file generated. Load it with the one line below.".to_string()
+                }
+                WriteOutcome::Unchanged => {
+                    "Snippet file already up to date. Load it with the one line below.".to_string()
+                }
             }
         } else if snippet_busy || self.onboarding_ui.loading {
             "Generating the snippet…".to_string()
@@ -1218,42 +1268,14 @@ impl MainWindow {
                     })
                     .child(snippet_status),
             );
-        if let Some(path) = &snippet_path {
-            snippet_card = snippet_card.child(
-                div()
-                    .debug_selector(|| "onboarding-snippet-path".into())
-                    .whitespace_normal()
-                    .font_family(theme::code_font())
-                    .text_size(px(theme::font_mono_meta()))
-                    .text_color(theme::text_dim())
-                    .child(format!("Snippet: {}", path.display())),
-            );
-        }
-        if let Some(cli) = &snippet_cli {
-            snippet_card = snippet_card.child(
-                div()
-                    .debug_selector(|| "onboarding-snippet-cli".into())
-                    .whitespace_normal()
-                    .font_family(theme::code_font())
-                    .text_size(px(theme::font_mono_meta()))
-                    .text_color(theme::text_dim())
-                    .child(format!("Installed CLI: {}", cli.display())),
-            );
-        }
         snippet_card = snippet_card
             .child(
                 div()
-                    .debug_selector(|| "onboarding-snippet-layout".into())
                     .whitespace_normal()
                     .text_size(px(theme::font_meta()))
-                    .text_color(theme::text_dim())
-                    .child("Layout variant, detected by the snippet at load: US, AltGr and mixed leading layouts are handled."),
-            )
-            .child(
-                div()
-                    .text_size(px(theme::font_meta()))
-                    .text_color(theme::text_dim())
-                    .child("Add this one line at the end of ~/.config/hypr/hyprland.lua:"),
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::text())
+                    .child("Manual step: add this one line at the end of ~/.config/hypr/hyprland.lua, then reload Hyprland yourself."),
             )
             .child(
                 div()
@@ -1277,7 +1299,38 @@ impl MainWindow {
                     .whitespace_normal()
                     .text_size(px(theme::font_meta()))
                     .text_color(theme::text_dim())
-                    .child("Manual check: add the line yourself, reload Hyprland yourself, then hold Right Alt in a text field and speak; release to commit. If you use altgr-intl or a mixed layout, verify the AltGr binding still accepts text."),
+                    .child("Then hold Right Alt in a text field and speak; release to commit. If you use altgr-intl or a mixed layout, verify the AltGr binding still accepts text."),
+            );
+        if let Some(path) = &snippet_path {
+            snippet_card = snippet_card.child(
+                div()
+                    .debug_selector(|| "onboarding-snippet-path".into())
+                    .whitespace_normal()
+                    .font_family(theme::code_font())
+                    .text_size(px(theme::font_mono_meta()))
+                    .text_color(theme::text_dim())
+                    .child(format!("Snippet file: {}", path.display())),
+            );
+        }
+        if let Some(cli) = &snippet_cli {
+            snippet_card = snippet_card.child(
+                div()
+                    .debug_selector(|| "onboarding-snippet-cli".into())
+                    .whitespace_normal()
+                    .font_family(theme::code_font())
+                    .text_size(px(theme::font_mono_meta()))
+                    .text_color(theme::text_dim())
+                    .child(format!("Installed CLI: {}", cli.display())),
+            );
+        }
+        snippet_card = snippet_card
+            .child(
+                div()
+                    .debug_selector(|| "onboarding-snippet-layout".into())
+                    .whitespace_normal()
+                    .text_size(px(theme::font_meta()))
+                    .text_color(theme::text_dim())
+                    .child("Layout variant, detected by the snippet at load: US, AltGr and mixed leading layouts are handled."),
             )
             .child(div().flex().flex_row().child(regenerate));
         if let Some(error) = snippet_error {

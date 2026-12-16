@@ -71,6 +71,7 @@ fn fresh_home_opens_onboarding_with_disclosure_snippet_and_skip_route(
     assert!(view.debug_bounds("onboarding-snippet-cli").is_some());
     assert!(view.debug_bounds("onboarding-not-ready").is_some());
     assert!(view.debug_bounds("onboarding-ready").is_none());
+    assert!(view.debug_bounds("onboarding-ready-next-step").is_none());
 
     // The snippet was generated under the app folder with the installed CLI
     // path and is byte-for-byte what the snippet module renders; the owner's
@@ -245,6 +246,7 @@ fn onboarding_shows_env_key_and_old_data_import_report_without_copying(
     assert!(notice.contains("verified"));
     assert!(!notice.contains(FAKE_ENV_KEY));
     assert!(view.debug_bounds("onboarding-key-notice").is_some());
+    assert!(view.debug_bounds("onboarding-key-verified").is_none());
 }
 
 #[gpui_kit::gpui::test]
@@ -317,6 +319,8 @@ fn onboarding_ready_flow_completes_once_and_completed_users_are_not_nagged(
     assert!(view.debug_bounds("onboarding-ready").is_some());
     assert!(view.debug_bounds("onboarding-not-ready").is_none());
     assert!(view.debug_bounds("onboarding-missing").is_none());
+    assert!(view.debug_bounds("onboarding-ready-next-step").is_some());
+    assert!(view.debug_bounds("onboarding-addon-notes").is_none());
 
     let finish_focus = view
         .update(|_, cx| root.read(cx).onboarding_action_focus("finish"))

@@ -24,7 +24,7 @@ use warp_scribe::core_host::{
 };
 use warp_scribe::host::{Host, HostConfig, HostEnvironment, HostEvent, Launch, MainSection};
 use warp_scribe::overlay::{
-    COPIED_MS, DONE_MS, ERROR_MS, NO_SPEECH_MS, OverlayMode, OverlayPolicy,
+    COPIED_MS, DONE_MS, ERROR_MS, NO_SPEECH_MS, OverlayMode, OverlayPolicy, OverlayView,
 };
 use warp_scribe::tray::TrayPhase;
 use warp_scribe::ui::window::MainWindow;
@@ -1399,6 +1399,34 @@ fn the_overlay_view_renders_listening_partial_and_thirteen_bands(cx: &mut TestAp
     for selector in band_selectors {
         assert!(view.debug_bounds(selector).is_some(), "{selector} is drawn");
     }
+}
+
+#[gpui_kit::gpui::test]
+fn the_overlay_is_a_raw_layer_view_without_the_kit_root(cx: &mut TestAppContext) {
+    let core = FakeCore::new();
+    let probe = start_probe(
+        cx,
+        Launch { background: true },
+        OverlayPolicy::WaylandLayerShell,
+        core,
+    );
+    probe.core.set_phase(Phase::Recording);
+    pump(cx);
+    let overlay = overlay_window(&probe, cx).expect("recording shows the overlay");
+    let kit_root = overlay
+        .update(cx, |_, window, _| window.root::<gpui_kit::base::Root>())
+        .expect("the overlay window is open");
+    assert!(
+        matches!(kit_root, Some(None)),
+        "the overlay must not be wrapped in gpui-kit's base::Root: its WindowState paints an opaque window background and border"
+    );
+    let view_root = overlay
+        .update(cx, |_, window, _| window.root::<OverlayView>())
+        .expect("the overlay window is open");
+    assert!(
+        matches!(view_root, Some(Some(_))),
+        "the overlay view itself is the layer window's root"
+    );
 }
 
 #[gpui_kit::gpui::test]

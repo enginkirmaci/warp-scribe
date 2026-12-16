@@ -109,7 +109,11 @@ the provenance rules that are easy to break.
   transparent, bottom-centre, input region cleared, no `cx.activate`; a missing
   layer-shell capability means no overlay (never a focusable fallback), and
   pointer pass-through/multi-monitor remain owner-assisted checks where
-  recorded. Tray (ksni) runs on its own thread; GPUI never touches D-Bus.
+  recorded. Open the overlay with raw `cx.open_window`, **not**
+  `gpui_kit::open_window`: the kit opener wraps the view in `base::Root`, whose
+  component `WindowState` paints an opaque window background and border that
+  show as a rectangular plate around the rounded card on a layer surface. Tray
+  (ksni) runs on its own thread; GPUI never touches D-Bus.
 - Main-window state at the 0.1.36 baseline (commit `006cb29`; all v0.1
   implementation tasks through T34 are landed; 0.1.30 landed T30–T32, 0.1.27
   landed T34/T28 fixes, 0.1.26 landed T22–T24/T26–T29/T33): the T22 shell/rail,
