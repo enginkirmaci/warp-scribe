@@ -837,9 +837,38 @@ fn the_real_window_opens_on_history_and_the_rail_switches_pages(cx: &mut TestApp
 
     // Closing the window with close-to-tray on keeps the process alive.
     click(view, "scribe-close");
+    pump(cx);
     assert!(
         main_window(&probe, cx).is_none(),
         "close removes the window"
+    );
+    assert!(!probe.host.read_with(cx, |host, _| host.is_quitting()));
+    assert_eq!(probe.core.shutdowns(), 0);
+}
+
+#[gpui_kit::gpui::test]
+fn a_platform_close_request_uses_the_close_to_tray_path(cx: &mut TestAppContext) {
+    let probe = start_probe(
+        cx,
+        Launch::default(),
+        OverlayPolicy::WaylandLayerShell,
+        FakeCore::new(),
+    );
+    let main = main_window(&probe, cx).expect("a normal launch opens the main window");
+    let view = VisualTestContext::from_window(main, cx).into_mut();
+    view.run_until_parked();
+    view.update(|window, cx| drop(window.draw(cx)));
+
+    // A compositor/WM close request is intercepted and runs Host::close_main
+    // instead of letting the platform destroy the surface first.
+    assert!(
+        !view.simulate_close(),
+        "the platform close is routed through the host"
+    );
+    pump(cx);
+    assert!(
+        main_window(&probe, cx).is_none(),
+        "close_main removes the window"
     );
     assert!(!probe.host.read_with(cx, |host, _| host.is_quitting()));
     assert_eq!(probe.core.shutdowns(), 0);

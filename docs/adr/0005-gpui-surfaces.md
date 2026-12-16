@@ -422,6 +422,36 @@ the remaining manual Hyprland load step and the Right Alt card places the load
 line before the file/CLI paths. The owner still needs to re-check the real
 desktop rendering of the corrected overlay before T39/Checkpoint F.
 
+### Owner titlebar follow-up — Hyprland controls and close routing (2026-12-16)
+
+The owner's 0.1.38 acceptance pass reported two titlebar defects: a
+maximize/zoom control appeared in Hyprland, and closing with the X did not
+reliably follow the close-to-tray setting. Both are addressed in the next
+candidate:
+
+- **No zoom control on Hyprland/Wayland.** The kit's `zoom_control_in_render`
+  shows the zoom control for tiled windows and asks Hyprland via `hyprctl`
+  whether the surface floats. Warp Scribe hides the control on Hyprland and on
+  any Wayland session, without calling the probe from the render path (the app
+  keeps Hyprland IPC out of production). The kit already hides minimize on
+  Hyprland, so only Close remains there.
+- **Close requests always go through close-to-tray.** Root cause: the titlebar
+  X called `Host::close_main` synchronously inside the click listener. GPUI
+  removes the window from its map while dispatching that window's input, so
+  the nested `window.update(remove_window)` returned `Err`. With close-to-tray
+  on, the remove/log branch was skipped and the window stayed open; with it off
+  the following explicit-quit branch still exited, which is why that half
+  appeared to work. The titlebar X now queues `HostEvent::CloseMain` through
+  `Host::request_close`. The main window also registers
+  `window.on_window_should_close` and queues the same event, returning false so
+  the platform cannot destroy the surface around the setting. The host pump
+  runs `Host::close_main` outside the window update. `tests/surfaces_probe.rs`
+  adds `a_platform_close_request_uses_the_close_to_tray_path` and pumps the
+  timer after the titlebar X click.
+
+The owner still needs to re-test the X button and confirm no maximize control
+appears in Hyprland before T39/Checkpoint F.
+
 ## Consequences
 
 - T21/T22 must keep the host entity strongly referenced for the app lifetime

@@ -167,6 +167,10 @@ pub enum HostEvent {
     MediaResume,
     /// Explicit quit: the only path that ends the process.
     Quit,
+    /// A compositor/WM close request for the main window. Applied on the pump
+    /// so it follows the same close-to-tray / explicit-quit decision as the
+    /// titlebar close without freeing the surface inside the platform event.
+    CloseMain,
     /// A window closed; the host clears its handle but keeps running.
     WindowClosed(WindowId),
     TrayReady,
@@ -576,6 +580,10 @@ impl Host {
             HostEvent::Quit => {
                 self.quit(cx);
                 false
+            }
+            HostEvent::CloseMain => {
+                self.close_main(cx);
+                !self.quitting
             }
             HostEvent::WindowClosed(window_id) => {
                 self.window_closed(window_id, cx);
@@ -1023,6 +1031,17 @@ impl Host {
             return;
         }
         cx.notify();
+    }
+
+    /// Queue the normal close-to-tray path for the main window. UI event
+    /// handlers must use this instead of calling [`Self::close_main`]
+    /// synchronously: GPUI takes the window out of its map while dispatching
+    /// that window's input, so a nested `window.update` from the click handler
+    /// returns `Err` and the window stays open. The pump runs it on the next
+    /// tick, outside the window update. The titlebar X and compositor close
+    /// requests both end up here.
+    pub fn request_close(&self) {
+        let _ = self.events_tx.send(HostEvent::CloseMain);
     }
 
     fn window_closed(&mut self, window_id: WindowId, cx: &mut Context<Self>) {
@@ -1627,8 +1646,18 @@ fn open_main_window(
     let bounds = launch_bounds(window_box, cx);
     let mut options = main_window_options();
     options.window_bounds = Some(WindowBounds::Windowed(bounds));
+    let close_events = host.read(cx).events_tx.clone();
     let view_host = host.clone();
     let (window, _view) = gpui_kit::open_window(options, cx, move |window, cx| {
+        // Route platform close requests (compositor action, decoration X or a
+        // window-manager shortcut) through the host pump, so they follow the
+        // same close-to-tray / explicit-quit decision as the in-app X button.
+        // Returning false keeps the platform from destroying the surface
+        // before the host has applied the setting.
+        let close_events = close_events.clone();
+        window.on_window_should_close(cx, move |_window, _cx| {
+            close_events.send(HostEvent::CloseMain).is_err()
+        });
         let view_host = view_host.clone();
         cx.new(move |cx| MainWindow::new(view_host, window, cx))
     })?;

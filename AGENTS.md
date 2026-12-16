@@ -114,6 +114,14 @@ the provenance rules that are easy to break.
   component `WindowState` paints an opaque window background and border that
   show as a rectangular plate around the rounded card on a layer surface. Tray
   (ksni) runs on its own thread; GPUI never touches D-Bus.
+- Titlebar controls: on Hyprland the kit hides minimize, and Warp Scribe also
+  hides zoom/maximize on Hyprland/Wayland (skipping the kit's
+  `zoom_control_in_render`, whose floating probe spawns `hyprctl`); only Close is
+  drawn there. Never call `Host::close_main` synchronously inside a window
+  event listener (the nested window update fails and the window stays open).
+  The titlebar X and compositor/WM closes through `window.on_window_should_close`
+  both queue `HostEvent::CloseMain`; the pump applies `close_to_tray`: keep the
+  process/tray alive when true, take the explicit quit path when false.
 - Main-window state at the 0.1.36 baseline (commit `006cb29`; all v0.1
   implementation tasks through T34 are landed; 0.1.30 landed T30–T32, 0.1.27
   landed T34/T28 fixes, 0.1.26 landed T22–T24/T26–T29/T33): the T22 shell/rail,

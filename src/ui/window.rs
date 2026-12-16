@@ -148,7 +148,16 @@ impl MainWindow {
 
     fn render_titlebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let maximized = shell::is_window_maximized(window, cx);
-        let zoom_available = shell::zoom_control_in_render(window, &mut self.zoom_retry);
+        // Hyprland owns tiling and has no native maximize here, and Warp Scribe
+        // keeps Hyprland IPC out of production. Hide the zoom control on
+        // Wayland rather than calling the kit's hyprctl-based floating probe;
+        // the owner does not want a maximize control in Hyprland.
+        let zoom_available =
+            if shell::is_hyprland() || std::env::var_os("WAYLAND_DISPLAY").is_some() {
+                false
+            } else {
+                shell::zoom_control_in_render(window, &mut self.zoom_retry)
+            };
         shell::title_bar()
             .debug_selector(|| "scribe-titlebar".into())
             // The whole bar drags; buttons occlude it and stop the press so a
@@ -235,7 +244,7 @@ impl MainWindow {
                             .into_any_element(),
                         cx.listener(|this, _, _, cx| {
                             let host = this.host.clone();
-                            host.update(cx, |host, cx| host.close_main(cx));
+                            host.update(cx, |host, _| host.request_close());
                         }),
                     )),
             )
