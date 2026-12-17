@@ -1,0 +1,894 @@
+//! The local Whisper Medium provider and its live session.
+//!
+//! One std worker thread owns the loaded whisper.cpp engine; the session's
+//! `send_audio` runs the pure segmentation gate and keeps at most one pending
+//! preview (newer previews replace older ones). Final segments ride a small
+//! bounded channel (backpressure) and always run before a pending preview.
+//! Finals emit `TranscriptEvent::Committed`; previews emit
+//! `TranscriptEvent::Partial` and never enter the transcript. `stop_and_drain`
+//! flushes the remaining buffer when it passes the speech gate, drains every
+//! queued final and returns only the not-yet-emitted committed segments.
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use async_channel::{Receiver, Sender, TryRecvError, bounded, unbounded};
+
+use crate::audio::parse_wav;
+use crate::key::ApiKey;
+use crate::provider::{
+    BatchError, BatchOptions, BatchTranscript, LiveOptions, LiveSession, ProviderError,
+    ProviderFuture, TranscriptEvent, TranscriptionProvider, VerifiedKey,
+};
+use crate::whisper::engine::{LocalEngine, ModelCache, TranscribeRequest, samples_to_f32};
+use crate::whisper::model::{MODEL_ID, ModelPin, pinned_model, thread_budget, verify_model};
+use crate::whisper::state::{LiveAction, LiveGate, build_prompt, context_words};
+
+/// How many final segments may wait for the worker before `send_audio`
+/// applies backpressure.
+const FINAL_QUEUE_CAPACITY: usize = 8;
+/// Preview decoding beam (finals use 5).
+const PREVIEW_BEAM: i32 = 1;
+/// Final decoding beam.
+const FINAL_BEAM: i32 = 5;
+/// The last committed context words included in the Whisper prompt.
+const CONTEXT_WORDS: usize = 30;
+/// The synthetic live session id; no network session exists.
+const SESSION_ID: &str = "whisper-medium-local";
+
+/// Loads a verified model into an engine. Production uses
+/// [`WhisperEngine::load`]; tests inject a scripted engine behind a pin.
+pub type EngineLoader =
+    Arc<dyn Fn(&Path, usize) -> Result<Box<dyn LocalEngine>, String> + Send + Sync>;
+
+/// The local Whisper Medium provider over the shared provider seam.
+#[derive(Clone)]
+pub struct WhisperProvider {
+    models_dir: PathBuf,
+    pin: ModelPin,
+    loader: EngineLoader,
+    threads: usize,
+}
+
+impl std::fmt::Debug for WhisperProvider {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("WhisperProvider")
+            .field("models_dir", &self.models_dir)
+            .field("pin", &self.pin)
+            .finish_non_exhaustive()
+    }
+}
+
+impl WhisperProvider {
+    /// The production provider for `~/.warp/scribe/models` with the pinned
+    /// medium q8_0 model.
+    pub fn new(models_dir: impl Into<PathBuf>) -> Self {
+        let cache = Arc::new(ModelCache::new());
+        let loader: EngineLoader = Arc::new(move |path, threads| cache.load_engine(path, threads));
+        Self {
+            models_dir: models_dir.into(),
+            pin: pinned_model(),
+            loader,
+            threads: thread_budget(),
+        }
+    }
+
+    /// Build a provider with an explicit pin and engine loader (tests and
+    /// local HTTP model servers). The pinned file must still verify.
+    pub fn with_pin_and_loader(
+        models_dir: impl Into<PathBuf>,
+        pin: ModelPin,
+        loader: EngineLoader,
+    ) -> Self {
+        Self {
+            models_dir: models_dir.into(),
+            pin,
+            loader,
+            threads: thread_budget(),
+        }
+    }
+
+    /// Build a provider with the production pin and an injected loader.
+    pub fn with_loader(models_dir: impl Into<PathBuf>, loader: EngineLoader) -> Self {
+        Self::with_pin_and_loader(models_dir, pinned_model(), loader)
+    }
+
+    /// Use an explicit thread budget (tests pin it; production uses
+    /// [`thread_budget`]).
+    pub fn with_threads(mut self, threads: usize) -> Self {
+        self.threads = threads.clamp(1, crate::whisper::MAX_MODEL_THREADS);
+        self
+    }
+
+    /// The model directory this provider reads.
+    pub fn models_dir(&self) -> &Path {
+        &self.models_dir
+    }
+
+    /// The pinned model description.
+    pub fn pin(&self) -> &ModelPin {
+        &self.pin
+    }
+
+    /// True when the pinned file exists and passes its size/checksum check.
+    pub fn model_ready(&self) -> bool {
+        verify_model(&self.models_dir, &self.pin).is_ok()
+    }
+
+    fn load_engine(&self) -> Result<Box<dyn LocalEngine>, String> {
+        let path = verify_model(&self.models_dir, &self.pin)
+            .map_err(|reason| model_not_ready_sentence(&reason))?;
+        (self.loader)(&path, self.threads)
+    }
+}
+
+/// The user sentence when a local take cannot start because the model is
+/// absent or not the pinned file.
+pub fn model_not_ready_sentence(reason: &str) -> String {
+    format!(
+        "the Whisper Medium model is not ready ({reason}); download it in Warp Scribe Settings → Dictation, or run `warp-scribe-cli doctor` to check the model file"
+    )
+}
+
+enum WorkerEvent {
+    Partial(String),
+    Committed(String),
+    Failed(ProviderError),
+    Drained,
+}
+
+struct FinalJob {
+    audio: Vec<i16>,
+}
+
+struct PreviewJob {
+    audio: Vec<i16>,
+}
+
+#[derive(Clone)]
+struct WorkerConfig {
+    language: Option<String>,
+    keyterms: Vec<String>,
+    threads: usize,
+}
+
+struct Worker {
+    engine: Box<dyn LocalEngine>,
+    config: Arc<Mutex<WorkerConfig>>,
+    context: VecDeque<String>,
+    finals: Receiver<FinalJob>,
+    pending_preview: Arc<Mutex<Option<PreviewJob>>>,
+    wake: Receiver<()>,
+    output: Sender<WorkerEvent>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Worker {
+    fn run(mut self) {
+        loop {
+            match self.finals.try_recv() {
+                Ok(job) => {
+                    if self.run_final(job).is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                Err(TryRecvError::Closed) if !self.stop.load(Ordering::SeqCst) => {
+                    // The session dropped without a stop; there is nothing
+                    // more to transcribe.
+                    break;
+                }
+                Err(_) => {}
+            }
+            if self.stop.load(Ordering::SeqCst) {
+                *self
+                    .pending_preview
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+                let _ = self.output.send_blocking(WorkerEvent::Drained);
+                break;
+            }
+            let preview = self
+                .pending_preview
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            if let Some(preview) = preview {
+                self.run_preview(preview);
+                continue;
+            }
+            match self.wake.recv_blocking() {
+                Ok(()) => {}
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn prompt_and_language(&self) -> (String, Option<String>, usize) {
+        let config = self
+            .config
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let context: Vec<String> = self.context.iter().cloned().collect();
+        (
+            build_prompt(&config.keyterms, &context),
+            config.language,
+            config.threads,
+        )
+    }
+
+    fn run_final(&mut self, job: FinalJob) -> Result<(), ()> {
+        let (prompt, language, threads) = self.prompt_and_language();
+        let audio = samples_to_f32(&job.audio);
+        let mut request = TranscribeRequest::new(language, FINAL_BEAM, threads);
+        request.prompt = prompt;
+        let result = self.engine.transcribe(&audio, &request);
+        match result {
+            Ok(text) => {
+                let text = text.trim().to_string();
+                if !text.is_empty() {
+                    let words = context_words(&text, CONTEXT_WORDS);
+                    self.context.extend(words);
+                    while self.context.len() > CONTEXT_WORDS {
+                        self.context.pop_front();
+                    }
+                    if self
+                        .output
+                        .send_blocking(WorkerEvent::Committed(text))
+                        .is_err()
+                    {
+                        return Err(());
+                    }
+                }
+                Ok(())
+            }
+            Err(message) => {
+                let _ = self
+                    .output
+                    .send_blocking(WorkerEvent::Failed(ProviderError::Local(message)));
+                Err(())
+            }
+        }
+    }
+
+    fn run_preview(&mut self, job: PreviewJob) {
+        if self.stop.load(Ordering::SeqCst) {
+            return;
+        }
+        let (prompt, language, threads) = self.prompt_and_language();
+        let audio = samples_to_f32(&job.audio);
+        let mut request = TranscribeRequest::new(language, PREVIEW_BEAM, threads);
+        request.prompt = prompt;
+        // A preview failure never fails the take; it only means the overlay
+        // keeps the previous hypothesis until the next preview or final.
+        if let Ok(text) = self.engine.transcribe(&audio, &request) {
+            let text = text.trim().to_string();
+            if !text.is_empty() {
+                let _ = self.output.send_blocking(WorkerEvent::Partial(text));
+            }
+        }
+    }
+}
+
+/// One live local session: audio gate in, normalized events out.
+pub struct WhisperLiveSession {
+    gate: LiveGate,
+    finals_tx: Sender<FinalJob>,
+    pending_preview: Arc<Mutex<Option<PreviewJob>>>,
+    wake_tx: Sender<()>,
+    output_rx: Receiver<WorkerEvent>,
+    config: Arc<Mutex<WorkerConfig>>,
+    stop: Arc<AtomicBool>,
+    started_sent: bool,
+    closed: bool,
+}
+
+impl WhisperLiveSession {
+    fn start(
+        engine: Box<dyn LocalEngine>,
+        language: Option<String>,
+        keyterms: Vec<String>,
+        threads: usize,
+    ) -> Self {
+        let (finals_tx, finals_rx) = bounded::<FinalJob>(FINAL_QUEUE_CAPACITY);
+        let (wake_tx, wake_rx) = bounded::<()>(1);
+        let (output_tx, output_rx) = unbounded::<WorkerEvent>();
+        let pending_preview: Arc<Mutex<Option<PreviewJob>>> = Arc::new(Mutex::new(None));
+        let config = Arc::new(Mutex::new(WorkerConfig {
+            language,
+            keyterms,
+            threads,
+        }));
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker = Worker {
+            engine,
+            config: Arc::clone(&config),
+            context: VecDeque::new(),
+            finals: finals_rx,
+            pending_preview: Arc::clone(&pending_preview),
+            wake: wake_rx,
+            output: output_tx,
+            stop: Arc::clone(&stop),
+        };
+        let _ = thread::Builder::new()
+            .name("warp-scribe-whisper".to_string())
+            .spawn(move || worker.run());
+        Self {
+            gate: LiveGate::new(),
+            finals_tx,
+            pending_preview,
+            wake_tx,
+            output_rx,
+            config,
+            stop,
+            started_sent: false,
+            closed: false,
+        }
+    }
+
+    fn clear_pending_preview(&self) {
+        *self
+            .pending_preview
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+
+    fn wake(&self) {
+        let _ = self.wake_tx.try_send(());
+    }
+}
+
+impl LiveSession for WhisperLiveSession {
+    fn send_audio<'a>(
+        &'a mut self,
+        samples: &'a [i16],
+    ) -> ProviderFuture<'a, Result<(), ProviderError>> {
+        Box::pin(async move {
+            if self.closed {
+                return Err(ProviderError::Local(
+                    "the local dictation session is closed".to_string(),
+                ));
+            }
+            for action in self.gate.push(samples) {
+                match action {
+                    LiveAction::Preview(audio) => {
+                        *self
+                            .pending_preview
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                            Some(PreviewJob { audio });
+                        self.wake();
+                    }
+                    LiveAction::Final(audio) => {
+                        // A final supersedes any preview of the same segment
+                        // so a stale partial cannot arrive after it.
+                        self.clear_pending_preview();
+                        self.finals_tx.send(FinalJob { audio }).await.map_err(|_| {
+                            ProviderError::Local(
+                                "the local Whisper worker stopped unexpectedly".to_string(),
+                            )
+                        })?;
+                        self.wake();
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn commit<'a>(&'a mut self) -> ProviderFuture<'a, Result<(), ProviderError>> {
+        // The local engine's finals are driven by the silence/length gate and
+        // the explicit `stop_and_drain` flush; a manual commit has no wire
+        // request to send.
+        Box::pin(async move { Ok(()) })
+    }
+
+    fn update_keyterms<'a>(
+        &'a mut self,
+        keyterms: &'a [String],
+    ) -> ProviderFuture<'a, Result<(), ProviderError>> {
+        Box::pin(async move {
+            self.config
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .keyterms = keyterms.to_vec();
+            Ok(())
+        })
+    }
+
+    fn next_event<'a>(
+        &'a mut self,
+    ) -> ProviderFuture<'a, Result<Option<TranscriptEvent>, ProviderError>> {
+        Box::pin(async move {
+            if !self.started_sent {
+                self.started_sent = true;
+                return Ok(Some(TranscriptEvent::SessionStarted {
+                    session_id: SESSION_ID.to_string(),
+                }));
+            }
+            match self.output_rx.recv().await {
+                Ok(WorkerEvent::Partial(text)) => Ok(Some(TranscriptEvent::Partial(text))),
+                Ok(WorkerEvent::Committed(text)) => Ok(Some(TranscriptEvent::Committed(text))),
+                Ok(WorkerEvent::Failed(error)) => Err(error),
+                Ok(WorkerEvent::Drained) | Err(_) => Ok(None),
+            }
+        })
+    }
+
+    fn stop_and_drain<'a>(&'a mut self) -> ProviderFuture<'a, Result<Vec<String>, ProviderError>> {
+        Box::pin(async move {
+            if self.closed {
+                return Ok(Vec::new());
+            }
+            self.clear_pending_preview();
+            if let Some(tail) = self.gate.flush() {
+                self.finals_tx
+                    .send(FinalJob { audio: tail })
+                    .await
+                    .map_err(|_| {
+                        ProviderError::Local(
+                            "the local Whisper worker stopped unexpectedly".to_string(),
+                        )
+                    })?;
+            }
+            self.stop.store(true, Ordering::SeqCst);
+            self.wake();
+            let mut tail = Vec::new();
+            loop {
+                match self.output_rx.recv().await {
+                    Ok(WorkerEvent::Committed(text)) => {
+                        let text = text.trim();
+                        if !text.is_empty() {
+                            tail.push(text.to_string());
+                        }
+                    }
+                    Ok(WorkerEvent::Partial(_)) => {}
+                    Ok(WorkerEvent::Failed(error)) => {
+                        self.closed = true;
+                        return Err(error);
+                    }
+                    Ok(WorkerEvent::Drained) => break,
+                    Err(_) => break,
+                }
+            }
+            self.closed = true;
+            Ok(tail)
+        })
+    }
+
+    fn close<'a>(&'a mut self) -> ProviderFuture<'a, ()> {
+        Box::pin(async move {
+            if self.closed {
+                return;
+            }
+            self.closed = true;
+            self.stop.store(true, Ordering::SeqCst);
+            self.clear_pending_preview();
+            self.wake();
+        })
+    }
+
+    fn model(&self) -> &str {
+        MODEL_ID
+    }
+}
+
+impl TranscriptionProvider for WhisperProvider {
+    fn connect_live<'a>(
+        &'a self,
+        options: &'a LiveOptions,
+        _key: Option<&'a ApiKey>,
+        _previous_text: Option<String>,
+    ) -> ProviderFuture<'a, Result<Box<dyn LiveSession>, ProviderError>> {
+        let provider = self.clone();
+        let language = options.language.clone();
+        let keyterms = options.keyterms.clone();
+        let threads = self.threads;
+        Box::pin(async move {
+            let engine = tokio::task::spawn_blocking(move || provider.load_engine())
+                .await
+                .map_err(|error| {
+                    ProviderError::Local(format!(
+                        "the local Whisper model load task failed: {error}"
+                    ))
+                })?
+                .map_err(ProviderError::Local)?;
+            Ok(Box::new(WhisperLiveSession::start(
+                engine, language, keyterms, threads,
+            )) as Box<dyn LiveSession>)
+        })
+    }
+
+    fn transcribe_batch<'a>(
+        &'a self,
+        _file_name: &'a str,
+        wav: &'a [u8],
+        _key: Option<&'a ApiKey>,
+        options: &'a BatchOptions,
+    ) -> ProviderFuture<'a, Result<BatchTranscript, BatchError>> {
+        let provider = self.clone();
+        let language = options.language.clone();
+        let keyterms = options.keyterms.clone();
+        let threads = self.threads;
+        let bytes = wav.to_vec();
+        Box::pin(async move {
+            let audio = parse_wav(&bytes).map_err(|error| {
+                BatchError::Local(format!(
+                    "cannot read the WAV for local transcription: {error}"
+                ))
+            })?;
+            let mut engine = tokio::task::spawn_blocking(move || provider.load_engine())
+                .await
+                .map_err(|error| {
+                    BatchError::Local(format!("the local Whisper model load task failed: {error}"))
+                })?
+                .map_err(BatchError::Local)?;
+            let samples = audio.samples;
+            let text = tokio::task::spawn_blocking(move || {
+                let mut request = TranscribeRequest::new(language, FINAL_BEAM, threads);
+                request.prompt = build_prompt(&keyterms, &[]);
+                let audio = samples_to_f32(&samples);
+                engine.transcribe(&audio, &request)
+            })
+            .await
+            .map_err(|error| {
+                BatchError::Local(format!(
+                    "the local Whisper transcription task failed: {error}"
+                ))
+            })?
+            .map_err(BatchError::Local)?;
+            Ok(BatchTranscript {
+                text: text.trim().to_string(),
+                model: MODEL_ID.to_string(),
+            })
+        })
+    }
+
+    fn verify_key<'a>(
+        &'a self,
+        _options: &'a LiveOptions,
+        _key: Option<&'a ApiKey>,
+    ) -> ProviderFuture<'a, Result<VerifiedKey, ProviderError>> {
+        Box::pin(async move {
+            Err(ProviderError::Local(
+                "API key verification is an ElevenLabs cloud check; the local Whisper engine needs no key"
+                    .to_string(),
+            ))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// A scripted engine: returns "preview <n>" / "final <n>" based on beam
+    /// size and records every request.
+    struct ScriptedEngine {
+        calls: Arc<Mutex<Vec<(i32, String, Option<String>)>>>,
+        fail: bool,
+    }
+
+    impl LocalEngine for ScriptedEngine {
+        fn transcribe(
+            &mut self,
+            audio: &[f32],
+            request: &TranscribeRequest,
+        ) -> Result<String, String> {
+            assert!(!audio.is_empty());
+            let mut calls = self.calls.lock().unwrap();
+            calls.push((
+                request.beam_size,
+                request.prompt.clone(),
+                request.language.clone(),
+            ));
+            if self.fail {
+                return Err("the local Whisper engine could not transcribe the audio".to_string());
+            }
+            let n = calls.len();
+            Ok(if request.beam_size == PREVIEW_BEAM {
+                format!("preview {n}")
+            } else {
+                format!("final {n}")
+            })
+        }
+    }
+
+    struct TestProvider {
+        provider: WhisperProvider,
+        _dir: tempfile::TempDir,
+    }
+
+    impl TestProvider {
+        fn new(fail: bool, calls: Arc<Mutex<Vec<(i32, String, Option<String>)>>>) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let payload = b"abc";
+            std::fs::write(dir.path().join("tiny.bin"), payload).unwrap();
+            let pin = ModelPin {
+                url: "http://127.0.0.1/model".to_string(),
+                file_name: "tiny.bin".to_string(),
+                size: payload.len() as u64,
+                sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+                    .to_string(),
+            };
+            let loader: EngineLoader = Arc::new(move |_, _| {
+                Ok(Box::new(ScriptedEngine {
+                    calls: Arc::clone(&calls),
+                    fail,
+                }) as Box<dyn LocalEngine>)
+            });
+            Self {
+                provider: WhisperProvider::with_pin_and_loader(dir.path(), pin, loader)
+                    .with_threads(2),
+                _dir: dir,
+            }
+        }
+    }
+
+    fn tone(frames: usize, amplitude: f32) -> Vec<i16> {
+        let samples = frames * 1600;
+        (0..samples)
+            .map(|index| {
+                let phase = (index as f32) * 220.0 * 2.0 * std::f32::consts::PI / 16000.0;
+                (phase.sin() * amplitude * 32767.0) as i16
+            })
+            .collect()
+    }
+
+    async fn wait_started(session: &mut dyn LiveSession) {
+        loop {
+            match session.next_event().await.unwrap() {
+                Some(TranscriptEvent::SessionStarted { .. }) => return,
+                Some(_) => {}
+                None => panic!("session closed before starting"),
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn local_live_session_needs_no_key_and_commits_finals_in_order() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let test = TestProvider::new(false, Arc::clone(&calls));
+        let options = LiveOptions {
+            language: None,
+            keyterms: vec!["ElevenLabs".to_string()],
+            ..LiveOptions::default()
+        };
+        let mut session = test
+            .provider
+            .connect_live(&options, None, None)
+            .await
+            .unwrap();
+        wait_started(session.as_mut()).await;
+        assert_eq!(session.model(), MODEL_ID);
+
+        session.send_audio(&tone(10, 0.2)).await.unwrap();
+        session.send_audio(&tone(6, 0.0)).await.unwrap();
+        let tail = session.stop_and_drain().await.unwrap();
+        // The final segment triggered by silence may already be delivered via
+        // next_event or returned from stop_and_drain; collect both in order.
+        let mut committed = Vec::new();
+        while let Ok(Some(event)) = session.next_event().await {
+            if let TranscriptEvent::Committed(text) = event {
+                committed.push(text);
+            }
+        }
+        committed.extend(tail);
+        assert_eq!(committed.len(), 1);
+        assert!(committed[0].starts_with("final "));
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls[0].0, FINAL_BEAM);
+        assert!(calls[0].1.contains("ElevenLabs"));
+        assert_eq!(calls[0].2, None);
+        session.close().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn previews_are_partials_and_coalesce_to_one_pending_request() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let test = TestProvider::new(false, Arc::clone(&calls));
+        let options = LiveOptions::default();
+        let mut session = test
+            .provider
+            .connect_live(&options, None, None)
+            .await
+            .unwrap();
+        wait_started(session.as_mut()).await;
+        // 15 seconds of speech: previews at 5, 10 and 15 s; the worker is fast
+        // so some previews may coalesce.
+        session.send_audio(&tone(150, 0.2)).await.unwrap();
+        let mut partials = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(100), session.next_event()).await {
+                Ok(Ok(Some(TranscriptEvent::Partial(text)))) => partials.push(text),
+                Ok(Ok(Some(_))) => {}
+                Ok(Ok(None)) => break,
+                Ok(Err(error)) => panic!("{error}"),
+                Err(_) => {
+                    if partials.len() >= 1 {
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(!partials.is_empty(), "at least one preview is emitted");
+        assert!(partials.iter().all(|text| text.starts_with("preview ")));
+        let preview_calls = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(beam, _, _)| *beam == PREVIEW_BEAM)
+            .count();
+        assert!(
+            preview_calls <= 3,
+            "pending previews coalesce: {preview_calls}"
+        );
+        session.close().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stop_and_drain_flushes_a_tail_and_discards_short_audio() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let test = TestProvider::new(false, Arc::clone(&calls));
+        let options = LiveOptions::default();
+        let mut session = test
+            .provider
+            .connect_live(&options, None, None)
+            .await
+            .unwrap();
+        wait_started(session.as_mut()).await;
+        session.send_audio(&tone(5, 0.2)).await.unwrap();
+        let tail = session.stop_and_drain().await.unwrap();
+        assert_eq!(tail.len(), 1, "0.5 s of speech flushes one final");
+        session.close().await;
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let test = TestProvider::new(false, Arc::clone(&calls));
+        let mut session = test
+            .provider
+            .connect_live(&options, None, None)
+            .await
+            .unwrap();
+        wait_started(session.as_mut()).await;
+        session.send_audio(&tone(3, 0.2)).await.unwrap();
+        let tail = session.stop_and_drain().await.unwrap();
+        assert!(tail.is_empty(), "under 0.5 s is not flushed");
+        session.close().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn live_keyterms_update_the_next_prompt() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let test = TestProvider::new(false, Arc::clone(&calls));
+        let options = LiveOptions::default();
+        let mut session = test
+            .provider
+            .connect_live(&options, None, None)
+            .await
+            .unwrap();
+        wait_started(session.as_mut()).await;
+        session
+            .update_keyterms(&["Warp".to_string(), "Scribe".to_string()])
+            .await
+            .unwrap();
+        session.send_audio(&tone(5, 0.2)).await.unwrap();
+        let _ = session.stop_and_drain().await.unwrap();
+        let calls = calls.lock().unwrap();
+        assert!(
+            calls
+                .iter()
+                .any(|(_, prompt, _)| prompt.contains("Warp Scribe"))
+        );
+        session.close().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_final_engine_failure_surfaces_as_a_provider_error() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let test = TestProvider::new(true, Arc::clone(&calls));
+        let options = LiveOptions::default();
+        let mut session = test
+            .provider
+            .connect_live(&options, None, None)
+            .await
+            .unwrap();
+        wait_started(session.as_mut()).await;
+        session.send_audio(&tone(10, 0.2)).await.unwrap();
+        session.send_audio(&tone(6, 0.0)).await.unwrap();
+        let result = session.stop_and_drain().await;
+        assert!(matches!(result, Err(ProviderError::Local(_))), "{result:?}");
+        session.close().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn missing_model_fails_connect_with_a_clear_sentence_and_no_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let pin = ModelPin {
+            url: "http://127.0.0.1/model".to_string(),
+            file_name: "tiny.bin".to_string(),
+            size: 3,
+            sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".to_string(),
+        };
+        let loader: EngineLoader =
+            Arc::new(|_, _| Err("the loader must not run without a verified model".to_string()));
+        let provider = WhisperProvider::with_pin_and_loader(dir.path(), pin, loader);
+        let error = provider
+            .connect_live(&LiveOptions::default(), None, None)
+            .await
+            .err()
+            .expect("missing model is an error");
+        let message = error.to_string();
+        assert!(
+            message.contains("Whisper Medium model is not ready"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn batch_path_uses_final_beam_and_keyterms_without_a_key() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let dir = tempfile::tempdir().unwrap();
+        let payload = b"abc";
+        let pin = ModelPin {
+            url: "http://127.0.0.1/model".to_string(),
+            file_name: "tiny.bin".to_string(),
+            size: payload.len() as u64,
+            sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".to_string(),
+        };
+        std::fs::write(dir.path().join("tiny.bin"), payload).unwrap();
+        let engine_calls = Arc::clone(&calls);
+        let loader: EngineLoader = Arc::new(move |_, _| {
+            Ok(Box::new(ScriptedEngine {
+                calls: Arc::clone(&engine_calls),
+                fail: false,
+            }) as Box<dyn LocalEngine>)
+        });
+        let provider =
+            WhisperProvider::with_pin_and_loader(dir.path(), pin, loader).with_threads(2);
+        let wav = wav_bytes(&tone(5, 0.2));
+        let options = BatchOptions {
+            language: Some("tr".to_string()),
+            keyterms: vec!["GitHub".to_string()],
+            engine: crate::settings::Engine::Whisper,
+            ..BatchOptions::default()
+        };
+        let transcript = provider
+            .transcribe_batch("take.wav", &wav, None, &options)
+            .await
+            .unwrap();
+        assert_eq!(transcript.model, MODEL_ID);
+        assert!(transcript.text.starts_with("final "));
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls[0].0, FINAL_BEAM);
+        assert!(calls[0].1.contains("GitHub"));
+        assert_eq!(calls[0].2.as_deref(), Some("tr"));
+    }
+
+    fn wav_bytes(samples: &[i16]) -> Vec<u8> {
+        let data_len = (samples.len() * 2) as u32;
+        let mut bytes = Vec::with_capacity(44 + samples.len() * 2);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&16000u32.to_le_bytes());
+        bytes.extend_from_slice(&32000u32.to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_len.to_le_bytes());
+        for sample in samples {
+            bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        bytes
+    }
+}

@@ -1,0 +1,155 @@
+//! Settings shape and validation for the selectable dictation engine.
+
+use std::collections::BTreeMap;
+
+use warp_scribe_core::paths::Paths;
+use warp_scribe_core::session::SessionConfig;
+use warp_scribe_core::settings::{self, Engine, FIELDS, Settings};
+
+fn temp_settings() -> (tempfile::TempDir, Paths) {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::for_home(dir.path());
+    std::fs::create_dir_all(&paths.config_dir).unwrap();
+    (dir, paths)
+}
+
+#[test]
+fn defaults_are_cloud_with_no_local_retry_fallback() {
+    let settings = Settings::default();
+    assert_eq!(settings.engine, Engine::ElevenLabs);
+    assert!(!settings.fallback_to_local);
+    assert_eq!(settings.engine.as_str(), "elevenlabs");
+    assert_eq!(Engine::Whisper.as_str(), "whisper");
+    assert_eq!(settings.display_model(), settings.model);
+    assert!(FIELDS.contains(&"engine"));
+    assert!(FIELDS.contains(&"fallback_to_local"));
+    assert_eq!(FIELDS.len(), 28);
+}
+
+#[test]
+fn display_model_names_the_local_model_only_for_whisper() {
+    let local = Settings {
+        engine: Engine::Whisper,
+        ..Settings::default()
+    };
+    assert_eq!(local.display_model(), "whisper-medium");
+    let cloud = Settings {
+        model: "scribe_v2_realtime".to_string(),
+        ..Settings::default()
+    };
+    assert_eq!(cloud.display_model(), "scribe_v2_realtime");
+}
+
+#[test]
+fn settings_round_trip_engine_and_fallback_with_unknown_keys_preserved() {
+    let (_dir, paths) = temp_settings();
+    std::fs::write(
+        &paths.settings_file,
+        r#"{"schema_version":1,"engine":"elevenlabs","future_key":{"keep":true}}"#,
+    )
+    .unwrap();
+    let mut changes = BTreeMap::new();
+    changes.insert("engine".to_string(), "whisper".to_string());
+    changes.insert("fallback_to_local".to_string(), "true".to_string());
+    let updated = settings::apply_changes(&paths.settings_file, &changes).unwrap();
+    assert_eq!(updated.engine, Engine::Whisper);
+    assert!(updated.fallback_to_local);
+
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&paths.settings_file).unwrap()).unwrap();
+    assert_eq!(saved["schema_version"], 1);
+    assert_eq!(saved["engine"], "whisper");
+    assert_eq!(saved["fallback_to_local"], true);
+    assert_eq!(saved["future_key"]["keep"], true);
+
+    let (loaded, warnings) = Settings::load(&paths.settings_file).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(loaded.engine, Engine::Whisper);
+    assert!(loaded.fallback_to_local);
+}
+
+#[test]
+fn old_settings_without_engine_default_to_cloud() {
+    let (_dir, paths) = temp_settings();
+    std::fs::write(
+        &paths.settings_file,
+        r#"{"schema_version":1,"model":"scribe_v3_live"}"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&paths.settings_file, std::fs::Permissions::from_mode(0o600))
+            .unwrap();
+    }
+    let (loaded, warnings) = Settings::load(&paths.settings_file).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(loaded.engine, Engine::ElevenLabs);
+    assert!(!loaded.fallback_to_local);
+}
+
+#[test]
+fn invalid_engine_and_fallback_values_are_refused_without_writing() {
+    let (_dir, paths) = temp_settings();
+    Settings::default().save(&paths.settings_file).unwrap();
+    let before = std::fs::read(&paths.settings_file).unwrap();
+
+    for (key, value) in [
+        ("engine", "small"),
+        ("engine", "Whisper"),
+        ("engine", ""),
+        ("fallback_to_local", "yes"),
+        ("fallback_to_local", "1"),
+    ] {
+        let mut changes = BTreeMap::new();
+        changes.insert(key.to_string(), value.to_string());
+        let error = settings::apply_changes(&paths.settings_file, &changes).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains(key), "the refusal names {key}: {message}");
+        assert_eq!(
+            std::fs::read(&paths.settings_file).unwrap(),
+            before,
+            "a rejected edit leaves the file byte-identical"
+        );
+    }
+    assert_eq!(settings::validate_engine("whisper").unwrap(), "whisper");
+    assert_eq!(
+        settings::validate_engine(" elevenlabs ").unwrap(),
+        "elevenlabs"
+    );
+    assert!(settings::validate_engine("medium").is_err());
+}
+
+#[test]
+fn engine_switch_requires_a_whole_valid_document() {
+    let (_dir, paths) = temp_settings();
+    let mut changes = BTreeMap::new();
+    changes.insert("engine".to_string(), "whisper".to_string());
+    changes.insert("vad_silence_threshold_secs".to_string(), "99".to_string());
+    assert!(settings::apply_changes(&paths.settings_file, &changes).is_err());
+    assert!(
+        !paths.settings_file.exists(),
+        "nothing is written on a refused edit"
+    );
+}
+
+#[test]
+fn session_config_status_model_follows_the_engine_across_live_settings() {
+    let (_dir, paths) = temp_settings();
+    let cloud = Settings::default();
+    let mut config = SessionConfig::from_settings(&cloud, &paths);
+    assert_eq!(config.model, "scribe_v3_live");
+    let local = Settings {
+        engine: Engine::Whisper,
+        ..Settings::default()
+    };
+    config.apply_settings(&local);
+    assert_eq!(config.model, "whisper-medium");
+    let back = Settings {
+        engine: Engine::ElevenLabs,
+        model: "scribe_v2_realtime".to_string(),
+        ..Settings::default()
+    };
+    config.apply_settings(&back);
+    assert_eq!(config.model, "scribe_v2_realtime");
+}

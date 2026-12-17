@@ -23,6 +23,7 @@ use crate::paths::Paths;
 use crate::provider::{
     LiveOptions, ProviderError, RealtimeTranscript, TranscriptEvent, TranscriptionProvider,
 };
+use crate::settings::Engine;
 use crate::settings::Settings;
 
 pub use crate::audio::{WavAudio, WavError, WavFile, parse_wav, read_wav};
@@ -34,11 +35,13 @@ pub use crate::provider::{
 pub const USAGE: &str = "\
 Usage: warp-scribe-cli transcribe --file <wav> [--mode batch|realtime] [--json] [--events] [--pace realtime|none]
 
-Transcribe a 16 kHz mono 16-bit WAV with ElevenLabs Scribe. Standalone: no
-app or door is needed.
+Transcribe a 16 kHz mono 16-bit WAV with the selected dictation engine:
+ElevenLabs Scribe (cloud, needs an API key) or the local Whisper Medium model
+(no key, no network). Standalone: no app or door is needed.
 
   --file <wav>       the recording to transcribe (required)
-  --mode <mode>      batch (POST /v1/speech-to-text) or realtime (default)
+  --mode <mode>      batch or realtime (default); local realtime uses the
+                     live silence/preview gate over the WAV
   --json             print {text, segments, model, duration_s, error?}
   --events           print partial/committed events as they arrive;
                      goes to stderr when --json is set
@@ -208,6 +211,9 @@ pub struct RunResult {
 /// The model named in the result when the request cannot start: the batch
 /// model for batch mode, otherwise the configured realtime model.
 pub fn requested_model(options: &Options, settings: &Settings) -> String {
+    if settings.engine == Engine::Whisper {
+        return crate::whisper::MODEL_ID.to_string();
+    }
     match options.mode {
         Mode::Batch => BATCH_MODEL.to_string(),
         Mode::Realtime => settings.model.clone(),
@@ -247,13 +253,15 @@ pub async fn run(
     };
     let duration_s = wav.audio.duration_s();
 
-    let Some(key) = key else {
+    // The cloud path still reports a missing key before any provider/session
+    // (and before any realtime event); the local engine needs no key.
+    if settings.engine == Engine::ElevenLabs && key.is_none() {
         let message = format!(
             "no ElevenLabs API key; run `warp-scribe-cli config check`; store one in {} (0600) or set ELEVENLABS_API_KEY",
             paths.key_file.display()
         );
         return failure(model, duration_s, message);
-    };
+    }
 
     match options.mode {
         Mode::Batch => {
@@ -353,7 +361,7 @@ pub fn run_blocking(
 async fn transcribe_realtime(
     provider: &dyn TranscriptionProvider,
     options: &LiveOptions,
-    key: &ApiKey,
+    key: Option<&ApiKey>,
     audio: &crate::audio::WavAudio,
     pace: Pace,
     emit_events: bool,

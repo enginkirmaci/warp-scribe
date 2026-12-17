@@ -4,7 +4,10 @@ This page is the documentation coverage map and current implementation status
 for v0.1 Linux. It is deliberately explicit about what is implemented and
 verified now. The T39 parity audit and owner acceptance are recorded, and the
 T40 app release (`v0.1.42`) and suite pin are in place; the combined suite
-release dispatch remains a separate owner decision.
+release dispatch remains a separate owner decision. The local Whisper Medium
+dictation engine (`engine = "whisper"`) is implemented in the current
+checkout; it is **not** part of the published v0.1.42 Linux or 0.1.44 Windows
+artifacts, and no release or suite pin has been made for it yet.
 
 > **Final release snapshot:** app **0.1.42** (tag `v0.1.42`), the Linux v0.1
 > release. T01–T39 are complete and recorded in warp-suite's plan/task
@@ -20,12 +23,12 @@ release dispatch remains a separate owner decision.
 
 | Document / section | Covers | Primary implementation / evidence |
 |---|---|---|
-| [README](../README.md) | What Warp Scribe is, Linux-only status, requirements, install, key/onboarding, Right Alt snippet, injection modes, recovery, History view/search/paste/clear/usage, media/tones/notifications, Settings panes/onboarding summary, CLI summary, configuration summary, privacy summary, troubleshooting, development, licence | Plan + T01–T39 cards; `src/`, `crates/warp-scribe-core`, `addon/`, ADRs |
-| [Configuration](configuration.md) | Settings file, all 27 settings fields (+ `schema_version`)/defaults/ranges, FIELDS/panel lists, Settings UI panes/key verify-store flow/T06 inert labels, injection modes, key precedence, validation, data-file overview | `crates/warp-scribe-core/src/settings.rs`, `key.rs`, `paths.rs`, `inject.rs`, `src/ui/settings.rs`, `src/panel.rs` |
-| [CLI reference](cli.md) | GUI flags, all current CLI commands/flags/exit codes, status JSON, addon, doctor check ids (including `language`), verify-key, config/history/usage/copy-last/paste-last/media/transcribe, settings/retry-last/history clear | `src/bin/warp-scribe-cli.rs`, `core/src/{doctor,addon_install,transcribe,history,usage,media,inject}.rs`, `door.rs` |
-| [Privacy](privacy.md) | What leaves the machine (live, retry, transcribe, verify handshake), local paths/modes/retention, history/recovery, clipboard, notifications, key, addon/door trust, deletion | `paths.rs`, `history.rs`, `recovery.rs`, `media.rs`, `key.rs`, `addon_install.rs`, `notify.rs` |
-| [Troubleshooting](troubleshooting.md) | Doctor-first workflow, common failures and fixes, notifications/retry/fallback behaviour, logs/evidence, reset/repair | `doctor.rs`, `snippet.rs`, `autostart.rs`, `host.rs`, `addon_install.rs` |
-| [AGENTS](../AGENTS.md) | Architecture, MIT/provenance, two bins/headless core, host/asset boundaries, door/CLI, addon/focus token, no-Hyprland-IPC, tones/notifications, data paths, packaging, fake-only tests, commands | Repository rules and current code |
+| [README](../README.md) | What Warp Scribe is, engine selection and local Whisper Medium, status, requirements, install, key/onboarding, Right Alt snippet, injection modes, recovery, History view/search/paste/clear/usage, media/tones/notifications, Settings panes/onboarding summary, CLI summary, configuration summary, privacy summary, troubleshooting, development, licence | Plan + T01–T39 cards plus the local-engine checkout; `src/`, `crates/warp-scribe-core`, `addon/`, ADRs |
+| [Configuration](configuration.md) | Settings file, all 29 settings fields (+ `schema_version`)/defaults/ranges, FIELDS (28 editable)/panel lists, engine selection, local Whisper Medium engine/model/retry fallback, Settings UI panes/key verify-store flow/T06 inert labels, injection modes, key precedence, validation, data-file overview | `crates/warp-scribe-core/src/settings.rs`, `whisper/`, `key.rs`, `paths.rs`, `inject.rs`, `src/ui/settings.rs`, `src/panel.rs` |
+| [CLI reference](cli.md) | GUI flags, all current CLI commands/flags/exit codes, status JSON (`whisper-medium`), addon, doctor check ids (including `language`, `local_model`, `local_runtime`), verify-key, config/history/usage/copy-last/paste-last/media/transcribe (selected engine), settings (28 keys)/retry-last/history clear | `src/bin/warp-scribe-cli.rs`, `core/src/{doctor,addon_install,transcribe,history,usage,media,inject}.rs`, `core/src/whisper/`, `door.rs` |
+| [Privacy](privacy.md) | What leaves the machine (cloud live/retry/transcribe, explicit model download, verify handshake), local route no-audio guarantee, local paths/modes/retention including `models/`, history/recovery, clipboard, notifications, key, addon/door trust, deletion | `paths.rs`, `history.rs`, `recovery.rs`, `media.rs`, `key.rs`, `whisper/`, `addon_install.rs`, `notify.rs` |
+| [Troubleshooting](troubleshooting.md) | Doctor-first workflow, common failures and fixes (including local model/download/fallback/switch-back), notifications/retry/fallback behaviour, logs/evidence, reset/repair | `doctor.rs`, `whisper/`, `snippet.rs`, `autostart.rs`, `host.rs`, `addon_install.rs` |
+| [AGENTS](../AGENTS.md) | Architecture, MIT/provenance/third-party notices, two bins/headless core, host/asset boundaries, dictation engines/local Whisper Medium, door/CLI, addon/focus token, no-Hyprland-IPC, tones/notifications, data paths, packaging, fake-only tests, commands | Repository rules and current code |
 | [Addon README](../addon/README.md) | Addon build/test, payload layout, CMake requirements, CI job | `addon/`, ADR 0002 |
 | [ADRs](adr/0001-fcitx5-addon-load.md) | Addon load route (0001), focus token/API (0002), Right Alt snippet (0003), paste/focus Option A (0004), GPUI surfaces/lifecycle (0005), brand (0006) | Recorded gate decisions |
 | [Examples: Hyprland](../examples/hyprland/README.md) | Seed snippet, one load line, stub test | `examples/hyprland/warp-scribe.lua`, ADR 0003 |
@@ -52,6 +55,7 @@ owner-assisted desktop checks remaining where the task card records them;
 | One-time importer | T11 | **removed by owner decision (2026-12-16)** | No import code, paths, report, onboarding/diagnostics surfaces, CLI output or tests remain; there is no migration feature |
 | Capture + private spool | T12 | verified | `audio.rs`, `spool.rs`, `tests/audio_spool.rs` |
 | Scribe provider | T13 | verified with local servers; opt-in live smoke ignored | `provider/`, tests; no live API in automated tests |
+| Local Whisper Medium engine | current checkout | **implemented; no release/pin yet.** Selectable `engine` (`elevenlabs` default, `whisper`) and retry-only `fallback_to_local` (default off); pinned `ggml-medium-q8_0.bin` (823,369,779 bytes, SHA-256, `~/.warp/scribe/models/`) with explicit Settings/onboarding download (`.part`, size+SHA-256 verify, atomic rename) or manual placement; in-process whisper.cpp via whisper-rs, CPU-only, one worker, automatic thread budget (logical CPUs, capped at 16); fixed live gate (silence 0.6 s, 25 s segment, 5 s/8 s preview at beam 1, finals beam 5, temperature 0, no previous-text conditioning, keyterms + last 30 context words, no overlap); previews never enter the transcript; stop flushes only past the 0.5 s/speech gate; no key or dictation network traffic (only the explicit Hugging Face model download); `whisper-medium` in status/history; keyless local `transcribe --file` both modes; `retry-last`/failed-take retry use the selected engine or the verified local fallback; `doctor` adds `local_model`/`local_runtime` and treats a missing key as an OK info note; Settings/onboarding engine choice, conditional fields, model card and engine-aware Finish; overlay/status engine label | `settings.rs`, `paths.rs`, `provider/mod.rs`, `recovery.rs`, `session.rs`, `transcribe.rs`, `doctor.rs`, `whisper/`, `src/bin/warp-scribe-cli.rs`, `src/panel.rs`, `src/ui/{settings,onboarding}.rs`, `src/overlay.rs`, `src/core_link.rs`; tests `whisper_model.rs`, `whisper_provider.rs`, `whisper_settings.rs`, updated `doctor.rs`/`recovery.rs`/`provider_realtime.rs` and panel/UI probes. Not in the published v0.1.42/0.1.44 artifacts; release tag, suite pin and owner-assisted live model checks remain separate steps |
 | Production addon | T14 | verified build/tests | `addon/`, CTest, `scripts/build-addon`, `app.toml linux_extra_build` |
 | Addon client/install | T15 | verified with fakes + live owner check recorded | `fcitx.rs`, `addon_install.rs`, tests |
 | Input router | T16 | verified | `inject.rs`, `tests/inject.rs`, `paste_fallback.rs` tests |
@@ -129,6 +133,41 @@ behavioural choices remain part of the v0.1.42 release, not hidden by the docs:
    clear` rejects `--limit` and other unsupported flags (exit `2`, no
    count/clear) rather than silently ignoring them.
 
+The local Whisper Medium engine adds these documented boundaries (current
+checkout, no release yet):
+
+8. **One model only, explicit download, no model picker.** Only the pinned
+   `ggml-medium-q8_0.bin` (q8_0) is supported; there is no small/base/turbo
+   ladder, other quantization or file picker, and nothing downloads
+   automatically. The model is not bundled; the app binaries grow because
+   whisper.cpp is compiled in. Manual placement under
+   `~/.warp/scribe/models/` is the offline route; there is no CLI download
+   command. `doctor` reports the model state and never downloads it.
+9. **No streaming claim.** The local engine is not a streaming recognizer:
+   previews refresh every 5 s of audio over the last 8 s and final text
+   arrives at a segment boundary (0.6 s trailing silence or the 25 s limit).
+   Previews never enter the transcript. The local thresholds, beam sizes,
+   thread budget (logical CPUs, capped at 16), 25 s limit and 30-word context
+   are fixed, not settings.
+10. **Retry-only fallback; no mid-take or take-start switch.**
+    `fallback_to_local = true` is meaningful only while
+    `engine = "elevenlabs"` and only a failed take's retry may use the
+    verified local model. A missing/invalid model leaves retry on the cloud
+    path; a failed local retry leaves the WAV spooled with no automatic cloud
+    retry. Mid-take reconnect stays cloud; take-start cloud errors are not
+    recovered locally. There is no silent engine switch.
+11. **No separate local-only mode and no forced `tr`.** `engine = "whisper"`
+    is the local selection; it already avoids the cloud without a second
+    "local-only" toggle. `language` stays the user's setting, default `auto`
+    (Whisper detects); a fixed 2–3 letter code pins it and the MVP never forces
+    Turkish. `keyterms` act as Whisper prompt/hotwords.
+12. **No old-app import or migration (unchanged).** The local-engine work does
+    not read or import `~/.config/omarchy-scribe`, its key, history or
+    language file, and does not add any import surface. History still stores
+    text + metadata only (never audio paths), now recording the model name
+    `whisper-medium` for local takes and retries; the model file is a separate
+    `models/` artifact and no new telemetry was added.
+
 ## Verification trail for this final pass
 
 - Markdown links in this repository checked with the same relative-link rule
@@ -153,6 +192,21 @@ behavioural choices remain part of the v0.1.42 release, not hidden by the docs:
   (commit d11c5ca); GitHub dry-run runs 49659695296 and 49668531487 (`006cb29`)
   succeeded on main; the v0.1.42 release publishes from tag `v0.1.42` under the
   owner's T39/T40 approval.
+- Local-engine documentation pass (current checkout): the model path, pin URL,
+  size and SHA-256, `.part` download/verification flow, live constants, key
+  handling, retry fallback, 28 editable settings keys, `whisper-medium`
+  status/history model, `local_model`/`local_runtime` doctor checks, Settings
+  conditional fields, onboarding Finish/Skip conditions, overlay engine label
+  and `PanelServices` model seam were checked against `settings.rs`,
+  `paths.rs`, `provider/mod.rs`, `recovery.rs`, `session.rs`, `transcribe.rs`,
+  `doctor.rs`, `crates/warp-scribe-core/src/whisper/`,
+  `src/bin/warp-scribe-cli.rs`, `src/panel.rs`, `src/ui/settings.rs`,
+  `src/ui/onboarding.rs`, `src/overlay.rs` and `src/core_link.rs`. The
+  whisper.cpp (MIT, ggml authors) and whisper-rs (Unlicense) notices were added
+  to `NOTICE`. No Whisper model was downloaded, loaded or run as part of this
+  documentation pass; the separate manual engineering smoke and the remaining
+  owner-assisted live model/inference acceptance checks are recorded in
+  [evidence/whisper-local-smoke.md](evidence/whisper-local-smoke.md).
 - Import removal: `paths.rs` no longer resolves the old tree; `control::prepare`
   has no import step; there is no import module or tests/fixtures; the onboarding
   probes and settings Diagnostics probe assert that old files stay untouched

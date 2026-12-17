@@ -21,7 +21,7 @@ use warp_scribe::core_host::{
 };
 use warp_scribe::host::{Host, HostConfig, HostEnvironment, HostEvent, Launch, MainSection};
 use warp_scribe::overlay::OverlayPolicy;
-use warp_scribe::panel::{AddonInstallView, AddonStatusView, PanelServices};
+use warp_scribe::panel::{AddonInstallView, AddonStatusView, ModelStatusView, PanelServices};
 use warp_scribe::ui::window::MainWindow;
 use warp_scribe_core::doctor::{Check, Report};
 use warp_scribe_core::history::{Entry, History};
@@ -256,6 +256,10 @@ struct ServicesState {
     addon_status_calls: usize,
     addon_install_calls: usize,
     cli_path: Option<PathBuf>,
+    model_status: ModelStatusView,
+    model_status_calls: usize,
+    download_result: Result<ModelStatusView, String>,
+    download_calls: usize,
 }
 
 impl Default for FakeServices {
@@ -272,6 +276,13 @@ impl Default for FakeServices {
                 addon_status_calls: 0,
                 addon_install_calls: 0,
                 cli_path: None,
+                model_status: ModelStatusView::Missing,
+                model_status_calls: 0,
+                download_result: Ok(ModelStatusView::Ready {
+                    path: PathBuf::from("/scratch/models/ggml-medium-q8_0.bin"),
+                    size: 823_369_779,
+                }),
+                download_calls: 0,
             })),
         }
     }
@@ -309,6 +320,22 @@ impl FakeServices {
     pub fn set_cli_path(&self, path: PathBuf) {
         self.inner.lock().unwrap().cli_path = Some(path);
     }
+
+    pub fn set_model_status(&self, status: ModelStatusView) {
+        self.inner.lock().unwrap().model_status = status;
+    }
+
+    pub fn model_status_calls(&self) -> usize {
+        self.inner.lock().unwrap().model_status_calls
+    }
+
+    pub fn set_download_result(&self, result: Result<ModelStatusView, String>) {
+        self.inner.lock().unwrap().download_result = result;
+    }
+
+    pub fn download_calls(&self) -> usize {
+        self.inner.lock().unwrap().download_calls
+    }
 }
 
 impl PanelServices for FakeServices {
@@ -339,6 +366,41 @@ impl PanelServices for FakeServices {
             return path.clone();
         }
         warp_scribe::panel::default_cli_path(executable)
+    }
+
+    fn model_status(&self, _env: &Env) -> ModelStatusView {
+        let mut state = self.inner.lock().unwrap();
+        state.model_status_calls += 1;
+        state.model_status.clone()
+    }
+
+    fn download_model(&self, _env: &Env) -> Result<ModelStatusView, String> {
+        let mut state = self.inner.lock().unwrap();
+        state.download_calls += 1;
+        let result = state.download_result.clone();
+        if let Ok(status) = &result {
+            state.model_status = status.clone();
+        }
+        result
+    }
+}
+
+pub fn fake_model_ready() -> ModelStatusView {
+    ModelStatusView::Ready {
+        path: PathBuf::from("/scratch/models/ggml-medium-q8_0.bin"),
+        size: 823_369_779,
+    }
+}
+
+pub fn fake_model_missing() -> ModelStatusView {
+    ModelStatusView::Missing
+}
+
+pub fn fake_model_downloading(percent: u64) -> ModelStatusView {
+    let total = 823_369_779u64;
+    ModelStatusView::Downloading {
+        downloaded: total * percent / 100,
+        total,
     }
 }
 

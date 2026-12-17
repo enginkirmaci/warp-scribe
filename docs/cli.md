@@ -11,7 +11,10 @@ Warp Scribe ships two binaries from the same package:
 > **Documentation status:** current documentation for the v0.1.42 Linux
 > release. The CLI, doctor, History view/re-paste, Settings and onboarding
 > surfaces are all part of the release; T39 and T40 are recorded. See
-> [Status and coverage](parity.md).
+> [Status and coverage](parity.md). The local Whisper Medium engine
+> (`engine = "whisper"`, retry fallback, `whisper-medium` model string and the
+> doctor local checks) is implemented in the current checkout; it is not part
+> of the published v0.1.42 assets.
 
 ## Conventions
 
@@ -85,8 +88,8 @@ Unknown commands/flags exit 2.
 | `addon status` | `[--json]` | no | Read-only fcitx5 addon install/loader/loaded status. |
 | `addon install` | `[--dry-run] [--json]` | no | Install the payload and user-owned loader route. Idempotent; never restarts fcitx5 or writes system directories. |
 | `addon uninstall` | `[--json]` | no | Remove Warp Scribe's owned addon files and managed drop-in. |
-| `doctor` | `[--json] [--online]` | no | Read-only diagnostics with fixes; `--online` verifies the key with a realtime handshake and uploads no audio. |
-| `verify-key` | none | no | Verify the stored/environment key with a realtime handshake; prints `valid` or the reason; exits 0 only when valid; uploads no audio. |
+| `doctor` | `[--json] [--online]` | no | Read-only diagnostics with fixes; `--online` verifies the key with a realtime handshake and uploads no audio; with the local engine also reports `local_model` and `local_runtime`. |
+| `verify-key` | none | no | Verify the stored/environment cloud key with a realtime handshake; prints `valid` or the reason; exits 0 only when valid; uploads no audio. Remains a cloud check even when the local engine is selected. |
 | `config path` | none | no | Print the resolved new file paths (never the key value). |
 | `config check` | none | no | Parse settings, report warnings/key presence and source; never prints the key. |
 | `history` | `[--json] [--limit N]` | no | List history newest-first; default limit 20, `--limit 0` = all. |
@@ -97,10 +100,10 @@ Unknown commands/flags exit 2.
 | `paste-last` | `[--id <entry>]` | yes | Re-paste the newest or selected history entry through the running app: one token-verified insert, or one clipboard-copy fallback. |
 | `media` / `media status` | `[--json]` | no | Read-only view of players recorded in the passive MPRIS ticket. |
 | `media resume` | `[--json]` (ignored) | no | Give held players back and retire the ticket; works with the app stopped. |
-| `transcribe --file <wav>` | `[--mode batch\|realtime] [--json] [--events] [--pace realtime\|none]` | no | Transcribe a 16 kHz mono 16-bit WAV through Scribe (default realtime). |
+| `transcribe --file <wav>` | `[--mode batch\|realtime] [--json] [--events] [--pace realtime\|none]` | no | Transcribe a 16 kHz mono 16-bit WAV with the selected engine (default realtime): Scribe cloud or local Whisper Medium. |
 | `settings` / `settings get` | `[--json]` | yes | Read the full settings snapshot through the running app (path + values + key presence; never the key). |
-| `settings set <key> <value> ...` | `[--json]` | yes | Validate, write atomically and apply settings live through the running app. |
-| `retry-last` | none | yes | Ask the running app to batch-transcribe and deliver the newest failed recording once. |
+| `settings set <key> <value> ...` | `[--json]` | yes | Validate, write atomically and apply settings live through the running app (28 keys, including `engine` and `fallback_to_local`). |
+| `retry-last` | none | yes | Ask the running app to transcribe and deliver the newest failed recording once, using the app's engine and retry-fallback logic. |
 
 `start`, `stop`, `toggle` and `quit` accept no arguments (an extra argument is
 a usage error, exit 2). They are the hold/toggle verbs used by the Right Alt
@@ -130,7 +133,7 @@ spool: ...
 |---|---|
 | `phase` | `idle`, `connecting`, `recording`, `finalising` or `error`. |
 | `elapsed_ms`, `phase_elapsed_ms` | Milliseconds since the take started / since the current phase began. |
-| `model` | Model for the current/next take. |
+| `model` | Model for the current/next take. `whisper-medium` when the local engine is selected; otherwise the configured Scribe model. |
 | `last_error` | Last state/error sentence, if any; never a transcript or key. |
 | `last_transcript` | Last completed transcript (intentional status field). |
 | `spool` | Path of the take's WAV while recording or a failed take kept for retry; absent otherwise. |
@@ -193,7 +196,12 @@ with `ok`, `warn` or `fail`, and a hint for warnings/failures; any `fail` exits
 1, warnings do not. `--json` prints a pretty JSON array of
 `{ "id", "level", "message", "hint" }`; every check has a non-empty hint.
 `--online` runs the realtime key handshake (network, no audio); the key is
-redacted from every message/hint even if the server echoes it.
+redacted from every message/hint even if the server echoes it. With
+`engine = "whisper"`, two additional checks (`local_model`, `local_runtime`)
+are emitted and a missing key is reported as an OK info note for
+`key_present`; `--online` and `verify-key` remain cloud key checks, and doctor
+never downloads the local model. With the default `elevenlabs` engine the
+existing check ids and their behaviour are unchanged.
 
 The stable check ids emitted by the current code are:
 
@@ -202,9 +210,9 @@ The stable check ids emitted by the current code are:
 | `paths` | `HOME`/data folders resolve (fail if not). |
 | `config` | `settings.json` parses; warnings for clamped values or loose `0600` mode; fail on malformed data/newer schema. |
 | `language` | `language` is `auto` or a valid 2–3 letter code (warn if invalid); info line normally names the code. |
-| `key_present` | A key exists in `ELEVENLABS_API_KEY` or the key file; reports source without value. |
+| `key_present` | A key exists in `ELEVENLABS_API_KEY` or the key file; reports source without value. With the local engine and no key this is `ok` with an info note (the local engine needs no key). |
 | `key_permissions` | Key file is private (warn if group/other readable) or key comes from the environment. |
-| `key_online` | Skipped offline; with `--online` verifies the key via realtime handshake (no audio); fail names the reason. |
+| `key_online` | Skipped offline; with `--online` verifies the key via realtime handshake (no audio); fail names the reason. With no key it is reported as skipped. |
 | `bin_pw_record` | `pw-record` on PATH (fail if missing; capture needs PipeWire). |
 | `bin_pw_play` | `pw-play` on PATH (warn when `tones` is on; ok when tones are off). |
 | `bin_wl_copy` | `wl-copy` on PATH (fail unless `inject = live`, where missing is a warning because live never pastes). |
@@ -222,10 +230,18 @@ The stable check ids emitted by the current code are:
 | `autostart` | `start_at_login` matches the user autostart entry; warns on drift, never writes it. |
 | `spool` | Recordings count/bytes; warns above 50 MB or on read errors. |
 | `history` | History entry count/mode; warns on loose mode or corrupt file. |
+| `local_model` | `engine = "whisper"` only: the pinned `ggml-medium-q8_0.bin` under `~/.warp/scribe/models/`; `ok` when present, correctly sized and SHA-256 verified, `warn` while a `.part` download is in progress, `fail` when missing or invalid. Hints name the pinned size/SHA-256 and the Settings download; doctor never downloads it. |
+| `local_runtime` | `engine = "whisper"` only: CPU-only inference readiness, the CPU (best effort) and the automatic inference thread budget (logical CPUs, capped at 16); always `ok`. |
 
 `doctor --help` prints usage and exits 0; an unknown argument prints the error
 and usage and exits 2. If `HOME` is unset the report has only the `paths` fail
 and still prints valid JSON with `--json`.
+
+There is no CLI model-download command. The model is downloaded only by the
+explicit Settings → Dictation / onboarding action, or placed manually at
+`~/.warp/scribe/models/ggml-medium-q8_0.bin` (823,369,779 bytes, SHA-256
+`42a1ffcbe4167d224232443396968db4d02d4e8e87e213d3ee2e03095dea6502`);
+`doctor` reports its state read-only.
 
 ### `verify-key`
 
@@ -234,7 +250,9 @@ and still prints valid JSON with `--json`.
 `session_started` handshake with **no audio upload**. It prints `valid` to
 stdout and exits 0 when valid; a refusal reason is printed and exits 1; no key
 or a network/error case prints a sentence to stderr and exits 1. It writes
-nothing. Warnings about settings/key-file permissions go to stderr.
+nothing. Warnings about settings/key-file permissions go to stderr. It remains
+a cloud check when `engine = "whisper"`; the local engine needs no key, so a
+local-only user has no key to verify.
 
 ### `config path` / `config check`
 
@@ -367,15 +385,19 @@ without modifying it. `status` is the default action.
 
 ### `transcribe --file <wav> [--mode batch|realtime] [--json] [--events] [--pace realtime|none]`
 
-Standalone file transcription through the Scribe provider seam; never opens the
-microphone, starts the app or touches its door. It reads `settings.json` and
-the key like the app, printing warnings to stderr.
+Standalone file transcription through the engine-aware provider seam; never
+opens the microphone, starts the app or touches its door. It reads
+`settings.json` and the key like the app (the local engine needs no key),
+printing warnings to stderr.
 
 - `--file <wav>` (required; accepts `--file <path>` or `--file=<path>`): a
   16 kHz mono 16-bit WAV; invalid/missing WAV is a failure (exit 1, with JSON
   still parseable when `--json` is set).
-- `--mode batch|realtime` (default `realtime`): batch posts the original WAV
-  to Scribe batch; realtime streams 100 ms PCM16 chunks.
+- `--mode batch|realtime` (default `realtime`): for Scribe, batch posts the
+  original WAV to Scribe batch and realtime streams 100 ms PCM16 chunks; for
+  the local engine, batch transcribes the whole WAV once with the final beam
+  and realtime runs the live silence/preview gate over the WAV (previews are
+  `partial:` events, finals are `committed:`).
 - `--pace realtime|none` (default `realtime`): realtime pacing or send as fast
   as possible (realtime mode).
 - `--events`: prints `partial:`/`committed:`/`error:` event lines as they
@@ -383,7 +405,9 @@ the key like the app, printing warnings to stderr.
 - `--json`: prints one compact JSON object `{text, segments, model, duration_s,
   error?}` (the `Transcription` serde shape) even for setup failures where
   possible. Without `--json`, success prints the text; failures print the error
-  to stderr and exit 1. Usage errors exit 2. This is a paid network request.
+  to stderr and exit 1. Usage errors exit 2. With `engine = "elevenlabs"` this
+  is a paid network request; with `engine = "whisper"` it uses the local model
+  and makes no network call (the model must already be present and verified).
 
 ### `settings [--json]` / `settings get [--json]` / `settings set <key> <value> ... [--json]`
 
@@ -393,13 +417,15 @@ key/value changes through the door. Missing app prints `Warp Scribe is not
 running` (exit 1); invalid subcommand/odd or empty key/value pairs/extra
 arguments exit 2.
 
-- Snapshot JSON (`--json`) is one compact object with the flattened 27 settings
+- Snapshot JSON (`--json`) is one compact object with the flattened 29 settings
   fields (`window_box` included) plus `path` and `key_present`; the key value is
-  never present. Human output lists `config: <path>`, every field (lists as
+  never present. Human output lists `config: <path>`, `engine`, `fallback_to_local`,
+  every field (lists as
   comma-separated or `none`, `window_box` as `x=… y=… w=… h=…` or `none`), and
   `key: present|missing`. `--json` may appear anywhere in the arguments.
-- `settings set <key> <value> [<key> <value> ...]`: keys are the 26 editable
-  fields listed in [Configuration](configuration.md#keys) (`model`, `language`,
+- `settings set <key> <value> [<key> <value> ...]`: keys are the 28 editable
+  fields listed in [Configuration](configuration.md#keys) (`engine`,
+  `fallback_to_local`, `model`, `language`,
   `commit`, `vad_silence_threshold_secs`, `keyterms`,
   `filter_background_audio`, `multilang_mode`, `secondary_languages`,
   `keepalive_interval_ms`, `reconnect_context`, `inject`, `live_preedit`,
@@ -407,23 +433,32 @@ arguments exit 2.
   `show_popup`, `tones`, `pause_media`, `max_session_secs`, `history`,
   `history_retention_days`, `history_retention_entries`, `start_at_login`,
   `close_to_tray`, `reduce_motion`). `keyterms`/`secondary_languages` are
-  comma-separated lists. Validation, atomic write and live apply happen in the
+  comma-separated lists; `engine` is `elevenlabs` or `whisper` and
+  `fallback_to_local` is `true` or `false`. Validation, atomic write and live apply happen in the
   core; a rejected value leaves the running config and file untouched (exit 1
   with the core's sentence on stderr). `osd`, `keep_audio` and `key_file` are
   not settings. During a take only `keyterms` is accepted (forwarded live);
-  other changes are refused with `stop the current dictation before changing
-  settings`. A successful `set` prints the updated snapshot on stdout and the
+  other changes, including `engine` and `fallback_to_local`, are refused with
+  `stop the current dictation before changing
+  settings`. An idle engine change applies to the next take. A successful `set` prints the updated snapshot on stdout and the
   door note (`saved and applied`, or `saved and applied to the running take`)
   to stderr prefixed with `warp-scribe-cli: `.
 
 ### `retry-last`
 
 App-required; no flags besides `--help`; extra arguments exit 2. It asks the
-running app (door `RetryLast`) to batch-transcribe the newest failed WAV once,
+running app (door `RetryLast`) to transcribe the newest failed WAV once through
+the app's current engine and retry-fallback logic: Scribe batch for
+`engine = "elevenlabs"` normally, or the verified local model when the local
+engine is selected or `fallback_to_local` applies to this failed-take retry,
 write the empty `0600` `<take>.txt` metadata marker, deliver at most once,
 record the recovered text in history when history is enabled (once, with
-source `retry-last`; usage reflects the stored entries), and delete the WAV on
-success. It never prints transcript text. On success it
+source `retry-last`; usage reflects the stored entries; model
+`whisper-medium` for a local retry), and delete the WAV on success. It never
+prints transcript text. If the local model is missing or invalid while
+`engine = "elevenlabs"`, retry keeps its cloud behaviour; if a local retry
+fails, the WAV stays spooled and no automatic cloud retry is attempted. On
+success it
 prints the controller's safe summary to stdout and exits 0, for example
 `No failed recording to retry.`, the no-speech message, or
 `Retried <file>: insertion was unavailable, so the text is on the clipboard and
@@ -436,7 +471,11 @@ exits 1; with no running app it prints `Warp Scribe is not running` and exits 1.
 
 v0.1.42 is the v0.1 Linux release: the T33/T34 CLI, T25 History view/re-paste,
 T30–T31 Settings panes and T32 onboarding (with the T39 parity audit and T40
-release/suite pin) are complete. See [Status and coverage](parity.md).
+release/suite pin) are complete. The local Whisper Medium engine's CLI surface
+(`engine`/`fallback_to_local`, `whisper-medium` status model, local doctor
+checks, keyless local `transcribe`, and engine/fallback-aware `retry-last`) is
+implemented in the current checkout, not in the published v0.1.42 assets. See
+[Status and coverage](parity.md).
 
 ## App-required vs standalone behaviour
 

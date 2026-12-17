@@ -39,7 +39,7 @@ use crate::provider::{self, KeyCheck, LiveOptions, ProviderError, TranscriptionP
 use crate::recovery;
 #[cfg(not(windows))]
 use crate::settings::InjectMode;
-use crate::settings::Settings;
+use crate::settings::{Engine, Settings};
 #[cfg(not(windows))]
 use crate::snippet;
 
@@ -87,6 +87,10 @@ pub mod ids {
     pub const RECOVERY: &str = "recovery";
     pub const SPOOL: &str = "spool";
     pub const HISTORY: &str = "history";
+    /// Local Whisper Medium model file state for `engine = whisper`.
+    pub const LOCAL_MODEL: &str = "local_model";
+    /// Local Whisper engine CPU/thread readiness for `engine = whisper`.
+    pub const LOCAL_RUNTIME: &str = "local_runtime";
     /// Windows: native WASAPI capture availability/privacy note.
     pub const WASAPI_CAPTURE: &str = "wasapi_capture";
     /// Windows: foreground input hook and non-injectable target safety note.
@@ -381,10 +385,14 @@ async fn check_paths(paths: &Paths, env: &Env, options: &Options, deps: &DoctorD
     let mut checks = vec![
         config_check(paths, &config_warnings, config_error.as_deref()),
         language_check(&settings),
-        key_present_check(paths, &loaded),
+        key_present_check(paths, &loaded, settings.engine),
         key_permissions_check(&loaded),
         key_online_check(options, &settings, &loaded, deps.provider).await,
     ];
+    if settings.engine == Engine::Whisper {
+        checks.push(local_model_check(paths));
+        checks.push(local_runtime_check());
+    }
 
     #[cfg(not(windows))]
     {
@@ -509,18 +517,108 @@ fn language_check(settings: &Settings) -> Check {
     }
 }
 
-fn key_present_check(paths: &Paths, loaded: &LoadedKey) -> Check {
+fn key_present_check(paths: &Paths, loaded: &LoadedKey, engine: Engine) -> Check {
     match (&loaded.key, loaded.source_line()) {
         (Some(_), Some(source)) => Check::ok(
             ids::KEY_PRESENT,
             format!("API key present ({source})"),
             "the key value is never printed; rotate it in the ElevenLabs dashboard if it leaked",
         ),
+        _ if engine == Engine::Whisper => Check::ok(
+            ids::KEY_PRESENT,
+            "no ElevenLabs API key found; the local Whisper engine does not need one",
+            "local dictation never calls the cloud; add a key only if you switch the engine back to ElevenLabs",
+        ),
         _ => Check::fail(
             ids::KEY_PRESENT,
             "no ElevenLabs API key found",
             missing_key_hint(paths),
         ),
+    }
+}
+
+/// The local engine's pinned model check: presence, size and checksum.
+fn local_model_check(paths: &Paths) -> Check {
+    use crate::whisper::{MODEL_FILE, MODEL_SHA256, MODEL_SIZE, ModelState, model_state};
+
+    let model_dir = paths.models_dir.display().to_string();
+    match model_state(&paths.models_dir) {
+        ModelState::Ready { path, size } => Check::ok(
+            ids::LOCAL_MODEL,
+            format!(
+                "Whisper Medium model ready ({} bytes, SHA-256 verified; {})",
+                size,
+                path.display()
+            ),
+            "local dictation runs in-process on the CPU and never sends audio to the network",
+        ),
+        ModelState::Missing => Check::fail(
+            ids::LOCAL_MODEL,
+            format!("Whisper Medium model not found in {model_dir}"),
+            format!(
+                "download it in Warp Scribe Settings → Dictation, or place {MODEL_FILE} ({MODEL_SIZE} bytes, SHA-256 {MODEL_SHA256}) in {model_dir}; doctor never downloads it"
+            ),
+        ),
+        ModelState::Downloading { downloaded, total } => Check::warn(
+            ids::LOCAL_MODEL,
+            format!(
+                "Whisper Medium model download is in progress ({} of {} bytes)",
+                downloaded, total
+            ),
+            format!(
+                "wait for the download in Warp Scribe Settings → Dictation to finish; the pinned file is {MODEL_FILE} ({MODEL_SIZE} bytes)"
+            ),
+        ),
+        ModelState::Invalid { path, reason } => Check::fail(
+            ids::LOCAL_MODEL,
+            format!(
+                "Whisper Medium model file {} is not the pinned model: {}",
+                path.display(),
+                clean(&reason, MAX_DETAIL)
+            ),
+            format!(
+                "download it again in Warp Scribe Settings → Dictation; the pinned {MODEL_FILE} is {MODEL_SIZE} bytes with SHA-256 {MODEL_SHA256}"
+            ),
+        ),
+    }
+}
+
+/// The local engine's automatic CPU/thread readiness.
+fn local_runtime_check() -> Check {
+    let cpus = std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(0);
+    let threads = crate::whisper::thread_budget();
+    let cpu = cpu_model_name();
+    let message = match cpu {
+        Some(name) => format!(
+            "local Whisper engine: CPU-only inference on {name}; {threads} worker thread(s) of {cpus} logical CPU(s)"
+        ),
+        None => format!(
+            "local Whisper engine: CPU-only inference; {threads} worker thread(s) of {cpus} logical CPU(s)"
+        ),
+    };
+    Check::ok(
+        ids::LOCAL_RUNTIME,
+        message,
+        "the thread budget is automatic (capped at 16) and not a setting; previews use beam 1 and finals beam 5 with temperature 0",
+    )
+}
+
+/// Best-effort CPU model name for the local runtime check (Linux /proc).
+fn cpu_model_name() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let info = fs::read_to_string("/proc/cpuinfo").ok()?;
+        info.lines().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            (key.trim() == "model name" && !value.trim().is_empty())
+                .then(|| value.trim().to_string())
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
     }
 }
 
@@ -653,7 +751,7 @@ async fn key_online_check(
         );
     };
     let live_options = LiveOptions::from_settings(settings);
-    match provider.verify_key(&live_options, key).await {
+    match provider.verify_key(&live_options, Some(key)).await {
         Ok(verified) => Check::ok(
             ids::KEY_ONLINE,
             format!(
@@ -715,6 +813,10 @@ fn online_failure_hint(error: &ProviderError) -> String {
         }
         ProviderError::Url(_) | ProviderError::Protocol(_) => {
             "choose a supported model/language in settings and retry; if it persists this is a Warp Scribe bug"
+                .to_string()
+        }
+        ProviderError::Local(_) => {
+            "the local Whisper engine could not run; download the model in Settings and retry"
                 .to_string()
         }
     }
@@ -1871,7 +1973,7 @@ async fn verify_with_provider(
     provider: &dyn TranscriptionProvider,
 ) -> KeyCheck {
     let secret = key.expose().to_string();
-    match provider.verify_key(options, key).await {
+    match provider.verify_key(options, Some(key)).await {
         Ok(verified) => KeyCheck::Valid {
             model: verified.model,
         },

@@ -24,6 +24,9 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
@@ -33,6 +36,7 @@ use gpui::{
 use gpui_kit::component::input::{InputEvent, InputState};
 use warp_scribe_core::doctor::Report;
 use warp_scribe_core::key;
+use warp_scribe_core::settings::Engine;
 use warp_scribe_core::snippet::WriteOutcome;
 #[cfg(not(windows))]
 use warp_scribe_core::snippet::{self, HYPRLAND_LOAD_LINE};
@@ -41,15 +45,26 @@ use warpui_kit_core::settings as kit;
 use warpui_kit_core::{field, scroll, shell};
 
 use super::settings::{DoctorUi, doctor_summary, render_doctor_checks, spawn_polled};
-use super::widgets::keyboard_button;
+use super::widgets::{keyboard_button, keyboard_segmented};
 use super::window::MainWindow;
-use crate::host::Host;
+use crate::host::{Host, MainSection};
 #[cfg(not(windows))]
 use crate::panel::AddonInstallView;
 #[cfg(windows)]
 use crate::panel::PlatformReadinessView;
-use crate::panel::{AddonStatusView, KeyJobOutcome, run_key_job};
+use crate::panel::{AddonStatusView, KeyJobOutcome, ModelStatusView, run_key_job};
 use crate::theme;
+
+/// Engine choice labels on the overview card, matching Settings and the app's
+/// English UI.
+const ENGINE_CLOUD_LABEL: &str = "Cloud (ElevenLabs)";
+const ENGINE_LOCAL_LABEL: &str = "Local (Whisper Medium)";
+
+/// Local-engine privacy and cost disclosure. Dictation audio never leaves the
+/// machine; the pinned model download is the only network action, and only the
+/// user starts it.
+const LOCAL_PRIVACY_COST: &str = "Local dictation: audio stays on this device and is never sent to the network for dictation; no API key is needed; no cloud credits are used. The only network action is the explicit model download from Hugging Face of the pinned whisper.cpp ggml-medium-q8_0.bin; dictation itself stays offline.";
+const LOCAL_PRIVACY_STORAGE: &str = "History stores text and metadata locally and never audio paths. Successful and empty takes delete their temporary WAV; failed takes stay in a private local spool for retry. Warp Scribe keeps its own history and recordings.";
 
 /// Addon setup state: read-only status, install progress and safe sentences.
 #[derive(Default)]
@@ -74,6 +89,16 @@ pub struct SnippetUi {
     pub generated: bool,
 }
 
+/// Local Whisper Medium model state: the last status read, download progress
+/// polling and a safe error sentence.
+#[derive(Default)]
+pub struct ModelUi {
+    pub status: Option<ModelStatusView>,
+    pub checking: bool,
+    pub downloading: bool,
+    pub error: Option<String>,
+}
+
 /// Windows-only setup state: best-effort native platform/capture readiness.
 #[cfg(windows)]
 #[derive(Default)]
@@ -92,6 +117,9 @@ pub struct OnboardingUi {
     pub load_started: bool,
     pub loading: bool,
     pub load_error: Option<String>,
+    pub engine: Engine,
+    pub engine_pending: Option<Engine>,
+    pub page_shown: bool,
     pub key_present: bool,
     pub key_source: Option<String>,
     pub key_warnings: Vec<String>,
@@ -100,6 +128,7 @@ pub struct OnboardingUi {
     pub key_error: Option<String>,
     pub key_notice: Option<String>,
     pub key_clear_pending: bool,
+    pub model: ModelUi,
     pub addon: AddonUi,
     pub snippet: SnippetUi,
     #[cfg(windows)]
@@ -118,6 +147,7 @@ struct KeyInfo {
 
 struct OnboardingLoad {
     key: KeyInfo,
+    model: ModelStatusView,
     #[cfg(not(windows))]
     addon: Result<AddonStatusView, String>,
     doctor: Report,
@@ -127,11 +157,21 @@ struct OnboardingLoad {
     readiness: PlatformReadinessView,
 }
 
+/// Shared slots between the blocking model download, the progress poller and
+/// the foreground timer that folds both into onboarding state.
+#[derive(Default)]
+struct ModelDownloadShared {
+    result: Mutex<Option<Result<ModelStatusView, String>>>,
+    progress: Mutex<Option<ModelStatusView>>,
+    stop: AtomicBool,
+}
+
 /// The host data OnboardingUi needs at construction.
 pub struct OnboardingSeed {
     key_present: bool,
     key_source: Option<String>,
     key_warnings: Vec<String>,
+    engine: Engine,
 }
 
 impl OnboardingSeed {
@@ -153,6 +193,7 @@ impl OnboardingSeed {
             key_present,
             key_source,
             key_warnings,
+            engine: host.settings().engine,
         }
     }
 }
@@ -163,6 +204,7 @@ impl OnboardingUi {
             key_present,
             key_source,
             key_warnings,
+            engine,
         } = seed;
         let key_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -173,6 +215,8 @@ impl OnboardingUi {
         for key in [
             "key_verify_save",
             "key_verify_current",
+            "engine",
+            "model_download",
             "addon_check",
             "addon_install",
             "snippet_generate",
@@ -192,6 +236,9 @@ impl OnboardingUi {
             load_started: false,
             loading: false,
             load_error: None,
+            engine,
+            engine_pending: None,
+            page_shown: false,
             key_present,
             key_source,
             key_warnings,
@@ -200,6 +247,7 @@ impl OnboardingUi {
             key_error: None,
             key_notice: None,
             key_clear_pending: false,
+            model: ModelUi::default(),
             addon: AddonUi::default(),
             snippet: SnippetUi::default(),
             #[cfg(windows)]
@@ -255,6 +303,26 @@ impl MainWindow {
             }
         })
         .detach();
+        self.onboarding_ui.page_shown = self.host.read(cx).section() == MainSection::Onboarding;
+        let host = self.host.clone();
+        cx.observe(&host, |this, host, cx| {
+            let (section, engine, error) = {
+                let host = host.read(cx);
+                (
+                    host.section(),
+                    host.settings().engine,
+                    host.settings_error().map(str::to_string),
+                )
+            };
+            if section != MainSection::Onboarding {
+                this.onboarding_ui.page_shown = false;
+                return;
+            }
+            let entered = !this.onboarding_ui.page_shown;
+            this.onboarding_ui.page_shown = true;
+            this.onboarding_reconcile_engine(engine, error.as_deref(), entered, cx);
+        })
+        .detach();
     }
 
     fn onboarding_clear_pending_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -264,6 +332,216 @@ impl MainWindow {
                 .update(cx, |state, cx| state.set_value("", window, cx));
             self.onboarding_ui.key_clear_pending = false;
         }
+    }
+
+    /// Keep the engine choice in step with the host settings without letting a
+    /// still-queued write flip the optimistic selection back to the old value.
+    /// A rejected write (the host reports a settings error) restores the
+    /// authoritative engine instead.
+    fn onboarding_reconcile_engine(
+        &mut self,
+        host_engine: Engine,
+        host_error: Option<&str>,
+        entered: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let previous = self.onboarding_ui.engine;
+        let mut refresh_model = false;
+        if entered {
+            self.onboarding_ui.engine_pending = None;
+            self.onboarding_ui.engine = host_engine;
+            self.onboarding_ui.action_error = None;
+            if host_engine == Engine::Whisper {
+                refresh_model = true;
+            }
+        } else if self.onboarding_ui.engine == host_engine {
+            self.onboarding_ui.engine_pending = None;
+        } else if self.onboarding_ui.engine_pending.is_some() {
+            if host_error.is_some() {
+                self.onboarding_ui.engine = host_engine;
+                self.onboarding_ui.engine_pending = None;
+                self.onboarding_ui.action_error = None;
+                if host_engine == Engine::Whisper {
+                    refresh_model = true;
+                }
+            }
+        } else {
+            self.onboarding_ui.engine = host_engine;
+            self.onboarding_ui.action_error = None;
+            if host_engine == Engine::Whisper {
+                refresh_model = true;
+            }
+        }
+        if self.onboarding_ui.engine != previous && self.onboarding_ui.engine == Engine::Whisper {
+            refresh_model = true;
+        }
+        // Before the one-time load starts, `ensure_onboarding_loaded` already
+        // fetches the model status with the rest of the setup data.
+        if refresh_model && self.onboarding_ui.load_started {
+            self.onboarding_refresh_model_status(cx);
+        }
+    }
+
+    fn onboarding_select_engine(&mut self, engine: Engine, cx: &mut Context<Self>) {
+        if self.onboarding_ui.engine == engine {
+            return;
+        }
+        self.onboarding_ui.engine = engine;
+        self.onboarding_ui.engine_pending = Some(engine);
+        self.onboarding_ui.action_error = None;
+        self.host.update(cx, |host, _| {
+            host.apply_settings(BTreeMap::from([(
+                "engine".to_string(),
+                engine.as_str().to_string(),
+            )]));
+        });
+        if engine == Engine::Whisper {
+            self.onboarding_refresh_model_status(cx);
+        }
+        cx.notify();
+    }
+
+    fn onboarding_model_ready(&self) -> bool {
+        self.onboarding_ui
+            .model
+            .status
+            .as_ref()
+            .is_some_and(ModelStatusView::is_ready)
+    }
+
+    fn onboarding_refresh_model_status(&mut self, cx: &mut Context<Self>) {
+        if self.onboarding_ui.model.checking || self.onboarding_ui.model.downloading {
+            return;
+        }
+        let Some(environment) = self.host.read(cx).environment().cloned() else {
+            self.onboarding_ui.model.error =
+                Some("The app's data folder is unavailable in this host.".to_string());
+            cx.notify();
+            return;
+        };
+        let services = self.host.read(cx).panel_services();
+        self.onboarding_ui.model.checking = true;
+        cx.notify();
+        spawn_polled(
+            cx,
+            move || services.model_status(&environment.env),
+            |this, status, cx| {
+                this.onboarding_ui.model.checking = false;
+                if !this.onboarding_ui.model.downloading {
+                    if status.is_ready() {
+                        this.onboarding_ui.model.error = None;
+                    }
+                    this.onboarding_ui.model.status = Some(status);
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    /// Explicit, user-started model download. The blocking download runs on
+    /// the background executor while a second background task polls status
+    /// (the `.part` progress) every 200 ms; a foreground timer folds both into
+    /// the card so the GPUI foreground thread never blocks.
+    fn onboarding_start_model_download(&mut self, cx: &mut Context<Self>) {
+        if self.onboarding_ui.model.downloading {
+            return;
+        }
+        let Some(environment) = self.host.read(cx).environment().cloned() else {
+            self.onboarding_ui.model.error =
+                Some("The app's data folder is unavailable in this host.".to_string());
+            cx.notify();
+            return;
+        };
+        let services = self.host.read(cx).panel_services();
+        self.onboarding_ui.model.downloading = true;
+        self.onboarding_ui.model.error = None;
+        cx.notify();
+
+        let shared = Arc::new(ModelDownloadShared::default());
+        let executor = cx.background_executor().clone();
+        {
+            let shared = Arc::clone(&shared);
+            let services = Arc::clone(&services);
+            let env = environment.env.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    let result = services.download_model(&env);
+                    *shared
+                        .result
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(result);
+                    shared.stop.store(true, Ordering::Relaxed);
+                })
+                .detach();
+        }
+        {
+            let shared = Arc::clone(&shared);
+            let services = Arc::clone(&services);
+            let env = environment.env.clone();
+            let executor = executor.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    while !shared.stop.load(Ordering::Relaxed) {
+                        let status = services.model_status(&env);
+                        if shared.stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        *shared
+                            .progress
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(status);
+                        executor.timer(Duration::from_millis(200)).await;
+                    }
+                })
+                .detach();
+        }
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(60))
+                    .await;
+                let result = shared
+                    .result
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
+                let progress = shared
+                    .progress
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
+                if result.is_none() && progress.is_none() {
+                    continue;
+                }
+                let finished = result.is_some();
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(result) = result {
+                        this.onboarding_ui.model.downloading = false;
+                        match result {
+                            Ok(status) => {
+                                this.onboarding_ui.model.status = Some(status);
+                                this.onboarding_ui.model.error = None;
+                            }
+                            Err(error) => {
+                                this.onboarding_ui.model.error = Some(error);
+                            }
+                        }
+                    } else if let Some(status) = progress
+                        && this.onboarding_ui.model.downloading
+                    {
+                        if status.is_ready() {
+                            this.onboarding_ui.model.error = None;
+                        }
+                        this.onboarding_ui.model.status = Some(status);
+                    }
+                    cx.notify();
+                });
+                if finished {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn ensure_onboarding_loaded(&mut self, cx: &mut Context<Self>) {
@@ -279,6 +557,7 @@ impl MainWindow {
         };
         let services = self.host.read(cx).panel_services();
         self.onboarding_ui.loading = true;
+        self.onboarding_ui.model.checking = true;
         cx.notify();
         spawn_polled(
             cx,
@@ -291,6 +570,7 @@ impl MainWindow {
                 };
                 drop(loaded_key);
                 let doctor = services.doctor(&environment.env);
+                let model = services.model_status(&environment.env);
                 #[cfg(not(windows))]
                 {
                     let addon = services.addon_status(&environment.env);
@@ -306,6 +586,7 @@ impl MainWindow {
                         .map_err(|error| error.to_string());
                     OnboardingLoad {
                         key,
+                        model,
                         addon,
                         doctor,
                         snippet,
@@ -316,6 +597,7 @@ impl MainWindow {
                     let readiness = services.platform_readiness(&environment.env);
                     OnboardingLoad {
                         key,
+                        model,
                         doctor,
                         readiness,
                     }
@@ -325,6 +607,13 @@ impl MainWindow {
                 this.onboarding_ui.loading = false;
                 this.onboarding_ui.loaded = true;
                 this.onboarding_ui.load_error = None;
+                this.onboarding_ui.model.checking = false;
+                if !this.onboarding_ui.model.downloading {
+                    if load.model.is_ready() {
+                        this.onboarding_ui.model.error = None;
+                    }
+                    this.onboarding_ui.model.status = Some(load.model);
+                }
                 this.onboarding_ui.key_present = load.key.present;
                 this.onboarding_ui.key_source = load.key.source.clone();
                 this.onboarding_ui.key_warnings = load.key.warnings;
@@ -424,7 +713,7 @@ impl MainWindow {
     }
 
     fn onboarding_start_verify_save_key(&mut self, cx: &mut Context<Self>) {
-        if self.onboarding_ui.key_busy {
+        if self.onboarding_ui.engine != Engine::ElevenLabs || self.onboarding_ui.key_busy {
             return;
         }
         let candidate = self
@@ -469,7 +758,7 @@ impl MainWindow {
     }
 
     fn onboarding_start_verify_current_key(&mut self, cx: &mut Context<Self>) {
-        if self.onboarding_ui.key_busy {
+        if self.onboarding_ui.engine != Engine::ElevenLabs || self.onboarding_ui.key_busy {
             return;
         }
         let Some(environment) = self.host.read(cx).environment().cloned() else {
@@ -697,7 +986,12 @@ impl MainWindow {
             .status
             .as_ref()
             .is_some_and(|status| status.loaded || status.restart_needed);
-        self.onboarding_ui.key_present && addon_ready && self.onboarding_ui.snippet.generated
+        let engine_ready = if self.onboarding_ui.engine == Engine::Whisper {
+            self.onboarding_model_ready()
+        } else {
+            self.onboarding_ui.key_present
+        };
+        engine_ready && addon_ready && self.onboarding_ui.snippet.generated
     }
 
     #[cfg(windows)]
@@ -708,7 +1002,12 @@ impl MainWindow {
             .readiness
             .as_ref()
             .is_some_and(|readiness| readiness.ready);
-        windows_setup_ready(self.onboarding_ui.key_present, platform_ready)
+        windows_setup_ready(
+            self.onboarding_ui.engine,
+            self.onboarding_ui.key_present,
+            self.onboarding_model_ready(),
+            platform_ready,
+        )
     }
 
     #[cfg(not(windows))]
@@ -720,7 +1019,11 @@ impl MainWindow {
             .as_ref()
             .is_some_and(|status| status.loaded || status.restart_needed);
         let mut missing = Vec::new();
-        if !self.onboarding_ui.key_present {
+        if self.onboarding_ui.engine == Engine::Whisper {
+            if !self.onboarding_model_ready() {
+                missing.push("the Whisper Medium model");
+            }
+        } else if !self.onboarding_ui.key_present {
             missing.push("an API key");
         }
         if !addon_ready {
@@ -740,7 +1043,12 @@ impl MainWindow {
             .readiness
             .as_ref()
             .is_some_and(|readiness| readiness.ready);
-        windows_missing_setup_items(self.onboarding_ui.key_present, platform_ready)
+        windows_missing_setup_items(
+            self.onboarding_ui.engine,
+            self.onboarding_ui.key_present,
+            self.onboarding_model_ready(),
+            platform_ready,
+        )
     }
 
     fn onboarding_finish(&mut self, cx: &mut Context<Self>) {
@@ -822,20 +1130,45 @@ const WINDOWS_FOCUS_HELP: &str = "Warp Scribe runs as a standard desktop app. El
 const WINDOWS_READY_TEXT: &str =
     "Setup ready: your API key is present and native Windows input and capture support is ready.";
 #[cfg(windows)]
+const WINDOWS_READY_TEXT_LOCAL: &str = "Setup ready: the Whisper Medium model is ready and native Windows input and capture support is ready.";
+#[cfg(windows)]
 const WINDOWS_SKIP_HINT: &str = "Skipping leaves setup not complete; History keeps a Continue setup link, and you can reopen setup from Settings. Finishing records setup as complete; it never blocks the tray or quit.";
 
-/// The Windows Finish gate: only the key and native platform readiness count.
-/// Addon state, service restarts and generated shortcut files never appear.
+/// The Windows Finish gate: cloud requires the key, local requires the
+/// Whisper Medium model, and both require native platform readiness. Addon
+/// state, service restarts and generated shortcut files never appear.
 #[cfg(windows)]
-fn windows_setup_ready(key_present: bool, platform_ready: bool) -> bool {
-    key_present && platform_ready
+fn windows_setup_ready(
+    engine: Engine,
+    key_present: bool,
+    model_ready: bool,
+    platform_ready: bool,
+) -> bool {
+    match engine {
+        Engine::ElevenLabs => key_present && platform_ready,
+        Engine::Whisper => model_ready && platform_ready,
+    }
 }
 
 #[cfg(windows)]
-fn windows_missing_setup_items(key_present: bool, platform_ready: bool) -> Vec<&'static str> {
+fn windows_missing_setup_items(
+    engine: Engine,
+    key_present: bool,
+    model_ready: bool,
+    platform_ready: bool,
+) -> Vec<&'static str> {
     let mut missing = Vec::new();
-    if !key_present {
-        missing.push("an API key");
+    match engine {
+        Engine::ElevenLabs => {
+            if !key_present {
+                missing.push("an API key");
+            }
+        }
+        Engine::Whisper => {
+            if !model_ready {
+                missing.push("the Whisper Medium model");
+            }
+        }
     }
     if !platform_ready {
         missing.push("Windows input and capture support");
@@ -913,12 +1246,157 @@ impl MainWindow {
         text
     }
 
+    fn onboarding_engine_selector(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let engine = self.onboarding_ui.engine;
+        let choices = vec![
+            kit::Choice::new(
+                "elevenlabs",
+                ENGINE_CLOUD_LABEL,
+                engine == Engine::ElevenLabs,
+            ),
+            kit::Choice::new("whisper", ENGINE_LOCAL_LABEL, engine == Engine::Whisper),
+        ];
+        let keys = vec!["elevenlabs", "whisper"];
+        let focus = self
+            .onboarding_ui
+            .focus
+            .get("engine")
+            .cloned()
+            .unwrap_or_else(|| cx.focus_handle());
+        let entity = cx.entity();
+        keyboard_segmented(
+            "onboarding-engine",
+            choices,
+            keys,
+            &focus,
+            move |picked, _window, cx| {
+                let engine = if picked == "whisper" {
+                    Engine::Whisper
+                } else {
+                    Engine::ElevenLabs
+                };
+                entity.update(cx, |this, cx| {
+                    this.onboarding_select_engine(engine, cx);
+                });
+            },
+        )
+    }
+
+    fn onboarding_engine_control(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let selector = self.onboarding_engine_selector(cx);
+        div()
+            .debug_selector(|| "onboarding-engine".into())
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .w_full()
+            .min_w_0()
+            .child(
+                div()
+                    .text_size(px(theme::font_meta()))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::text())
+                    .child("Dictation engine"),
+            )
+            .child(selector)
+            .into_any_element()
+    }
+
+    fn onboarding_model_card(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let status = self.onboarding_ui.model.status.clone();
+        let error = self.onboarding_ui.model.error.clone();
+        let checking = self.onboarding_ui.model.checking;
+        let downloading = self.onboarding_ui.model.downloading;
+        let ready = self.onboarding_model_ready();
+        let invalid = matches!(status, Some(ModelStatusView::Invalid { .. }));
+        let retry = error.is_some() || invalid;
+        // Only the UI's own download job disables the action. A `Downloading`
+        // status with no job running can be a stale `.part` left by a crashed
+        // download, so the button stays enabled to restart it.
+        let busy = downloading;
+        let status_text = match &status {
+            Some(status) => status.summary_line(),
+            None if checking || downloading => {
+                "Checking the Whisper Medium model status…".to_string()
+            }
+            None => "Whisper Medium model status is not available yet.".to_string(),
+        };
+        let status_ink = if ready {
+            palette::SUCCESS_BRIGHT
+        } else if invalid || error.is_some() {
+            palette::DANGER
+        } else {
+            theme::text()
+        };
+        let download = self.onboarding_action_button(
+            "onboarding-model-download",
+            if downloading {
+                "Downloading…"
+            } else if retry {
+                "Retry download"
+            } else {
+                "Download"
+            },
+            warpui_kit_core::controls::BtnKind::Primary(theme::on_accent()),
+            !busy,
+            "model_download",
+            cx,
+            |this, cx| this.onboarding_start_model_download(cx),
+        );
+        let mut model_card = card("onboarding-model-card", "Whisper Medium model")
+            .child(
+                div()
+                    .whitespace_normal()
+                    .text_size(px(theme::font_meta()))
+                    .text_color(theme::text_dim())
+                    .child("Local dictation uses the pinned whisper.cpp ggml-medium-q8_0.bin model (~0.8 GB). Download it explicitly here; Warp Scribe never downloads it automatically. You can also place the same verified file under ~/.warp/scribe/models/ yourself."),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "onboarding-model-status".into())
+                    .whitespace_normal()
+                    .text_size(px(theme::font_body()))
+                    .text_color(status_ink)
+                    .child(status_text),
+            );
+        if downloading {
+            model_card = model_card.child(
+                div()
+                    .debug_selector(|| "onboarding-model-progress".into())
+                    .whitespace_normal()
+                    .text_size(px(theme::font_meta()))
+                    .text_color(theme::text_dim())
+                    .child("Downloading; progress is read from the partial .part file. Dictation stays offline and the model is never downloaded automatically."),
+            );
+        }
+        if let Some(error) = error {
+            model_card = model_card.child(message_line(
+                "onboarding-model-error".into(),
+                error,
+                palette::DANGER,
+            ));
+        }
+        model_card = model_card.child(div().flex().flex_row().child(download));
+        model_card.into_any_element()
+    }
+
     pub(super) fn render_onboarding_page(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.onboarding_clear_pending_input(window, cx);
+        let (host_engine, host_error) = {
+            let host = self.host.read(cx);
+            (
+                host.settings().engine,
+                host.settings_error().map(str::to_string),
+            )
+        };
+        let entered = !self.onboarding_ui.page_shown;
+        self.onboarding_ui.page_shown = true;
+        self.onboarding_reconcile_engine(host_engine, host_error.as_deref(), entered, cx);
         self.ensure_onboarding_loaded(cx);
         #[cfg(windows)]
         {
@@ -938,6 +1416,7 @@ impl MainWindow {
     ) -> AnyElement {
         let ready = self.onboarding_ready();
         let missing = self.onboarding_missing_items();
+        let local = self.onboarding_ui.engine == Engine::Whisper;
         let addon_restart_needed = self
             .onboarding_ui
             .addon
@@ -950,8 +1429,13 @@ impl MainWindow {
             "onboarding-not-ready"
         };
         let ready_text = if ready {
-            "Setup ready: the key, the fcitx5 addon and the Right Alt snippet file are in place."
-                .to_string()
+            if local {
+                "Setup ready: the Whisper Medium model, the fcitx5 addon and the Right Alt snippet file are in place."
+                    .to_string()
+            } else {
+                "Setup ready: the key, the fcitx5 addon and the Right Alt snippet file are in place."
+                    .to_string()
+            }
         } else {
             format!("Not ready yet: still needed {}.", missing.join(", "))
         };
@@ -1018,7 +1502,11 @@ impl MainWindow {
                             .text_size(px(theme::font_body()))
                             .text_color(theme::text_dim())
                             .whitespace_normal()
-                            .child("A short guided first run: disclosure, key, fcitx5 addon, Right Alt keybinding, diagnostics and autostart. You can skip and come back from History or Settings."),
+                            .child(if local {
+                                "A short guided first run: disclosure, dictation engine, fcitx5 addon, Right Alt keybinding, diagnostics and autostart. You can skip and come back from History or Settings."
+                            } else {
+                                "A short guided first run: disclosure, key, fcitx5 addon, Right Alt keybinding, diagnostics and autostart. You can skip and come back from History or Settings."
+                            }),
                     ),
             )
             .child(
@@ -1042,7 +1530,9 @@ impl MainWindow {
 
         // 1. Welcome, cost and privacy disclosure.
         content = content.child(
-            card("onboarding-welcome", "Welcome to Warp Scribe").child(
+            card("onboarding-welcome", "Welcome to Warp Scribe")
+                .child(self.onboarding_engine_control(cx))
+                .child(
                 div()
                     .debug_selector(|| "onboarding-privacy-disclosure".into())
                     .flex()
@@ -1054,14 +1544,25 @@ impl MainWindow {
                             .whitespace_normal()
                             .text_size(px(theme::font_body()))
                             .text_color(theme::text())
-                            .child("Warp Scribe turns speech into text at your cursor using ElevenLabs Scribe. While you dictate, your microphone audio is sent to ElevenLabs for transcription and may count against your ElevenLabs plan or credits; review your ElevenLabs usage and pricing before relying on it."),
+                            .when(local, |paragraph| {
+                                paragraph.debug_selector(|| "onboarding-local-privacy".into())
+                            })
+                            .child(if local {
+                                LOCAL_PRIVACY_COST
+                            } else {
+                                "Warp Scribe turns speech into text at your cursor using ElevenLabs Scribe. While you dictate, your microphone audio is sent to ElevenLabs for transcription and may count against your ElevenLabs plan or credits; review your ElevenLabs usage and pricing before relying on it."
+                            }),
                     )
                     .child(
                         div()
                             .whitespace_normal()
                             .text_size(px(theme::font_body()))
                             .text_color(theme::text_dim())
-                            .child("Verifying an API key uses the realtime session_started handshake with no audio upload. History stores text and metadata locally and never audio paths. Successful and empty takes delete their temporary WAV; failed takes stay in a private local spool for retry. Warp Scribe keeps its own history and recordings."),
+                            .child(if local {
+                                LOCAL_PRIVACY_STORAGE
+                            } else {
+                                "Verifying an API key uses the realtime session_started handshake with no audio upload. History stores text and metadata locally and never audio paths. Successful and empty takes delete their temporary WAV; failed takes stay in a private local spool for retry. Warp Scribe keeps its own history and recordings."
+                            }),
                     )
                     .child(
                         div()
@@ -1073,42 +1574,43 @@ impl MainWindow {
             ),
         );
 
-        // 2. API key.
-        let key_status = self.onboarding_key_status_text();
-        let key_busy = self.onboarding_ui.key_busy;
-        let key_present = self.onboarding_ui.key_present;
-        let key_input = self.onboarding_ui.key_input.clone();
-        let key_error = self.onboarding_ui.key_error.clone();
-        let key_notice = self.onboarding_ui.key_notice.clone();
-        let key_verified = self.onboarding_ui.key_verified.clone();
-        let key_warnings = self.onboarding_ui.key_warnings.clone();
-        let verify_save = self.onboarding_action_button(
-            "onboarding-key-verify-save",
-            if key_busy {
-                "Verifying…"
-            } else {
-                "Verify & save"
-            },
-            warpui_kit_core::controls::BtnKind::Primary(theme::on_accent()),
-            !key_busy,
-            "key_verify_save",
-            cx,
-            |this, cx| this.onboarding_start_verify_save_key(cx),
-        );
-        let verify_current = self.onboarding_action_button(
-            "onboarding-key-verify-current",
-            if key_busy {
-                "Verifying…"
-            } else {
-                "Verify current key"
-            },
-            warpui_kit_core::controls::BtnKind::Chip,
-            key_present && !key_busy,
-            "key_verify_current",
-            cx,
-            |this, cx| this.onboarding_start_verify_current_key(cx),
-        );
-        let mut key_card = card("onboarding-key", "API key")
+        // 2. API key (cloud only) or the local model card.
+        if !local {
+            let key_status = self.onboarding_key_status_text();
+            let key_busy = self.onboarding_ui.key_busy;
+            let key_present = self.onboarding_ui.key_present;
+            let key_input = self.onboarding_ui.key_input.clone();
+            let key_error = self.onboarding_ui.key_error.clone();
+            let key_notice = self.onboarding_ui.key_notice.clone();
+            let key_verified = self.onboarding_ui.key_verified.clone();
+            let key_warnings = self.onboarding_ui.key_warnings.clone();
+            let verify_save = self.onboarding_action_button(
+                "onboarding-key-verify-save",
+                if key_busy {
+                    "Verifying…"
+                } else {
+                    "Verify & save"
+                },
+                warpui_kit_core::controls::BtnKind::Primary(theme::on_accent()),
+                !key_busy,
+                "key_verify_save",
+                cx,
+                |this, cx| this.onboarding_start_verify_save_key(cx),
+            );
+            let verify_current = self.onboarding_action_button(
+                "onboarding-key-verify-current",
+                if key_busy {
+                    "Verifying…"
+                } else {
+                    "Verify current key"
+                },
+                warpui_kit_core::controls::BtnKind::Chip,
+                key_present && !key_busy,
+                "key_verify_current",
+                cx,
+                |this, cx| this.onboarding_start_verify_current_key(cx),
+            );
+            let mut key_card = card("onboarding-key", "API key")
             .child(
                 div()
                     .debug_selector(|| "onboarding-key-status".into())
@@ -1145,34 +1647,38 @@ impl MainWindow {
                     .child(verify_save),
             )
             .child(div().flex().flex_row().child(verify_current));
-        if let Some(error) = key_error {
-            key_card = key_card.child(message_line(
-                "onboarding-key-error".into(),
-                error,
-                palette::DANGER,
-            ));
+            if let Some(error) = key_error {
+                key_card = key_card.child(message_line(
+                    "onboarding-key-error".into(),
+                    error,
+                    palette::DANGER,
+                ));
+            }
+            if let Some(notice) = key_notice {
+                key_card = key_card.child(message_line(
+                    "onboarding-key-notice".into(),
+                    notice,
+                    palette::SUCCESS_BRIGHT,
+                ));
+            } else if key_verified.is_some() {
+                key_card = key_card.child(message_line(
+                    "onboarding-key-verified".into(),
+                    "The key has been verified.".to_string(),
+                    theme::text_dim(),
+                ));
+            }
+            if !key_warnings.is_empty() {
+                key_card = key_card.child(message_line(
+                    "onboarding-key-warnings".into(),
+                    key_warnings.join(" "),
+                    palette::WARN,
+                ));
+            }
+            content = content.child(key_card);
+        } else {
+            let model_card = self.onboarding_model_card(cx);
+            content = content.child(model_card);
         }
-        if let Some(notice) = key_notice {
-            key_card = key_card.child(message_line(
-                "onboarding-key-notice".into(),
-                notice,
-                palette::SUCCESS_BRIGHT,
-            ));
-        } else if key_verified.is_some() {
-            key_card = key_card.child(message_line(
-                "onboarding-key-verified".into(),
-                "The key has been verified.".to_string(),
-                theme::text_dim(),
-            ));
-        }
-        if !key_warnings.is_empty() {
-            key_card = key_card.child(message_line(
-                "onboarding-key-warnings".into(),
-                key_warnings.join(" "),
-                palette::WARN,
-            ));
-        }
-        content = content.child(key_card);
 
         // 3. fcitx5 addon status and install.
         let addon_checking = self.onboarding_ui.addon.checking;
@@ -1650,13 +2156,18 @@ impl MainWindow {
     ) -> AnyElement {
         let ready = self.onboarding_ready();
         let missing = self.onboarding_missing_items();
+        let local = self.onboarding_ui.engine == Engine::Whisper;
         let ready_selector = if ready {
             "onboarding-ready"
         } else {
             "onboarding-not-ready"
         };
         let ready_text = if ready {
-            WINDOWS_READY_TEXT.to_string()
+            if local {
+                WINDOWS_READY_TEXT_LOCAL.to_string()
+            } else {
+                WINDOWS_READY_TEXT.to_string()
+            }
         } else {
             format!("Not ready yet: still needed {}.", missing.join(", "))
         };
@@ -1697,7 +2208,11 @@ impl MainWindow {
                             .whitespace_normal()
                             .text_size(px(theme::font_body()))
                             .text_color(theme::text_dim())
-                            .child(WINDOWS_INTRO),
+                            .child(if local {
+                                "A short guided first run for Windows: privacy and cost, dictation engine, microphone and capture readiness, Right Alt dictation, diagnostics and startup. You can skip and come back from Settings."
+                            } else {
+                                WINDOWS_INTRO
+                            }),
                     ),
             )
             .child(
@@ -1721,134 +2236,152 @@ impl MainWindow {
 
         // 1. Welcome, cost and privacy disclosure.
         content = content.child(
-            card("onboarding-welcome", "Welcome to Warp Scribe").child(
-                div()
-                    .debug_selector(|| "onboarding-privacy-disclosure".into())
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .whitespace_normal()
-                            .text_size(px(theme::font_body()))
-                            .text_color(theme::text())
-                            .child(WINDOWS_PRIVACY_COST),
-                    )
-                    .child(
-                        div()
-                            .whitespace_normal()
-                            .text_size(px(theme::font_body()))
-                            .text_color(theme::text_dim())
-                            .child(WINDOWS_PRIVACY_LOCAL),
-                    )
-                    .child(
-                        div()
-                            .debug_selector(|| "onboarding-windows-platform-note".into())
-                            .whitespace_normal()
-                            .text_size(px(theme::font_body()))
-                            .text_color(theme::text_dim())
-                            .child(WINDOWS_PLATFORM_NOTE),
-                    ),
-            ),
+            card("onboarding-welcome", "Welcome to Warp Scribe")
+                .child(self.onboarding_engine_control(cx))
+                .child(
+                    div()
+                        .debug_selector(|| "onboarding-privacy-disclosure".into())
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .whitespace_normal()
+                                .text_size(px(theme::font_body()))
+                                .text_color(theme::text())
+                                .when(local, |paragraph| {
+                                    paragraph.debug_selector(|| "onboarding-local-privacy".into())
+                                })
+                                .child(if local {
+                                    LOCAL_PRIVACY_COST
+                                } else {
+                                    WINDOWS_PRIVACY_COST
+                                }),
+                        )
+                        .child(
+                            div()
+                                .whitespace_normal()
+                                .text_size(px(theme::font_body()))
+                                .text_color(theme::text_dim())
+                                .child(if local {
+                                    LOCAL_PRIVACY_STORAGE
+                                } else {
+                                    WINDOWS_PRIVACY_LOCAL
+                                }),
+                        )
+                        .child(
+                            div()
+                                .debug_selector(|| "onboarding-windows-platform-note".into())
+                                .whitespace_normal()
+                                .text_size(px(theme::font_body()))
+                                .text_color(theme::text_dim())
+                                .child(WINDOWS_PLATFORM_NOTE),
+                        ),
+                ),
         );
 
-        // 2. API key.
-        let key_status = self.onboarding_key_status_text();
-        let key_busy = self.onboarding_ui.key_busy;
-        let key_present = self.onboarding_ui.key_present;
-        let key_input = self.onboarding_ui.key_input.clone();
-        let key_error = self.onboarding_ui.key_error.clone();
-        let key_notice = self.onboarding_ui.key_notice.clone();
-        let key_verified = self.onboarding_ui.key_verified.clone();
-        let key_warnings = self.onboarding_ui.key_warnings.clone();
-        let verify_save = self.onboarding_action_button(
-            "onboarding-key-verify-save",
-            if key_busy {
-                "Verifying…"
-            } else {
-                "Verify & save"
-            },
-            warpui_kit_core::controls::BtnKind::Primary(theme::on_accent()),
-            !key_busy,
-            "key_verify_save",
-            cx,
-            |this, cx| this.onboarding_start_verify_save_key(cx),
-        );
-        let verify_current = self.onboarding_action_button(
-            "onboarding-key-verify-current",
-            if key_busy {
-                "Verifying…"
-            } else {
-                "Verify current key"
-            },
-            warpui_kit_core::controls::BtnKind::Chip,
-            key_present && !key_busy,
-            "key_verify_current",
-            cx,
-            |this, cx| this.onboarding_start_verify_current_key(cx),
-        );
-        let mut key_card = card("onboarding-key", "API key")
-            .child(
-                div()
-                    .debug_selector(|| "onboarding-key-status".into())
-                    .whitespace_normal()
-                    .text_size(px(theme::font_body()))
-                    .text_color(theme::text())
-                    .child(key_status),
-            )
-            .child(
-                div()
-                    .debug_selector(|| "onboarding-key-storage-note".into())
-                    .whitespace_normal()
-                    .text_size(px(theme::font_meta()))
-                    .text_color(theme::text_dim())
-                    .child(WINDOWS_KEY_HELP),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .min_w_0()
-                    .child(div().flex_1().min_w_0().child(field::text(
-                        "onboarding-field-api_key",
-                        &key_input,
-                        window,
-                        cx,
-                    )))
-                    .child(verify_save),
-            )
-            .child(div().flex().flex_row().child(verify_current));
-        if let Some(error) = key_error {
-            key_card = key_card.child(message_line(
-                "onboarding-key-error".into(),
-                error,
-                palette::DANGER,
-            ));
+        // 2. API key (cloud only) or the local model card.
+        if !local {
+            let key_status = self.onboarding_key_status_text();
+            let key_busy = self.onboarding_ui.key_busy;
+            let key_present = self.onboarding_ui.key_present;
+            let key_input = self.onboarding_ui.key_input.clone();
+            let key_error = self.onboarding_ui.key_error.clone();
+            let key_notice = self.onboarding_ui.key_notice.clone();
+            let key_verified = self.onboarding_ui.key_verified.clone();
+            let key_warnings = self.onboarding_ui.key_warnings.clone();
+            let verify_save = self.onboarding_action_button(
+                "onboarding-key-verify-save",
+                if key_busy {
+                    "Verifying…"
+                } else {
+                    "Verify & save"
+                },
+                warpui_kit_core::controls::BtnKind::Primary(theme::on_accent()),
+                !key_busy,
+                "key_verify_save",
+                cx,
+                |this, cx| this.onboarding_start_verify_save_key(cx),
+            );
+            let verify_current = self.onboarding_action_button(
+                "onboarding-key-verify-current",
+                if key_busy {
+                    "Verifying…"
+                } else {
+                    "Verify current key"
+                },
+                warpui_kit_core::controls::BtnKind::Chip,
+                key_present && !key_busy,
+                "key_verify_current",
+                cx,
+                |this, cx| this.onboarding_start_verify_current_key(cx),
+            );
+            let mut key_card = card("onboarding-key", "API key")
+                .child(
+                    div()
+                        .debug_selector(|| "onboarding-key-status".into())
+                        .whitespace_normal()
+                        .text_size(px(theme::font_body()))
+                        .text_color(theme::text())
+                        .child(key_status),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "onboarding-key-storage-note".into())
+                        .whitespace_normal()
+                        .text_size(px(theme::font_meta()))
+                        .text_color(theme::text_dim())
+                        .child(WINDOWS_KEY_HELP),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .min_w_0()
+                        .child(div().flex_1().min_w_0().child(field::text(
+                            "onboarding-field-api_key",
+                            &key_input,
+                            window,
+                            cx,
+                        )))
+                        .child(verify_save),
+                )
+                .child(div().flex().flex_row().child(verify_current));
+            if let Some(error) = key_error {
+                key_card = key_card.child(message_line(
+                    "onboarding-key-error".into(),
+                    error,
+                    palette::DANGER,
+                ));
+            }
+            if let Some(notice) = key_notice {
+                key_card = key_card.child(message_line(
+                    "onboarding-key-notice".into(),
+                    notice,
+                    palette::SUCCESS_BRIGHT,
+                ));
+            } else if key_verified.is_some() {
+                key_card = key_card.child(message_line(
+                    "onboarding-key-verified".into(),
+                    "The key has been verified.".to_string(),
+                    theme::text_dim(),
+                ));
+            }
+            if !key_warnings.is_empty() {
+                key_card = key_card.child(message_line(
+                    "onboarding-key-warnings".into(),
+                    key_warnings.join(" "),
+                    palette::WARN,
+                ));
+            }
+            content = content.child(key_card);
+        } else {
+            let model_card = self.onboarding_model_card(cx);
+            content = content.child(model_card);
         }
-        if let Some(notice) = key_notice {
-            key_card = key_card.child(message_line(
-                "onboarding-key-notice".into(),
-                notice,
-                palette::SUCCESS_BRIGHT,
-            ));
-        } else if key_verified.is_some() {
-            key_card = key_card.child(message_line(
-                "onboarding-key-verified".into(),
-                "The key has been verified.".to_string(),
-                theme::text_dim(),
-            ));
-        }
-        if !key_warnings.is_empty() {
-            key_card = key_card.child(message_line(
-                "onboarding-key-warnings".into(),
-                key_warnings.join(" "),
-                palette::WARN,
-            ));
-        }
-        content = content.child(key_card);
 
         // 3. Microphone and native capture readiness (guidance, never a
         // hardware gate on Finish).
@@ -2169,7 +2702,7 @@ impl MainWindow {
 impl MainWindow {
     #[doc(hidden)]
     pub fn onboarding_field_focus(&self, key: &str, cx: &App) -> Option<FocusHandle> {
-        if key == "api_key" {
+        if key == "api_key" && self.onboarding_ui.engine == Engine::ElevenLabs {
             Some(self.onboarding_ui.key_input.read(cx).focus_handle(cx))
         } else {
             None
@@ -2178,7 +2711,7 @@ impl MainWindow {
 
     #[doc(hidden)]
     pub fn onboarding_field_value(&self, key: &str, cx: &App) -> Option<String> {
-        if key == "api_key" {
+        if key == "api_key" && self.onboarding_ui.engine == Engine::ElevenLabs {
             Some(self.onboarding_ui.key_input.read(cx).value().to_string())
         } else {
             None
@@ -2187,7 +2720,32 @@ impl MainWindow {
 
     #[doc(hidden)]
     pub fn onboarding_action_focus(&self, key: &str) -> Option<FocusHandle> {
+        if self.onboarding_ui.engine == Engine::Whisper
+            && matches!(key, "key_verify_save" | "key_verify_current")
+        {
+            return None;
+        }
         self.onboarding_ui.focus.get(key).cloned()
+    }
+
+    #[doc(hidden)]
+    pub fn onboarding_engine(&self) -> Engine {
+        self.onboarding_ui.engine
+    }
+
+    /// `(status, error, downloading)` for the local Whisper Medium model card.
+    #[doc(hidden)]
+    pub fn onboarding_model_state(&self) -> (Option<ModelStatusView>, Option<String>, bool) {
+        (
+            self.onboarding_ui.model.status.clone(),
+            self.onboarding_ui.model.error.clone(),
+            self.onboarding_ui.model.downloading,
+        )
+    }
+
+    #[doc(hidden)]
+    pub fn onboarding_model_status(&self) -> Option<ModelStatusView> {
+        self.onboarding_ui.model.status.clone()
     }
 
     #[doc(hidden)]
@@ -2274,21 +2832,35 @@ mod tests {
 
     #[test]
     fn windows_finish_requires_only_the_key_and_platform_readiness() {
-        assert!(windows_setup_ready(true, true));
-        assert!(!windows_setup_ready(false, true));
-        assert!(!windows_setup_ready(true, false));
-        assert!(!windows_setup_ready(false, false));
+        assert!(windows_setup_ready(Engine::ElevenLabs, true, false, true));
+        assert!(!windows_setup_ready(Engine::ElevenLabs, false, true, true));
+        assert!(!windows_setup_ready(Engine::ElevenLabs, true, false, false));
+        assert!(!windows_setup_ready(Engine::Whisper, true, false, true));
+        assert!(windows_setup_ready(Engine::Whisper, false, true, true));
+        assert!(!windows_setup_ready(Engine::Whisper, false, true, false));
 
-        assert!(windows_missing_setup_items(true, true).is_empty());
-        assert_eq!(windows_missing_setup_items(false, true), vec!["an API key"]);
+        assert!(windows_missing_setup_items(Engine::ElevenLabs, true, false, true).is_empty());
         assert_eq!(
-            windows_missing_setup_items(true, false),
+            windows_missing_setup_items(Engine::ElevenLabs, false, true, true),
+            vec!["an API key"]
+        );
+        assert_eq!(
+            windows_missing_setup_items(Engine::ElevenLabs, true, false, false),
             vec!["Windows input and capture support"]
         );
         assert_eq!(
-            windows_missing_setup_items(false, false),
+            windows_missing_setup_items(Engine::ElevenLabs, false, true, false),
             vec!["an API key", "Windows input and capture support"]
         );
+        assert_eq!(
+            windows_missing_setup_items(Engine::Whisper, false, false, true),
+            vec!["the Whisper Medium model"]
+        );
+        assert_eq!(
+            windows_missing_setup_items(Engine::Whisper, true, true, false),
+            vec!["Windows input and capture support"]
+        );
+        assert!(windows_missing_setup_items(Engine::Whisper, false, true, true).is_empty());
     }
 
     #[test]
@@ -2306,6 +2878,9 @@ mod tests {
             WINDOWS_PREEDIT_HELP,
             WINDOWS_FOCUS_HELP,
             WINDOWS_READY_TEXT,
+            WINDOWS_READY_TEXT_LOCAL,
+            LOCAL_PRIVACY_COST,
+            LOCAL_PRIVACY_STORAGE,
             WINDOWS_SKIP_HINT,
         ]
         .join("\n")

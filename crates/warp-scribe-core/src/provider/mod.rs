@@ -24,7 +24,8 @@ use std::time::Duration;
 use thiserror::Error;
 
 use crate::key::ApiKey;
-use crate::settings::Settings;
+use crate::paths::Paths;
+use crate::settings::{Engine, Settings};
 
 pub use crate::audio::{WavAudio, WavError, WavFile, parse_wav, read_wav};
 pub use scribe::{
@@ -45,6 +46,8 @@ pub const RECONNECT_CONTEXT_CHARS: usize = 50;
 /// from the old desktop language file.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LiveOptions {
+    pub engine: Engine,
+    pub fallback_to_local: bool,
     pub model: String,
     pub language: Option<String>,
     pub secondary_languages: Vec<String>,
@@ -59,6 +62,8 @@ pub struct LiveOptions {
 impl Default for LiveOptions {
     fn default() -> Self {
         Self {
+            engine: Engine::ElevenLabs,
+            fallback_to_local: false,
             model: "scribe_v3_live".to_string(),
             language: None,
             secondary_languages: Vec::new(),
@@ -82,6 +87,13 @@ impl LiveOptions {
             Some(settings.language.clone())
         };
         Self {
+            engine: settings.engine,
+            fallback_to_local: settings.fallback_to_local,
+            // The Scribe live model id stays the configured cloud model; the
+            // local engine identifies itself as `whisper-medium` through
+            // `LiveSession::model()` and status/history, never as a Scribe
+            // wire model. Cloud key verification while the engine is local
+            // must still start with the configured Scribe model.
             model: settings.model.clone(),
             language,
             secondary_languages: settings.secondary_languages.clone(),
@@ -147,6 +159,9 @@ pub enum ProviderError {
     Transport(String),
     #[error("the realtime message was not understood: {0}")]
     Protocol(String),
+    /// A local-engine failure (model unavailable, load or inference error).
+    #[error("{0}")]
+    Local(String),
 }
 
 impl ProviderError {
@@ -191,6 +206,9 @@ pub enum BatchError {
     },
     #[error("ElevenLabs returned an unexpected batch response")]
     BadResponse,
+    /// A local-engine batch failure (model unavailable, load, WAV or inference).
+    #[error("{0}")]
+    Local(String),
 }
 
 /// Optional fields beyond the audio, file name and model for a batch request.
@@ -204,6 +222,11 @@ pub struct BatchOptions {
     pub keyterms: Vec<String>,
     pub no_verbatim: bool,
     pub numbers_format: Option<&'static str>,
+    /// Which engine handles this batch request.
+    pub engine: Engine,
+    /// Only retries set this: when the engine is ElevenLabs and a verified
+    /// local model is ready, use it instead of the cloud batch endpoint.
+    pub local_fallback: bool,
 }
 
 impl BatchOptions {
@@ -220,6 +243,18 @@ impl BatchOptions {
             keyterms: settings.keyterms.clone(),
             no_verbatim: true,
             numbers_format: Some("digits"),
+            engine: settings.engine,
+            local_fallback: false,
+        }
+    }
+
+    /// The batch options for a failed-take retry: same as
+    /// [`BatchOptions::from_settings`] plus the configured local retry
+    /// fallback flag.
+    pub fn for_retry(settings: &Settings) -> Self {
+        Self {
+            local_fallback: settings.fallback_to_local,
+            ..Self::from_settings(settings)
         }
     }
 }
@@ -353,7 +388,7 @@ pub trait TranscriptionProvider: Send + Sync {
     fn connect_live<'a>(
         &'a self,
         options: &'a LiveOptions,
-        key: &'a ApiKey,
+        key: Option<&'a ApiKey>,
         previous_text: Option<String>,
     ) -> ProviderFuture<'a, Result<Box<dyn LiveSession>, ProviderError>>;
 
@@ -361,21 +396,31 @@ pub trait TranscriptionProvider: Send + Sync {
         &'a self,
         file_name: &'a str,
         wav: &'a [u8],
-        key: &'a ApiKey,
+        key: Option<&'a ApiKey>,
         options: &'a BatchOptions,
     ) -> ProviderFuture<'a, Result<BatchTranscript, BatchError>>;
 
+    /// Verify an ElevenLabs key. Local engine sessions never call this.
     fn verify_key<'a>(
         &'a self,
         options: &'a LiveOptions,
-        key: &'a ApiKey,
+        key: Option<&'a ApiKey>,
     ) -> ProviderFuture<'a, Result<VerifiedKey, ProviderError>>;
 }
 
-/// The production provider. Scribe is the only v0.1 provider; tests point its
-/// endpoint URLs at local WebSocket/HTTP servers.
+/// The production Scribe provider (key verification and cloud-only callers).
+/// Tests point its endpoint URLs at local WebSocket/HTTP servers.
 pub fn provider() -> ScribeProvider {
     ScribeProvider::new()
+}
+
+/// The engine-selecting provider used by live dictation, batch transcription
+/// and retries: it dispatches to ElevenLabs Scribe or the in-process Whisper
+/// Medium engine from [`LiveOptions::engine`] / [`BatchOptions::engine`], and
+/// applies the retry-only local fallback. `models_dir` is Warp Scribe's
+/// private model folder.
+pub fn engine_provider(paths: &Paths) -> EngineProvider {
+    EngineProvider::new(paths.models_dir.clone())
 }
 
 /// The production realtime drain constants, re-exported for callers that tune
@@ -383,3 +428,90 @@ pub fn provider() -> ScribeProvider {
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = CONNECT_TIMEOUT;
 pub const DEFAULT_DRAIN_TIMEOUT: Duration = DRAIN_TIMEOUT;
 pub const DEFAULT_BATCH_TIMEOUT: Duration = BATCH_TIMEOUT;
+
+/// The engine-selecting provider: it dispatches live and batch work to
+/// ElevenLabs Scribe or the in-process Whisper Medium engine based on the
+/// options, and applies the retry-only local fallback for cloud takes. The
+/// Scribe provider is still the only key-verification path.
+#[derive(Debug, Clone)]
+pub struct EngineProvider {
+    scribe: ScribeProvider,
+    whisper: crate::whisper::WhisperProvider,
+}
+
+impl EngineProvider {
+    /// Production engines: real Scribe endpoints and the pinned local model
+    /// under `models_dir`.
+    pub fn new(models_dir: impl Into<std::path::PathBuf>) -> Self {
+        Self {
+            scribe: ScribeProvider::new(),
+            whisper: crate::whisper::WhisperProvider::new(models_dir),
+        }
+    }
+
+    /// Explicit providers (tests inject local HTTP endpoints and scripted
+    /// local engines).
+    pub fn with_providers(
+        scribe: ScribeProvider,
+        whisper: crate::whisper::WhisperProvider,
+    ) -> Self {
+        Self { scribe, whisper }
+    }
+
+    pub fn whisper(&self) -> &crate::whisper::WhisperProvider {
+        &self.whisper
+    }
+}
+
+impl TranscriptionProvider for EngineProvider {
+    fn connect_live<'a>(
+        &'a self,
+        options: &'a LiveOptions,
+        key: Option<&'a ApiKey>,
+        previous_text: Option<String>,
+    ) -> ProviderFuture<'a, Result<Box<dyn LiveSession>, ProviderError>> {
+        match options.engine {
+            Engine::Whisper => self.whisper.connect_live(options, None, previous_text),
+            Engine::ElevenLabs => self.scribe.connect_live(options, key, previous_text),
+        }
+    }
+
+    fn transcribe_batch<'a>(
+        &'a self,
+        file_name: &'a str,
+        wav: &'a [u8],
+        key: Option<&'a ApiKey>,
+        options: &'a BatchOptions,
+    ) -> ProviderFuture<'a, Result<BatchTranscript, BatchError>> {
+        if options.engine == Engine::Whisper {
+            return TranscriptionProvider::transcribe_batch(
+                &self.whisper,
+                file_name,
+                wav,
+                None,
+                options,
+            );
+        }
+        if options.local_fallback && self.whisper.model_ready() {
+            // Retry fallback: a ready, verified local model replaces the cloud
+            // attempt. A local failure is returned as-is; there is no
+            // automatic second cloud attempt.
+            return TranscriptionProvider::transcribe_batch(
+                &self.whisper,
+                file_name,
+                wav,
+                None,
+                options,
+            );
+        }
+        TranscriptionProvider::transcribe_batch(&self.scribe, file_name, wav, key, options)
+    }
+
+    fn verify_key<'a>(
+        &'a self,
+        options: &'a LiveOptions,
+        key: Option<&'a ApiKey>,
+    ) -> ProviderFuture<'a, Result<VerifiedKey, ProviderError>> {
+        TranscriptionProvider::verify_key(&self.scribe, options, key)
+    }
+}

@@ -457,6 +457,10 @@ fn core_snapshot_and_updates_drive_tray_phase_and_overlay(cx: &mut TestAppContex
     view.run_until_parked();
     view.update(|window, cx| drop(window.draw(cx)));
     assert!(view.debug_bounds("scribe-overlay").is_some());
+    assert!(
+        view.debug_bounds("scribe-overlay-engine").is_some(),
+        "the compact overlay shows the active engine/model"
+    );
     drop(view);
 
     // A live partial update reaches the host (and repaints the overlay).

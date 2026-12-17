@@ -55,7 +55,7 @@ impl TranscriptionProvider for FakeProvider {
     fn connect_live<'a>(
         &'a self,
         _options: &'a LiveOptions,
-        _key: &'a ApiKey,
+        _key: Option<&'a ApiKey>,
         _previous_text: Option<String>,
     ) -> ProviderFuture<'a, Result<Box<dyn warp_scribe_core::provider::LiveSession>, ProviderError>>
     {
@@ -66,7 +66,7 @@ impl TranscriptionProvider for FakeProvider {
         &'a self,
         file_name: &'a str,
         wav: &'a [u8],
-        _key: &'a ApiKey,
+        _key: Option<&'a ApiKey>,
         options: &'a BatchOptions,
     ) -> ProviderFuture<'a, Result<BatchTranscript, BatchError>> {
         let file_name = file_name.to_string();
@@ -85,7 +85,7 @@ impl TranscriptionProvider for FakeProvider {
     fn verify_key<'a>(
         &'a self,
         _options: &'a LiveOptions,
-        _key: &'a ApiKey,
+        _key: Option<&'a ApiKey>,
     ) -> ProviderFuture<'a, Result<VerifiedKey, ProviderError>> {
         Box::pin(async move { Err(ProviderError::Connect("unused".to_string())) })
     }
@@ -181,6 +181,7 @@ fn options(paths: &Paths) -> RetryOptions {
         keyterms: vec!["Warp".to_string()],
         no_verbatim: true,
         numbers_format: Some("digits"),
+        ..BatchOptions::default()
     };
     options
 }

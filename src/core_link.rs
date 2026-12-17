@@ -61,7 +61,7 @@ mod linux_input {
     /// on the core thread; it connects on the first take and reconnects after a
     /// lost fcitx5 service (the D-Bus connection is dropped on `fcitx_down`).
     #[derive(Clone)]
-    struct AppAddon {
+    pub(super) struct AppAddon {
         /// `settings.commit_timeout_ms`, shared with `AppEffects`: a live
         /// settings change on idle invalidates the cached D-Bus client on the
         /// next addon call so the new timeout takes effect without a restart.
@@ -70,14 +70,14 @@ mod linux_input {
     }
 
     impl AppAddon {
-        fn new(timeout_ms: Arc<AtomicU64>) -> Self {
+        pub(super) fn new(timeout_ms: Arc<AtomicU64>) -> Self {
             Self {
                 timeout_ms,
                 client: Arc::new(tokio::sync::Mutex::new(None)),
             }
         }
 
-        fn timeout(&self) -> Duration {
+        pub(super) fn timeout(&self) -> Duration {
             Duration::from_millis(self.timeout_ms.load(Ordering::SeqCst).max(1))
         }
 
@@ -162,18 +162,18 @@ mod linux_input {
     /// falls back to an addon-token-only guard: the fcitx5 focus token remains the
     /// primary safety check and no synthetic paste is ever sent (clipboard-only
     /// gate), so recording and token-checked insertion still work.
-    struct AppWindowProbe {
-        inner: Mutex<ProbeBackend>,
+    pub(super) struct AppWindowProbe {
+        pub(super) inner: Mutex<ProbeBackend>,
     }
 
-    enum ProbeBackend {
+    pub(super) enum ProbeBackend {
         #[cfg(target_os = "linux")]
         Wayland(Box<warp_scribe_core::paste_fallback::WaylandPaste>),
         Fallback,
     }
 
     impl AppWindowProbe {
-        fn connect() -> Self {
+        pub(super) fn connect() -> Self {
             #[cfg(target_os = "linux")]
             {
                 match warp_scribe_core::paste_fallback::WaylandPaste::connect() {
@@ -247,7 +247,7 @@ mod linux_input {
 }
 
 #[cfg(target_os = "linux")]
-use linux_input::{AppAddon, AppWindowProbe};
+use linux_input::{AppAddon, AppWindowProbe, ProbeBackend};
 
 /// Headless-probe seam: a production `AppWindowProbe` in its token-only
 /// fallback state (no compositor tracker), so an integration probe can prove
@@ -298,7 +298,7 @@ impl AppEffects {
 
 impl SessionEffects for AppEffects {
     fn apply_settings(&mut self, settings: &Settings) {
-        self.model = settings.model.clone();
+        self.model = settings.display_model();
         self.language = settings.language.clone();
         self.retention_days = settings.history_retention_days;
         self.retention_entries = settings.history_retention_entries;
@@ -451,7 +451,7 @@ fn build_session(
     for warning in &loaded_key.warnings {
         tracing::warn!("{warning}");
     }
-    let connector = RealtimeConnector::scribe(settings, loaded_key.key);
+    let connector = RealtimeConnector::for_engine(settings, paths, loaded_key.key);
     #[cfg(target_os = "linux")]
     let factory = PwRecordFactory::from_settings(settings);
     #[cfg(windows)]
@@ -460,7 +460,7 @@ fn build_session(
         history,
         updates,
         commit_timeout_ms,
-        model: settings.model.clone(),
+        model: settings.display_model(),
         language: settings.language.clone(),
         retention_days: settings.history_retention_days,
         retention_entries: settings.history_retention_entries,

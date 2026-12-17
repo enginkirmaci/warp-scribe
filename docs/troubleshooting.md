@@ -19,9 +19,13 @@ implemented (T33/T34). The History view/re-paste (T25), Settings panes
 (T30–T31) and onboarding (T32) are part of the v0.1.42 release. See
 [CLI reference](cli.md) and
 [Status and coverage](parity.md).
+With `engine = "whisper"`, `doctor` adds `local_model` and `local_runtime` and
+treats a missing API key as an OK info note; it never downloads the model.
 
 > **Documentation status:** current documentation for the v0.1.42 Linux
-> release (T39 parity audit and T40 release/suite pin recorded). See
+> release (T39 parity audit and T40 release/suite pin recorded), plus the
+> local Whisper Medium dictation engine implemented in the current checkout
+> (not part of the published v0.1.42 assets). See
 > [Status and coverage](parity.md).
 
 ## Common failures
@@ -29,8 +33,19 @@ implemented (T33/T34). The History view/re-paste (T25), Settings panes
 | Symptom | What it means | Fix |
 |---|---|---|
 | `no ElevenLabs API key found` (`key_present` fail) | Neither `ELEVENLABS_API_KEY` nor `~/.warp/scribe/api-key` has a key. | Export `ELEVENLABS_API_KEY` for the app's environment, or save the key at `~/.warp/scribe/api-key` with mode `0600`. `verify-key`/`doctor --online` check it without uploading audio. |
+| `key_present` says no key but `ok` (local engine) | `engine = "whisper"` is selected; the local engine does not need an API key. `verify-key` and `doctor --online` remain cloud checks, so `verify-key` still reports no key. | No action for local dictation. Add a key only if you switch `engine` back to `elevenlabs`. |
 | `key file permission problem` (`key_permissions` warn) | The key still loads, but group/other users can read it. | `chmod 600 ~/.warp/scribe/api-key` and `chmod 700 ~/.warp/scribe`. |
 | `API key rejected` / `verify-key` refusal | The key, account, model, terms or quota is not accepted; the line names the reason. | Check the key and account in the ElevenLabs dashboard; try `doctor --online` again, or `config check` for source/permission warnings. A rejected key is never printed. |
+| `the Whisper Medium model is not ready` or `local_model` fail (`not found`) | `engine = "whisper"` is selected but `~/.warp/scribe/models/ggml-medium-q8_0.bin` is absent (or only a `.part` file remains). Local dictation refuses to start. | Open Settings → Dictation (or onboarding → Local) and press **Download**; or place the pinned file manually in `~/.warp/scribe/models/`. `doctor` reports the state but never downloads. No API key is needed. |
+| `local_model` fail (`not the pinned model` / checksum or size mismatch) | A file named `ggml-medium-q8_0.bin` exists but is truncated, the wrong quantization/model, or otherwise not the pinned file. | Download it again from Settings → Dictation, or replace it manually with the pinned 823,369,779-byte file (`SHA-256 42a1ffcbe4167d224232443396968db4d02d4e8e87e213d3ee2e03095dea6502`). There is no model picker or small/base/turbo fallback. |
+| `local_model` warn (`download is in progress`) | A `.part` download exists and has not finished/verified. | Wait for the Settings/onboarding download to complete; progress is read from the `.part` file. If it failed, the partial is removed and the card offers retry. |
+| Whisper model download failed (HTTP error, wrong length or checksum) | The request to Hugging Face failed, the server returned a non-2xx/wrong-length response, or the bytes failed the SHA-256 check. | Check network access to `huggingface.co`, free disk space under `~/.warp/scribe/models/`, and retry from the model card. Any failure removes the partial; an existing verified model is left alone. Only the explicit download uses the network; `doctor` never downloads. |
+| First local take is slow / final text arrives late | The ~0.8 GB model is loaded and warm-up inference runs on the CPU; previews refresh every 5 s of audio over the last 8 s, and finals wait for 0.6 s of silence (or the 25 s segment limit). This is not a streaming engine. | Give the first take a few extra seconds; later segments reuse the loaded engine. Check CPU load and available RAM (about 1.6 GB class is expected while loaded). The thread budget is automatic (logical CPUs, capped at 16) and is not a setting. |
+| Local engine seems to need a key, or Settings hides Scribe fields | `engine = "whisper"` hides the Scribe-only fields in Settings → Dictation and skips the onboarding API-key card; the local route needs no key and sends no dictation audio to the network. Settings → General can still show the API-key/verify section, which local dictation does not use. | That is expected. Use `language` and `keyterms` for local dictation; the Scribe-only settings have no local effect. |
+| `fallback_to_local` is on but retry still uses the cloud | The fallback only applies while `engine = "elevenlabs"`, only to a failed take's retry (UI Retry / `retry-last`), and only when the pinned model is present and SHA-256 verified. Mid-take reconnect and take-start cloud errors never switch engines. | Set `engine` to `elevenlabs` and `fallback_to_local` to `true`, download/verify the model (`doctor` → `local_model`), then retry the failed take. Check `status`/`history` for `whisper-medium` to see whether the local model ran. |
+| Local retry failed and the WAV is still in `recordings/` | The local model failed to load or transcribe. The WAV stays spooled for a manual retry; there is no automatic cloud retry after a local retry failure. | Fix the model (`doctor`, download again) and retry, or set `engine` to `elevenlabs` / turn `fallback_to_local` off and retry from the tray or with `retry-last` if you want the cloud attempt. |
+| Switch back from local Whisper to cloud | `engine` is still `whisper`; cloud takes need an ElevenLabs key. | Run `warp-scribe-cli settings set engine elevenlabs` (idle; applies to the next take) and make sure a key is configured. If the app started without a key and you saved one in this session, restart Warp Scribe. The downloaded model stays in `~/.warp/scribe/models/`; delete that directory to reclaim ~0.8 GB. |
+| App/download looks bigger, and there is no model in the bundle | whisper.cpp is compiled into both binaries (so the app grows); the ~0.8 GB model is never bundled. | Expected. Download the model on request or place it manually under `~/.warp/scribe/models/`. Only medium q8_0 is supported. |
 | `the Warp Scribe app is not running` (`app` fail) | The doctor ran while no app/core door was running; doctor never launches it. | Start Warp Scribe from the launcher, autostart or `warp-scribe --background`; then re-run doctor. |
 | `Warp Scribe is not running` from the CLI | `start`/`stop`/`toggle`/`status`/`quit` need the running app and never auto-launch it. | Start the app (or enable start at login); a hold key alone cannot start it. |
 | Right Alt does nothing | The snippet is not generated, not loaded, loaded before another binding, or the app is not running. | Run `doctor` and check `keybinding`. Generate the snippet in onboarding or Settings → General → Open setup (its Right Alt keybinding card writes `~/.warp/scribe/hyprland/warp-scribe.lua` with the installed CLI path; the seed is `examples/hyprland/warp-scribe.lua`), add the single load line at the **end** of `~/.config/hypr/hyprland.lua`, and reload Hyprland yourself. Warp Scribe never edits or reloads Hyprland. |
@@ -71,7 +86,7 @@ implemented (T33/T34). The History view/re-paste (T25), Settings panes
 | History Copy/Delete/clear do not behave as expected | Copy writes the selected transcript to the clipboard and shows a notice; Delete removes one entry (a missing entry reports `That history entry is no longer in history.`); Clear is two-step with the exact count and runs through the core's serialized history path; usage reflects stored entries. | Retry the action; if a clear/delete error appears, check permissions on `~/.warp/scribe/history.json` (`0600` in a `0700` directory) and run `doctor`. A corrupt history is backed up to `history.json.bak` and starts fresh. |
 | A notification is missing or has no Retry button | The notification server may lack action support or `notify-send` may be missing; failure and lost-live/copy notices are best-effort and never fail dictation. | Install libnotify (`notify-send`); the tray/overlay/status still show the error/copied state. Failure notifications fall back to a plain bounded message when actions are unsupported. |
 | `history.json` warning / history lost | A corrupt or unknown-version history is copied to `history.json.bak` and a fresh empty history starts. | Inspect the backup; fix permissions (`chmod 600`). Doctor never modifies history. `history = false` stops writes but keeps the file. |
-| First-run setup says `Not ready yet` or keeps showing Continue setup | Setup is not ready until a key is present, the addon is loaded or restart-needed, and the Right Alt snippet is generated. Skipping/finishing-not-ready never writes `onboarding.json`, so History shows Continue setup and Settings → General has Open setup. | Complete the missing cards (or use `verify-key`/`addon install` from the CLI); restart fcitx5 yourself if addon status says restart needed. Finishing once writes the marker and stops the launch flow. |
+| First-run setup says `Not ready yet` or keeps showing Continue setup | Finish requires the engine-specific cards: for `elevenlabs`, a key + addon (loaded or restart-needed) + generated snippet; for `whisper`, the verified local model + addon + snippet (Windows: model ready + platform readiness), with no key required. Skipping/finishing-not-ready never writes `onboarding.json`, so History shows Continue setup and Settings → General has Open setup. | Complete the missing cards (download the model in the card, verify a key, or `addon install` from the CLI); restart fcitx5 yourself if addon status says restart needed. Finishing once writes the marker and stops the launch flow. |
 | Settings key Verify & save says the key was rejected | The free realtime handshake refused the candidate key; nothing was stored/echoed and the existing key/file is untouched. | Check the key/account/model in the ElevenLabs dashboard; Verify current key checks the environment/file key without uploading audio. An `ELEVENLABS_API_KEY` environment key takes precedence and is not copied into the key file. |
 | Settings Injection says Restore / Paste settle is inert | Under T06 Option A (clipboard-only) `clipboard = restore` and `paste_settle_ms` are guarded-paste-only and inert; the Settings panes label them explicitly. | Use `clipboard = keep` and paste manually; no synthetic paste or restore is attempted in v0.1. |
 | `config` doctor fail | `settings.json` is malformed, has a newer `schema_version`, or contains invalid values. | Fix the named file by hand; the app runs with defaults and leaves a malformed/newer file untouched. `doctor` never rewrites settings. |
@@ -89,8 +104,11 @@ implemented (T33/T34). The History view/re-paste (T25), Settings panes
 - Read-only evidence to include in a report: `warp-scribe-cli --version`,
   `warp-scribe-cli doctor --json`, `warp-scribe-cli status --json` (remove the
   `last_transcript` field before posting), `warp-scribe-cli addon status
-  --json`, and the generated snippet path check. Never include a transcript,
-  an API key, an audio file or your private `settings.json` in a public issue.
+  --json`, and the generated snippet path check. For local-engine reports,
+  `doctor --json` includes the `local_model` and `local_runtime` checks (paths
+  and hashes only). Never include a transcript,
+  an API key, an audio file, the model file or your private `settings.json` in
+  a public issue.
 - Warp Scribe is a separate app: its logs and troubleshooting steps touch only
   its own `~/.warp` files and user addon files.
 
@@ -111,6 +129,11 @@ starts a fresh history on the next write. Failed recordings remain in
 `~/.warp/scribe/recordings/` until retried/pruned or removed by you; the
 newest failed take is always kept by the pruner. Generated cues in `cues/` can
 be deleted and are recreated on demand.
+
+The local Whisper model is separate from the rest of `~/.warp/scribe`: delete
+`~/.warp/scribe/models/` to reclaim its ~0.8 GB (a `.part` download can also
+be removed there). Local dictation then refuses until you download or place the
+pinned file again; no settings, history, key or failed-take WAVs are affected.
 
 To reinstall only the addon files, run `warp-scribe-cli addon uninstall` then
 `warp-scribe-cli addon install`, and restart fcitx5 yourself. To check the

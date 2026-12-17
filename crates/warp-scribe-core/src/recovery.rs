@@ -53,7 +53,8 @@ pub const PRUNE_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 pub const PRUNE_MAX_BYTES: u64 = 200 * 1024 * 1024;
 /// The source marker written into history/usage for a recovered take.
 pub const RETRY_SOURCE: &str = "retry-last";
-/// Missing-key sentence used only after a failed take exists.
+/// Missing-key sentence used after a failed take when the local fallback is
+/// not enabled.
 const MISSING_KEY: &str = "no ElevenLabs API key; run `warp-scribe-cli config check`";
 
 // ---------------------------------------------------------------------------
@@ -77,11 +78,12 @@ impl RetryOptions {
         }
     }
 
-    /// Build with the batch options from the current settings.
+    /// Build with the batch options from the current settings, including the
+    /// retry-only local fallback flag.
     pub fn from_settings(settings: &Settings, paths: &Paths) -> Self {
         Self {
             recordings_dir: paths.recordings_dir.clone(),
-            batch: BatchOptions::from_settings(settings),
+            batch: BatchOptions::for_retry(settings),
         }
     }
 
@@ -252,12 +254,21 @@ impl<P: PasteSink> RetryBackend for ProviderBackend<'_, P> {
         wav: &[u8],
     ) -> Result<BatchTranscript, BatchError> {
         // No key is only reported after a failed take exists, so a call with
-        // an empty spool stays a quiet no-op and asks for no key.
-        let Some(key) = self.key else {
-            return Err(BatchError::Connect(MISSING_KEY.to_string()));
-        };
+        // an empty spool stays a quiet no-op and asks for no key. A local
+        // engine or enabled retry fallback may transcribe without a cloud key;
+        // otherwise the missing-key sentence is returned before the provider
+        // is called.
+        if self.batch.engine == crate::settings::Engine::ElevenLabs && !self.batch.local_fallback {
+            let Some(key) = self.key else {
+                return Err(BatchError::Connect(MISSING_KEY.to_string()));
+            };
+            return self
+                .provider
+                .transcribe_batch(file_name, wav, Some(key), self.batch)
+                .await;
+        }
         self.provider
-            .transcribe_batch(file_name, wav, key, self.batch)
+            .transcribe_batch(file_name, wav, self.key, self.batch)
             .await
     }
 

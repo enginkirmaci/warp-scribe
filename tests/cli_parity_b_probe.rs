@@ -312,6 +312,8 @@ fn settings_reports_all_schema_fields_path_and_key_presence_never_the_key() {
     let text = stdout(&output);
     let labels = [
         "config:",
+        "engine:",
+        "fallback_to_local:",
         "model:",
         "language:",
         "commit:",
@@ -354,6 +356,8 @@ fn settings_reports_all_schema_fields_path_and_key_presence_never_the_key() {
         "old osd name must not appear: {text}"
     );
     assert!(text.contains("model: scribe_v3_live"), "{text}");
+    assert!(text.contains("engine: elevenlabs"), "{text}");
+    assert!(text.contains("fallback_to_local: false"), "{text}");
     assert!(text.contains("show_popup: true"), "{text}");
     assert!(text.contains("key: missing"), "{text}");
     assert!(
@@ -372,6 +376,8 @@ fn settings_reports_all_schema_fields_path_and_key_presence_never_the_key() {
         running.settings_file().to_string_lossy().as_ref()
     );
     assert_eq!(value["model"], "scribe_v3_live");
+    assert_eq!(value["engine"], "elevenlabs");
+    assert_eq!(value["fallback_to_local"], false);
     assert_eq!(value["language"], "auto");
     assert_eq!(value["show_popup"], true);
     assert_eq!(value["key_present"], false);
@@ -471,6 +477,8 @@ fn settings_set_validates_writes_atomically_and_applies_live() {
             "vad_silence_threshold_secs",
         ),
         ("model", "", "model"),
+        ("engine", "medium", "engine"),
+        ("fallback_to_local", "maybe", "fallback_to_local"),
         ("not_a_setting", "1", "unknown setting"),
         ("show_popup", "maybe", "show_popup"),
     ] {
@@ -573,6 +581,8 @@ fn settings_usage_errors_and_missing_app() {
     let help = stdout(&output);
     assert!(help.contains("settings set <key> <value>"), "{help}");
     for key in [
+        "engine",
+        "fallback_to_local",
         "model",
         "language",
         "commit",

@@ -1,11 +1,14 @@
 # Warp Scribe
 
-Live dictation at the cursor for Linux and Windows, built on ElevenLabs Scribe.
+Live dictation at the cursor for Linux and Windows, with a selectable engine:
+ElevenLabs Scribe (cloud) or a local Whisper Medium model.
 
 Warp Scribe is a tray-first desktop app: hold or toggle dictation, speak, and
 watch words land at the cursor in the focused app while an overlay shows the
-live transcript. It is the Linux-first member of the MIT side of the warp
-suite.
+live transcript. The default ElevenLabs route sends audio to Scribe; the local
+route runs a Whisper Medium model inside Warp Scribe, needs no API key and
+never sends dictation audio over the network. It is the Linux-first member of
+the MIT side of the warp suite.
 
 **Status:** v0.1 Linux is released as [**0.1.42**](https://github.com/enginkirmaci/warp-scribe/releases/tag/v0.1.42) (`v0.1.42`), with the T39
 parity audit and owner acceptance recorded and the T40 app release and suite
@@ -31,6 +34,13 @@ step. See
 [ADR 0007](docs/adr/0007-windows-platform.md) for exactly what is verified and
 the documented deliberate differences.
 
+The local Whisper Medium engine (`engine = "whisper"`) is implemented in this
+checkout: the shared core, settings, CLI, doctor, panel model/download seam and
+the Settings → Dictation / onboarding engine and model cards are in place. It
+is **not** part of the published Linux
+v0.1.42 or Windows 0.1.44 artifacts, and no release or suite pin has been made
+for it yet. See [Status and coverage](docs/parity.md) for the current state.
+
 **Docs:** [Configuration](docs/configuration.md) ·
 [CLI reference](docs/cli.md) · [Privacy](docs/privacy.md) ·
 [Troubleshooting](docs/troubleshooting.md) · [Status & coverage](docs/parity.md) ·
@@ -39,6 +49,14 @@ the documented deliberate differences.
 
 ## What it does
 
+- **Selectable dictation engine.** `engine = "elevenlabs"` (default) keeps the
+  cloud Scribe paths; `engine = "whisper"` runs the pinned Whisper Medium
+  model in-process on the CPU. The local route needs no API key and sends no
+  dictation audio over the network. It needs an explicit, user-requested
+  download of the ~0.8 GB pinned model (or manual placement under
+  `~/.warp/scribe/models/`), about 1.6 GB class RAM while loaded, and has no
+  model picker; whisper.cpp is compiled into both binaries, but the model is not
+  bundled. See [Local Whisper Medium engine](#local-whisper-medium-engine).
 - **Live dictation through a focus-token fcitx5 addon.** Warp Scribe speaks to
   its own addon over the session bus; every preedit and commit is checked
   against a focus token captured when the take starts, so a focus move never
@@ -64,16 +82,26 @@ the documented deliberate differences.
   checks. About shows Warp Scribe's MIT identity,
   version/commit/channel facts, installed sibling apps, `Copy version` and the
   full MIT licence dialog.
+  Dictation selects the engine: for `elevenlabs` it shows the Scribe fields;
+  for `whisper` it hides Scribe-only fields, shows the local model
+  status with an explicit **Download** action, and uses the same language and
+  keyterms fields. The onboarding page offers the same engine choice.
 - **Guided first-run onboarding.** A fresh HOME opens a page in the main
-  window (not a blocking modal): privacy/cost disclosure, API key entry with
-  in-memory verification before an optional `0600` save (or an existing
-  environment key), user-local fcitx5
+  window (not a blocking modal): engine choice (Cloud ElevenLabs or Local
+  Whisper Medium) with a privacy/cost disclosure matching the selection, API
+  key entry for the cloud engine with in-memory verification before an
+  optional `0600` save (or an existing environment key), the local model card
+  for Whisper (status, explicit download, retry on failure), user-local fcitx5
   addon status/install (never restarting fcitx5), the generated Right Alt
   snippet with its one load line and manual check, read-only diagnostics and
   the autostart default. Finishing marks `~/.warp/scribe/onboarding.json`
   complete; skipping never does and leaves a Continue setup route in History/
   Settings. New keys are never displayed after entry and an environment
   `ELEVENLABS_API_KEY` takes precedence without being copied.
+  Finish requires a key + addon + snippet for the cloud engine, or the verified
+  model + addon + snippet for the local engine on Linux (model + platform
+  readiness on Windows). Skip keeps the selected engine in settings but never
+  marks onboarding complete.
 - **A non-focusing overlay.** A Wayland layer-shell card (`KeyboardInteractivity
   ::None`, pointer-transparent, never activated) shows preparing, listening
   with larger live partial text (up to two lines) and 13-band levels,
@@ -83,10 +111,12 @@ the documented deliberate differences.
   report restores it. `show_popup = false` turns it off; `reduce_motion`
   disables animation. A compositor without layer-shell gets no overlay rather
   than a focus-stealing fallback.
-- **Full recognizer controls.** Scribe Realtime with model fallback, commit
-  strategies, VAD threshold, keyterms, secondary languages, background
-  filtering, multilingual mode, keepalive and reconnect context (see
-  [Configuration](docs/configuration.md#recognizer-options)).
+- **Recognizer controls for the selected engine.** For ElevenLabs: Scribe
+  Realtime with model fallback, commit strategies, VAD threshold, keyterms,
+  secondary languages, background filtering, multilingual mode, keepalive and
+  reconnect context. For the local engine the fixed Whisper Medium defaults
+  apply; `language` and `keyterms` are the relevant settings (see
+  [Configuration](docs/configuration.md#local-whisper-medium-engine)).
 - **Safe fallback under T06 Option A.** The owner approved clipboard-only for
   no-input-context and focus-loss cases in v0.1: Warp Scribe records, copies
   the text once with `wl-copy`, and reports `copied`; it never sends a synthetic
@@ -94,7 +124,9 @@ the documented deliberate differences.
   seam and is never called.
 - **Nothing lost.** Every take is spooled to a private WAV while recording.
   Successful and empty takes delete their WAV; failed takes keep it for
-  `retry-last` (Scribe batch), with 7-day/200 MB pruning that always keeps the
+  `retry-last` (Scribe batch by default, or the verified local model when the
+  local engine is selected or the retry fallback applies), with 7-day/200 MB
+  pruning that always keeps the
   newest failed take. A retry writes an **empty** `0600` `<take>.txt`
   metadata-only finished marker (no transcript text), delivers at most once,
   records the recovered text in history when history is enabled (once, with
@@ -130,9 +162,14 @@ the documented deliberate differences.
 - **Diagnostics without a running app.** `warp-scribe-cli doctor [--json]
   [--online]` explains common failures with stable check ids and hints;
   `verify-key` proves the key with a free realtime handshake that uploads no
-  audio. Neither starts the app, touches the microphone or prints the key.
+  audio. With `engine = whisper`, doctor also reports the pinned model state
+  (`local_model`) and CPU/thread readiness (`local_runtime`); a missing key is
+  an OK info note for the local engine and doctor never downloads the model.
+  Neither starts the app, touches the microphone or prints the key.
 - **Own data only.** Warp Scribe keeps its settings, key, history and
-  recordings under `~/.warp/scribe`; it does not import another app's data.
+  recordings under `~/.warp/scribe`; the explicitly downloaded local model (if
+  any) lives under `~/.warp/scribe/models/`. It does not import another app's
+  data.
 
 ## Platform status
 
@@ -171,8 +208,14 @@ the documented deliberate differences.
   lost-live/copy notices (optional; missing notifications never fail a take).
 - A StatusNotifierItem host for the tray (for example the Omarchy/Quickshell
   shell); without one the app keeps running without a tray.
-- An ElevenLabs account and API key. Audio is sent to ElevenLabs Scribe; see
-  [Privacy](docs/privacy.md).
+- **Cloud engine:** an ElevenLabs account and API key. Audio is sent to
+  ElevenLabs Scribe; see [Privacy](docs/privacy.md).
+- **Local engine (optional):** the pinned Whisper Medium model
+  (`ggml-medium-q8_0.bin`, 823,369,779 bytes, about 0.8 GB) downloaded on
+  request or placed in `~/.warp/scribe/models/`, a CPU, and about 1.6 GB class
+  RAM while the model is loaded. Only this one model and quantization are
+  supported; nothing is downloaded automatically. The model is not bundled in
+  either release format.
 - For the Windows slice: Windows 11 x64. No fcitx5, PipeWire, wl-clipboard,
   Hyprland or CMake addon prerequisites apply; release staging needs Python
   3.11+ and Inno Setup 6 (`iscc`) only for the optional installer.
@@ -180,9 +223,12 @@ the documented deliberate differences.
   `rust-toolchain.toml` (currently 1.99) and, for the addon, CMake plus fcitx5
   5.1.x development headers (for example `cmake g++ fcitx5-modules-dev
   libfcitx5core-dev libfcitx5utils-dev libfcitx5config-dev` on Ubuntu 24.04;
-  fcitx5 5.1.24 is verified locally). The GPUI Linux dependencies are
+  fcitx5 5.1.24 is verified locally). The bundled whisper.cpp build needs
+  CMake, a C++ toolchain and libclang (for bindgen) unless
+  `WHISPER_DONT_GENERATE_BINDINGS` is set. The GPUI Linux dependencies are
   Wayland/xkbcommon/XCB, Vulkan and Fontconfig headers. To build the Windows
-  slice from source, the pinned Rust channel with its MSVC toolchain is enough.
+  slice from source, use the pinned Rust channel with its MSVC toolchain plus
+  CMake, a C++ toolchain and libclang for the bundled whisper.cpp.
 
 ## Install
 
@@ -217,6 +263,11 @@ warp-scribe-<version>-windows-x64.zip
 The ZIP is complete without an installer; nothing is installed system-wide and
 no administrator rights are needed. There is no settings seed: Warp Scribe
 creates its own `%USERPROFILE%\.warp\scribe` state on first run.
+
+None of these deliverables contains the Whisper Medium model. The binaries are
+larger than the pre-local-engine builds because whisper.cpp is compiled in, but
+the ~0.8 GB model is a separate, explicit download in Settings → Dictation /
+onboarding (or a manual placement under `~/.warp/scribe/models/`).
 
 ### Through warp-suite (recommended on Linux)
 
@@ -303,18 +354,33 @@ completed"). Skipping or dismissing never marks it complete and leaves a
 Continue setup banner/route from History and Settings; Settings → General also
 has **Open setup** to reopen it. Onboarding covers:
 
+- **Engine choice:** **Cloud (ElevenLabs)** or **Local (Whisper Medium)**. It
+  opens with the current `engine` value, so a fresh installation starts on
+  Cloud. The choice is written to `engine`; Skip keeps it in settings but never
+  marks onboarding complete. The page and its cards stay on one setup flow;
+  with the local engine selected, the API-key card is skipped and the model
+  card appears instead.
 - **Welcome and disclosure:** what Warp Scribe does, that microphone audio
-  goes to ElevenLabs and can count against the account's plan/usage, that
+  goes to ElevenLabs and can count against the account's plan/usage on the
+  cloud route, or that with the local route audio stays on the device, needs
+  no API key and uses no cloud credits, that
   successful/empty takes delete their WAV while failed takes stay for retry,
   that Warp Scribe keeps its own history and recordings, and that the app never
   edits `~/.config/hypr` or restarts fcitx5.
-- **API key:** enter a new key in a masked field; **Verify & save** checks it
+- **API key (Cloud engine only):** enter a new key in a masked field; **Verify & save** checks it
   in memory with the free realtime handshake (no audio upload) through the
   background `PanelServices` seam and only calls `key::store` (`0600`) after a
   valid result. A rejected key leaves the stored key/file untouched and is
   never echoed. **Verify current key** verifies the existing environment/file
   key. An `$ELEVENLABS_API_KEY` key is reported as present and used directly,
   never copied into the key file; the key value is never displayed after entry.
+- **Local model (Local engine only):** shows the pinned model state (missing,
+  downloading with progress, ready/verified, or invalid) with an explicit
+  **Download** action and retry after failure; the download runs in the
+  background through `PanelServices` and reports progress from the `.part`
+  file. Nothing downloads until you press it. A missing/invalid model explains
+  what is needed, and placing the pinned file manually under
+  `~/.warp/scribe/models/` also works. There is no model picker.
 - **Addon:** read-only status and **Install addon** for the user-local payload,
   `.conf` and discovered systemd user drop-in; installation runs only
   `systemctl --user daemon-reload` when the drop-in changes and never restarts
@@ -326,10 +392,12 @@ has **Open setup** to reopen it. Onboarding covers:
   writes only under `~/.warp/scribe/hyprland/`.
 - **Diagnostics and autostart:** read-only doctor results with hints;
   `start_at_login` defaults on and its row takes effect live.
-- **Finish/skip:** **Finish setup** requires the key, addon (loaded or
-  restart-needed) and generated snippet; when not ready it explains what is
-  missing and lets you skip. Finishing opens History and never shows the flow
-  at launch again.
+- **Finish/skip:** **Finish setup** requires the cloud key, addon (loaded or
+  restart-needed) and generated snippet for `elevenlabs`; for `whisper` it
+  requires the verified local model plus the addon and snippet (on Windows:
+  model ready plus platform readiness) and no API key. When not ready it
+  explains what is missing and lets you skip. Finishing opens History and
+  never shows the flow at launch again.
 
 The underlying CLI commands remain available:
 
@@ -352,6 +420,68 @@ The underlying CLI commands remain available:
   needed and prints manual fallback steps if no user systemd route is
   available. `addon uninstall` removes only owned files and the managed
   drop-in, and `addon install --dry-run` shows the plan without writing.
+
+### Local Whisper Medium engine
+
+Select the engine in **Settings → Dictation** or the onboarding page, or with
+`warp-scribe-cli settings set engine whisper` while the app is running.
+`~/.warp/scribe/settings.json` holds `engine` (`"elevenlabs"` default, or
+`"whisper"`) and `fallback_to_local` (default `false`). An idle engine change
+applies to the next take; during a take only `keyterms` may change.
+
+- **Model:** one pinned file, `ggml-medium-q8_0.bin`, from
+  `https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-medium-q8_0.bin`,
+  expected 823,369,779 bytes with SHA-256
+  `42a1ffcbe4167d224232443396968db4d02d4e8e87e213d3ee2e03095dea6502`, under
+  `~/.warp/scribe/models/`. No small/base/turbo model, other quantization or
+  file picker exists. The download is explicit only (Settings → Dictation or
+  the onboarding model card): it streams to a private `.part` file, checks
+  size and SHA-256, then renames it atomically; any failure removes the
+  partial. You can instead place the pinned file there yourself, including
+  offline. There is no CLI download command; `doctor` reports the model state
+  and never downloads it. A missing, partial or invalid model makes local
+  dictation refuse to start with a clear sentence.
+- **Resources and footprint:** CPU-only in-process whisper.cpp via `whisper-rs`;
+  about 0.8 GB download and 1.6 GB class RAM while loaded. whisper.cpp is
+  compiled into the app binaries, so they are larger; the model is never
+  bundled. One worker thread runs inference with an automatic thread budget
+  (logical CPUs, capped at 16; not a setting).
+- **Live behavior:** fixed defaults, not settings — 16 kHz mono 100 ms audio,
+  trailing silence 0.6 s at RMS below 0.01 (with at least 1.0 s buffered and
+  0.35 s of speech) finalises, longest segment 25 s, previews every 5 s of
+  audio over the last 8 s at beam 1, finals at beam 5 with temperature 0 and
+  no temperature fallback, no previous-text conditioning, and a prompt of
+  keyterms plus the last 30 normalized context words. Previews only update the
+  overlay/active segment and never enter the transcript; finals are injected
+  in order. Stops flush the remaining buffer only when at least 0.5 s is
+  buffered and the speech gate passed. Silence or too-short audio produces no
+  output. This is not a streaming recognizer: previews refresh periodically
+  and final text arrives at the segment boundary.
+- **Language and keyterms:** `language = "auto"` lets Whisper detect the
+  language; a fixed 2–3 letter code such as `tr` pins it. `keyterms` act as
+  Whisper prompt/hotwords (the same limits as in the cloud path). The
+  Scribe-only settings (model, commit strategy, VAD threshold, secondary
+  languages, background filter, multilingual mode, keepalive, reconnect
+  context) are hidden for the local engine and have no effect on it.
+- **No key, no audio upload:** the local route needs no API key and sends no
+  dictation audio over the network. The only local-route network action is
+  the explicit model download from Hugging Face. History still stores text +
+  metadata only (never audio paths), and status/history record the model as
+  `whisper-medium`.
+- **Batch and retry fallback:** `transcribe --file` (batch or realtime),
+  `retry-last` and failed-take recovery use the same local model when
+  `engine = "whisper"`. With `engine = "elevenlabs"`,
+  `fallback_to_local = true` lets only a failed take's retry (UI Retry /
+  `retry-last`) use the verified local model instead of cloud batch; it is off
+  by default. If the model is missing or invalid, retry behaves as before
+  (cloud). If a local retry also fails, the WAV stays spooled and there is no
+  automatic cloud retry. Mid-take reconnect stays on the cloud engine and
+  never switches engines; take-start cloud errors are not recovered by local.
+- **Switching back to cloud:** set `engine` to `elevenlabs` and make sure an
+  API key is configured (environment or `~/.warp/scribe/api-key`). If the app
+  started without a key and you save one in this session, restart Warp Scribe
+  so the core picks it up. The local model stays under
+  `~/.warp/scribe/models/` until you delete it.
 
 ### Right Alt binding
 
@@ -411,7 +541,10 @@ is never touched.
 A failed take keeps its WAV under `~/.warp/scribe/recordings/`; a successful or
 empty take deletes its WAV. Nothing retries automatically: the tray's Retry
 failed take action (or the notification Retry action, or
-`warp-scribe-cli retry-last`) batch-transcribes the newest failed WAV once,
+`warp-scribe-cli retry-last`) batch-transcribes the newest failed WAV once
+through the selected engine: Scribe batch for `engine = "elevenlabs"`, or the
+local Whisper Medium model when the local engine is selected or the
+retry-only `fallback_to_local` applies to a verified local model,
 writes an **empty** `0600` `<take>.txt` metadata-only finished marker (the
 file holds no transcript text), delivers once (in v0.1 the T06 route copies it
 to the clipboard), records the recovered text in history when history is
@@ -421,6 +554,12 @@ never pruned; a second retry of the same take is a quiet no-op. Pruning keeps
 7 days / 200 MB and always keeps the newest failed take. `retry-last` is
 app-required and implemented in T34; see
 [CLI reference](docs/cli.md).
+
+`fallback_to_local` (default `false`) only applies while
+`engine = "elevenlabs"`. A missing/invalid local model means retry uses the
+cloud path as before; a failed local retry leaves the WAV spooled and does not
+automatically retry through the cloud. Mid-take reconnects and take-start cloud
+errors never switch to the local engine.
 
 ### History, search and re-paste
 
@@ -486,12 +625,12 @@ Two binaries: `warp-scribe` (GUI/core/tray/overlay) and `warp-scribe-cli`
 | Command | Purpose |
 |---|---|
 | `warp-scribe-cli start` / `stop` / `toggle` / `quit` | Lifecycle against the **running** app; never auto-launch. |
-| `warp-scribe-cli status [--json]` | Phase, elapsed, model, live capability/fallback, last error/transcript, spool, last outcome, retry available, held players. |
+| `warp-scribe-cli status [--json]` | Phase, elapsed, model (`whisper-medium` for the local engine), live capability/fallback, last error/transcript, spool, last outcome, retry available, held players. |
 | `warp-scribe-cli addon status [--json]` | Read-only addon install/loader/loaded state, route, restart-needed, manual steps. |
 | `warp-scribe-cli addon install [--dry-run] [--json]` | Install user-owned payload, `.conf` and discovered systemd drop-in; idempotent; never restarts fcitx5. |
 | `warp-scribe-cli addon uninstall [--json]` | Remove owned addon files and managed drop-in only. |
-| `warp-scribe-cli doctor [--json] [--online]` | Read-only checks with stable ids/hints; any fail exits 1; `--online` verifies the key without audio. |
-| `warp-scribe-cli verify-key` | Realtime handshake; prints `valid` or the reason; no audio upload; exit 0 only when valid. |
+| `warp-scribe-cli doctor [--json] [--online]` | Read-only checks with stable ids/hints; any fail exits 1; `--online` verifies the key without audio. With `engine = whisper` it adds `local_model` and `local_runtime`; never downloads the model. |
+| `warp-scribe-cli verify-key` | Cloud key check: realtime handshake; prints `valid` or the reason; no audio upload; exit 0 only when valid. Remains cloud-only even with the local engine selected. |
 | `warp-scribe-cli config path` / `config check` | Standalone paths; settings parse warnings and key presence/source (never the value). |
 | `warp-scribe-cli history [--json] [--limit N]` / `history search <text>` | Standalone history list/search, newest first, default limit 20 (`0` = all), Turkish-lenient search. |
 | `warp-scribe-cli history clear [--yes]` | App-required; without `--yes` reports the exact entry count and exits 0; with `--yes` clears through the running app and prints `history cleared`. Unknown args/typos exit 2; missing app exits 1. |
@@ -499,9 +638,9 @@ Two binaries: `warp-scribe` (GUI/core/tray/overlay) and `warp-scribe-cli`
 | `warp-scribe-cli copy-last [--id <entry>]` | Standalone copy of the newest/selected history text to the Wayland clipboard (`wl-copy`). |
 | `warp-scribe-cli paste-last [--id <entry>]` | App-required target/token-verified re-paste of the newest/selected history entry: one focus-token commit (`Pasted N characters.`) or one clipboard copy fallback (`Copied to clipboard instead: <reason>.`); never both, never the transcript printed, busy take refused. |
 | `warp-scribe-cli media [status] [--json]` / `media resume` | Standalone passive MPRIS ticket view / release; works with the app stopped. |
-| `warp-scribe-cli transcribe --file <wav> [--mode batch\|realtime] [--json] [--events] [--pace realtime\|none]` | Standalone Scribe file transcription (default realtime); paid network request, never opens the mic/app. |
-| `warp-scribe-cli settings [--json]` / `settings get` / `settings set <key> <value> ...` | App-required full settings snapshot or validated atomic live edit; `keyterms`/`secondary_languages` are comma-separated; mid-take only `keyterms`. Implemented in T34. |
-| `warp-scribe-cli retry-last` | App-required one-shot retry of the newest failed WAV; prints the safe controller summary, never the transcript; implemented in T34. |
+| `warp-scribe-cli transcribe --file <wav> [--mode batch\|realtime] [--json] [--events] [--pace realtime\|none]` | Standalone file transcription with the selected engine (default realtime): Scribe cloud (paid network request) or local Whisper Medium (no key, no network); never opens the mic/app. |
+| `warp-scribe-cli settings [--json]` / `settings get` / `settings set <key> <value> ...` | App-required full settings snapshot or validated atomic live edit; includes `engine` and `fallback_to_local` (28 editable keys); `keyterms`/`secondary_languages` are comma-separated; mid-take only `keyterms`. Implemented in T34. |
+| `warp-scribe-cli retry-last` | App-required one-shot retry of the newest failed WAV; follows the app's engine and retry-fallback logic; prints the safe controller summary, never the transcript; implemented in T34. |
 | `warp-scribe-cli --version` / `--help` | Support line before any state / usage. |
 
 Exit codes: `0` success, `1` command/state/verification failure, `2` usage
@@ -509,17 +648,23 @@ error. Full flags, output shapes, status JSON and doctor check ids are in
 [docs/cli.md](docs/cli.md); see [Status and coverage](docs/parity.md) for the
 current v0.1.42 status and the documented deliberate differences.
 
+There is no CLI model-download command. The local model is downloaded only
+from the Settings/onboarding model card, or placed manually at
+`~/.warp/scribe/models/ggml-medium-q8_0.bin`; `doctor` reports its state.
+
 ## Configuration
 
 `~/.warp/scribe/settings.json` is flat snake_case JSON with
 `schema_version: 1`; a missing file means the defaults. Every field, default,
 accepted range and effect is in [docs/configuration.md](docs/configuration.md).
-Highlights: `inject` (`auto`/`live`/`deferred`), `language` (`auto` or a code),
-`commit` (`turn_prediction`/`vad`/`manual`), `clipboard`, `show_popup` (old
-`osd`), `tones`, `pause_media`, `history` and retention, `start_at_login`,
-`close_to_tray`, `reduce_motion`, `max_session_secs`, and the Scribe recognizer
-options. Unknown keys from a newer build survive a save; a newer schema is left
-untouched; malformed JSON never crashes startup (the app reports a warning and
+Highlights: `engine` (`elevenlabs`/`whisper`), `fallback_to_local` (retry-only,
+off by default), `inject` (`auto`/`live`/`deferred`), `language` (`auto` or a
+code), `commit` (`turn_prediction`/`vad`/`manual`), `clipboard`, `show_popup`
+(old `osd`), `tones`, `pause_media`, `history` and retention,
+`start_at_login`, `close_to_tray`, `reduce_motion`, `max_session_secs`, and the
+Scribe recognizer options. Unknown keys from a newer build survive a save; a
+newer schema is left untouched; malformed JSON never crashes startup (the app
+reports a warning and
   runs defaults). The key is never stored in settings. `keep_audio` and
   `key_file` do not exist in Warp Scribe; the key lives only in the environment
   or the private key store.
@@ -527,22 +672,25 @@ untouched; malformed JSON never crashes startup (the app reports a warning and
 The Settings UI (T30–T31) is implemented with six sections: **General**
 (start at login, close to tray, show popup, reduce motion, shared suite text
   size/palette, API-key presence and verify-current/verify-and-save flow, Open
-  setup), **Dictation** (model, language, commit, VAD,
-keyterms, secondary languages, background filter, multilang mode, keepalive,
-reconnect context, max session, with inline validation and the provider
-fallback note), **Injection** (injection mode, live preedit, hold live, commit
+  setup), **Dictation** (engine choice, the local model card with explicit
+  Download when `whisper` is selected, and for `elevenlabs` the Scribe fields:
+  model, commit, VAD, secondary languages, background filter, multilang mode,
+  keepalive, reconnect context; `language` and `keyterms` apply to both
+  engines; Scribe-only fields are hidden for local; inline validation and the
+  provider fallback note), **Injection** (injection mode, live preedit, hold live, commit
 timeout, clipboard policy and paste settle with explicit T06 Option A inert
 labels/notes), **History** (history enable, retention days/entries, Open
 History and the Clear-history link to the History page's exact-count
-confirmation), **Feedback** (tones, pause media, held media players
+  confirmation), **Feedback** (tones, pause media, held media players
   identity/mode and Resume media), and **Diagnostics** (Refresh diagnostics
   showing read-only doctor checks/hints). Edits apply live;
 an invalid value is refused inline before anything is written; during a take
 only keyterms is accepted (forwarded live) and every other change is visibly
 refused with the running settings and file untouched. Shared text size/palette
 remain kit state (nothing palette-related is stored in `settings.json`).
+Changing `engine` or `fallback_to_local` while idle applies to the next take.
 
-A new key in Settings is verified in memory with the free realtime handshake
+A new key in Settings (cloud engine) is verified in memory with the free realtime handshake
 (no audio upload) before `key::store` writes it `0600`; a rejected key leaves
 the existing key untouched, an environment key is reported and used without
 being copied, and the key value is never displayed after entry. The
@@ -552,15 +700,23 @@ while the app is stopped remains supported.
 
 ## Privacy
 
-Audio is transcribed by ElevenLabs Scribe, not locally: live audio leaves the
-machine over TLS to `api.elevenlabs.io`; retries send the failed WAV over HTTPS
-to Scribe batch; `transcribe --file` sends the selected WAV to Scribe batch
-(or streams it through realtime, depending on `--mode`);
-`verify-key`/`doctor --online` perform a free realtime handshake with no
-audio. There is no telemetry, analytics or update check. Locally, Warp Scribe
+**Audio leaves the device only on the ElevenLabs route; the local route never
+sends dictation audio to the network.** With `engine = "elevenlabs"` (the
+default), live audio leaves the machine over TLS to `api.elevenlabs.io`;
+retries send the failed WAV over HTTPS to Scribe batch; `transcribe --file`
+sends the selected WAV to Scribe batch (or streams it through realtime,
+depending on `--mode`). With `engine = "whisper"` or a retry-only local
+fallback, the audio is transcribed by the in-process Whisper Medium model on
+the CPU and is not uploaded. The only network use of the local route is the
+explicit, user-initiated model download from Hugging Face (the settings and
+onboarding model card); `doctor` never downloads it. `verify-key` and
+`doctor --online` remain cloud key checks and perform a free realtime
+handshake with no audio. There is no telemetry, analytics or update check.
+Locally, Warp Scribe
 stores settings, history (text/metadata only), the private WAV spool (failed
 takes kept; successful/empty live takes deleted; retry `<take>.txt` markers
-are empty `0600` metadata only), media ticket, generated cues, a 0600
+are empty `0600` metadata only), the downloaded model under
+`~/.warp/scribe/models/`, media ticket, generated cues, a 0600
 plaintext API key, the onboarding completion marker, the loopback door
 endpoint and the generated Hyprland snippet under
 `~/.warp/scribe`; logs contain state/error sentences only. The key and
@@ -576,6 +732,7 @@ Run `warp-scribe-cli doctor` first; it is read-only, never starts the app and
 prints a hint for every warning/failure. `doctor --online` checks the key
 without uploading audio. Common failures (missing key, fcitx5/addon not
 loaded, restart needed, focus token empty, clipboard-only fallback, missing
+or invalid Whisper model / download failure / fallback not firing, missing
 `pw-record`/`wl-copy`/`pw-play`, overlay/tray unavailable, failed-take retry,
   history warnings, autostart and Right Alt binding) and exact fixes are
 in [Troubleshooting](docs/troubleshooting.md). Application logs are under
@@ -585,7 +742,9 @@ in [Troubleshooting](docs/troubleshooting.md). Application logs are under
 
 Requirements: the Rust channel in `rust-toolchain.toml`, GPUI Linux
 development packages, Python 3.11+ (for `scripts/version.py`), CMake and fcitx5
-5.1.x headers (for the addon/CTest). From the app root:
+5.1.x headers (for the addon/CTest), plus a C++ toolchain and libclang (for
+bindgen; set `WHISPER_DONT_GENERATE_BINDINGS=1` to use the checked-in bindings,
+as CI does) for the bundled whisper.cpp build. From the app root:
 
 ```sh
 cargo build --locked --bins
@@ -680,9 +839,13 @@ The app's `app.toml` declares `gui_bin = "warp-scribe"`,
 `scalable_svg = ...`; it is Windows-capable and no longer sets `windows_skip`.
 
 Tests never call the live API, the microphone, the user's fcitx5, the
-compositor or real media players. They use fake executables on `PATH`, local
+compositor or real media players, and local-engine tests never download the
+real Whisper model or call the network: they use a test `ModelPin` with a
+local HTTP server for download tests and a scripted local engine behind the
+provider seam. They use fake executables on `PATH`, local
 WebSocket/HTTP servers, a peer-to-peer D-Bus fake, scratch `HOME`/XDG roots and
-headless GPUI probes. The opt-in live smoke test is ignored by default and
+headless GPUI probes. Real-model download/inference is an explicit manual
+check. The opt-in live smoke test is ignored by default and
 needs `WARP_SCRIBE_LIVE_SMOKE=1` plus a real key; it uploads no audio. Owner-
 assisted live checks are recorded with their task card, not asserted by CI.
 See [AGENTS.md](AGENTS.md) for the module/architecture rules and the suite
@@ -694,10 +857,10 @@ packaging contract.
 |---|---|
 | `src/main.rs`, `src/lib.rs` | GPUI app bootstrap and probe-boundary library |
 | `src/{host,core_link,core_host,tray,tray_icon,overlay,hud,theme,assets,logging}.rs` | App-level host, core/session wiring, tray, overlay, theme and logging |
-| `src/panel.rs` | `PanelServices` seam (key verification, diagnostics, addon setup, installed CLI path); production wired in `main`, fakes in probes |
+| `src/panel.rs` | `PanelServices` seam (key verification, diagnostics, addon setup, installed CLI path, local model status/explicit download); production wired in `main`, fakes in probes |
 | `src/ui/` | Main window shell, About, History view (`history.rs`: list/search/detail/copy/paste/delete/two-step clear/usage), six Settings panes (`settings.rs`), first-run onboarding (`onboarding.rs`), widgets |
 | `src/bin/warp-scribe-cli.rs` | Console client and CLI commands |
-| `crates/warp-scribe-core/` | Headless core: settings, key, paths, audio, spool, provider, session, inject, fcitx/addon install, control/door/instance, history/usage, recovery, media, notify, tones, autostart, snippet, onboarding, transcribe, doctor |
+| `crates/warp-scribe-core/` | Headless core: settings, key, paths, audio, spool, provider (`provider/`), local Whisper engine (`whisper/`), session, inject, fcitx/addon install, control/door/instance, history/usage, recovery, media, notify, tones, autostart, snippet, onboarding, transcribe, doctor |
 | `addon/` | C++ fcitx5 addon (`warp_scribe_commit`), CMake and CTest/D-Bus tests |
 | `packaging/linux/`, `packaging/windows/` | Desktop entry, `warpscribe` hicolor icons + SVG; Windows `.ico`, portable `README.txt` and optional per-user Inno Setup `warp-scribe.iss` |
 | `scripts/` | `version.py`, `build-addon` hook (Linux), `stage-release` (Linux), `stage-release.ps1` (Windows portable ZIP, optional installer and `SHA256SUMS`) |
@@ -711,7 +874,10 @@ packaging contract.
 Warp Scribe, its addon and its new scaffolding are **MIT**. The shared
 `warpui-kit-*` crates and the old `omarchy-scribe` are MIT; portions of the
 behaviour and code derived from `omarchy-scribe` retain its copyright and
-permission notice in [LICENSE](LICENSE) and [NOTICE](NOTICE). The addon carries
+permission notice in [LICENSE](LICENSE) and [NOTICE](NOTICE). The local Whisper
+engine compiles whisper.cpp/ggml (MIT, Copyright (c) 2023-2024 The ggml
+authors) through whisper-rs (Unlicense); their attribution and the
+whisper.cpp MIT notice are in [NOTICE](NOTICE). The addon carries
 the same notices in `addon/LICENSE` and `addon/NOTICE`, and the release payload
 carries them under `share/warp-scribe/`. Existing GPL-3.0 suite apps are read
 for patterns only: no GPL code, assets or generated docs are copied here. New

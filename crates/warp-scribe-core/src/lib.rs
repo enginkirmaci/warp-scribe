@@ -34,6 +34,7 @@ pub mod spool;
 pub mod tones;
 pub mod transcribe;
 pub mod usage;
+pub mod whisper;
 #[cfg(windows)]
 pub mod windows_input;
 #[cfg(windows)]

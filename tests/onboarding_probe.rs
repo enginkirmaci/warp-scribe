@@ -4,17 +4,20 @@
 
 mod panel_support;
 
+use std::collections::BTreeMap;
 #[cfg(target_os = "linux")]
 use std::path::Path;
 
 use panel_support::{
-    FakeCore, FakeServices, ProbeOptions, assert_stored_key, click, focus_and_type, main_window,
-    onboarding_field_focus, onboarding_field_value, press_action, pump, pump_until, redraw,
-    root_entity, scratch_environment, scratch_environment_with, start_probe, visual,
+    FakeCore, FakeServices, ProbeOptions, assert_stored_key, click, fake_addon_status,
+    fake_model_downloading, fake_model_ready, focus_and_type, main_window, onboarding_field_focus,
+    onboarding_field_value, press_action, pump, pump_until, redraw, root_entity,
+    scratch_environment, scratch_environment_with, snapshot_of, start_probe, visual,
 };
 use warp_scribe::host::MainSection;
 use warp_scribe_core::onboarding;
 use warp_scribe_core::provider::KeyCheck;
+use warp_scribe_core::settings::{Engine, Settings};
 #[cfg(target_os = "linux")]
 use warp_scribe_core::snippet::{self, HYPRLAND_LOAD_LINE};
 
@@ -66,7 +69,24 @@ fn fresh_home_opens_onboarding_with_disclosure_snippet_and_skip_route(
 
     assert!(view.debug_bounds("scribe-onboarding-page").is_some());
     assert!(view.debug_bounds("onboarding-privacy-disclosure").is_some());
+    assert!(view.debug_bounds("onboarding-engine").is_some());
+    assert!(view.debug_bounds("onboarding-engine-segmented").is_some());
+    assert!(view.debug_bounds("onboarding-engine-elevenlabs").is_some());
+    assert!(
+        view.debug_bounds("onboarding-local-privacy").is_none(),
+        "the default cloud flow keeps the ElevenLabs privacy/cost copy"
+    );
+    assert!(view.debug_bounds("onboarding-model-card").is_none());
     assert!(view.debug_bounds("onboarding-key-status").is_some());
+    assert_eq!(
+        view.read(|cx| root.read(cx).onboarding_engine()),
+        Engine::ElevenLabs,
+        "a fresh install defaults to the cloud engine"
+    );
+    assert!(
+        probe.services.model_status_calls() >= 1,
+        "the onboarding load fetches the local model status off the foreground"
+    );
     assert!(view.debug_bounds("onboarding-snippet-line").is_some());
     assert!(view.debug_bounds("onboarding-snippet-path").is_some());
     assert!(view.debug_bounds("onboarding-snippet-layout").is_some());
@@ -659,4 +679,558 @@ fn onboarding_snippet_symlink_error_is_shown_and_never_writes_through_it(
     assert!(view.debug_bounds("onboarding-snippet-error").is_some());
     assert!(!view.read(|cx| root.read(cx).onboarding_is_ready()));
     let _ = HYPRLAND_LOAD_LINE;
+}
+
+fn engine_change(value: &str) -> BTreeMap<String, String> {
+    BTreeMap::from([("engine".to_string(), value.to_string())])
+}
+
+fn whisper_settings() -> Settings {
+    Settings {
+        engine: Engine::Whisper,
+        ..Settings::default()
+    }
+}
+
+fn accept_whisper(
+    cx: &mut gpui::TestAppContext,
+    probe: &panel_support::Probe,
+    view: &mut gpui::VisualTestContext,
+) {
+    probe.core.accept_settings(&whisper_settings());
+    pump(cx, Some(view));
+    redraw(view);
+}
+
+#[gpui_kit::gpui::test]
+fn local_engine_hides_api_key_card_and_shows_model_progress(cx: &mut gpui::TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let environment = scratch_environment(home.path(), "/opt/warp-scribe/bin/warp-scribe");
+    let services = FakeServices::default();
+    services.set_model_status(fake_model_downloading(50));
+    let probe = fresh_probe(cx, services, environment.clone());
+    let main = main_window(&probe, cx).expect("main window");
+    let view = visual(main, cx);
+    let root = root_entity(view, main);
+    pump_until(cx, view, |view| {
+        view.read(|cx| root.read(cx).onboarding_loaded())
+    });
+    redraw(view);
+
+    assert_eq!(
+        view.read(|cx| root.read(cx).onboarding_engine()),
+        Engine::ElevenLabs,
+        "a fresh install starts on the cloud engine"
+    );
+    assert!(view.debug_bounds("onboarding-key").is_some());
+    assert!(view.debug_bounds("onboarding-key-status").is_some());
+    assert!(view.debug_bounds("onboarding-model-card").is_none());
+
+    click(view, "onboarding-engine-whisper");
+    assert_eq!(
+        probe.core.settings_changes().last().cloned(),
+        Some(engine_change("whisper")),
+        "selecting Local writes engine=whisper through the settings path"
+    );
+    assert_eq!(
+        view.read(|cx| root.read(cx).onboarding_engine()),
+        Engine::Whisper,
+        "the cards switch immediately on selection"
+    );
+    assert!(!view.read(|cx| root.read(cx).onboarding_is_ready()));
+    let missing = view.read(|cx| root.read(cx).onboarding_missing());
+    assert!(missing.contains(&"the Whisper Medium model"));
+    assert!(!missing.contains(&"an API key"));
+
+    // The engine switch refreshes the model status off the foreground and the
+    // Downloading percentage from the fake .part state lands in the card.
+    pump_until(cx, view, |view| {
+        view.read(|cx| {
+            root.read(cx)
+                .onboarding_model_state()
+                .0
+                .is_some_and(|status| status.progress_percent().is_some())
+        })
+    });
+    redraw(view);
+    assert!(view.debug_bounds("onboarding-key").is_none());
+    assert!(view.debug_bounds("onboarding-key-status").is_none());
+    assert!(view.debug_bounds("onboarding-field-api_key").is_none());
+    assert!(view.debug_bounds("onboarding-key-verify-save").is_none());
+    assert!(view.debug_bounds("onboarding-key-verify-current").is_none());
+    assert!(
+        view.update(|_, cx| root
+            .read(cx)
+            .onboarding_action_focus("key_verify_save")
+            .is_none()),
+        "verify-key actions are not callable in local mode"
+    );
+    assert!(
+        view.update(|_, cx| root
+            .read(cx)
+            .onboarding_field_focus("api_key", cx)
+            .is_none()),
+        "the API key input is hidden in local mode"
+    );
+    assert!(view.debug_bounds("onboarding-model-card").is_some());
+    assert!(view.debug_bounds("onboarding-model-status").is_some());
+    assert!(view.debug_bounds("onboarding-model-download").is_some());
+    assert!(view.debug_bounds("onboarding-local-privacy").is_some());
+    assert!(view.debug_bounds("onboarding-privacy-disclosure").is_some());
+    assert!(view.debug_bounds("onboarding-model-error").is_none());
+    let (status, error, downloading) = view.read(|cx| root.read(cx).onboarding_model_state());
+    assert!(error.is_none() && !downloading);
+    let status = status.expect("model status read through PanelServices");
+    let percent = status
+        .progress_percent()
+        .expect("Downloading(50) has a percentage");
+    assert!(
+        status.summary_line().contains(&format!("{percent}%")),
+        "the card renders the Downloading percentage: {}",
+        status.summary_line()
+    );
+
+    // Accepting the queued write in the fake core mirrors the production core
+    // and keeps the local cards without a stale optimistic state.
+    accept_whisper(cx, &probe, view);
+    assert_eq!(
+        probe.host.read_with(cx, |host, _| host.settings().engine),
+        Engine::Whisper
+    );
+    assert_eq!(
+        view.read(|cx| root.read(cx).onboarding_engine()),
+        Engine::Whisper
+    );
+    assert!(view.debug_bounds("onboarding-key").is_none());
+    assert!(view.debug_bounds("onboarding-model-card").is_some());
+}
+
+#[cfg(target_os = "linux")]
+#[gpui_kit::gpui::test]
+fn local_finish_needs_the_ready_model_and_download_makes_it_possible(
+    cx: &mut gpui::TestAppContext,
+) {
+    let home = tempfile::tempdir().unwrap();
+    let environment = scratch_environment(home.path(), "/opt/warp-scribe/bin/warp-scribe");
+    let services = FakeServices::default();
+    services.set_model_status(panel_support::fake_model_missing());
+    // A restart-needed addon counts as ready for Finish on Linux.
+    services.set_addon_status(Ok(fake_addon_status(true, false, true)));
+    let probe = fresh_probe(cx, services, environment.clone());
+    let main = main_window(&probe, cx).expect("main window");
+    let view = visual(main, cx);
+    let root = root_entity(view, main);
+    pump_until(cx, view, |view| {
+        view.read(|cx| root.read(cx).onboarding_loaded())
+    });
+    redraw(view);
+
+    click(view, "onboarding-engine-whisper");
+    assert_eq!(
+        probe.core.settings_changes().last().cloned(),
+        Some(engine_change("whisper"))
+    );
+    accept_whisper(cx, &probe, view);
+    assert!(view.debug_bounds("onboarding-key").is_none());
+    assert!(view.debug_bounds("onboarding-model-card").is_some());
+    assert!(!view.read(|cx| root.read(cx).onboarding_is_ready()));
+    assert!(!environment.paths.key_file.exists());
+    assert_eq!(
+        view.read(|cx| root.read(cx).onboarding_missing()),
+        vec!["the Whisper Medium model"]
+    );
+
+    let finish_focus = view
+        .update(|_, cx| root.read(cx).onboarding_action_focus("finish"))
+        .expect("finish focus");
+    press_action(view, finish_focus);
+    let error = view
+        .read(|cx| root.read(cx).onboarding_action_error_text())
+        .expect("finish refusal names the missing model");
+    assert!(error.contains("the Whisper Medium model"));
+    assert!(!onboarding::is_complete(&environment.paths));
+    assert_eq!(
+        probe.host.read_with(cx, |host, _| host.section()),
+        MainSection::Onboarding
+    );
+
+    // The explicit Download action calls services.download_model once and the
+    // fake result turns the card Ready without any API key.
+    probe.services.set_download_result(Ok(fake_model_ready()));
+    click(view, "onboarding-model-download");
+    pump_until(cx, view, |_| probe.services.download_calls() == 1);
+    pump_until(cx, view, |view| {
+        view.read(|cx| root.read(cx).onboarding_is_ready())
+    });
+    redraw(view);
+    assert_eq!(probe.services.download_calls(), 1);
+    assert_eq!(probe.services.verify_calls(), Vec::new());
+    let (status, error, downloading) = view.read(|cx| root.read(cx).onboarding_model_state());
+    assert!(!downloading);
+    assert!(error.is_none());
+    assert!(status.is_some_and(|status| status.is_ready()));
+    assert!(view.debug_bounds("onboarding-model-status").is_some());
+    assert!(view.debug_bounds("onboarding-model-error").is_none());
+    assert!(view.debug_bounds("onboarding-model-card").is_some());
+    assert!(
+        view.read(|cx| root.read(cx).onboarding_missing())
+            .is_empty()
+    );
+    assert!(!environment.paths.key_file.exists());
+
+    let finish_focus = view
+        .update(|_, cx| root.read(cx).onboarding_action_focus("finish"))
+        .expect("finish focus");
+    press_action(view, finish_focus);
+    pump(cx, Some(view));
+    redraw(view);
+    assert!(onboarding::is_complete(&environment.paths));
+    assert_eq!(
+        probe.host.read_with(cx, |host, _| host.section()),
+        MainSection::History
+    );
+}
+
+#[gpui_kit::gpui::test]
+fn stale_partial_download_status_keeps_the_download_action_usable(cx: &mut gpui::TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let environment = scratch_environment(home.path(), "/opt/warp-scribe/bin/warp-scribe");
+    let services = FakeServices::default();
+    // A `.part` file with no running job is a stale partial from a crashed
+    // download: the card shows its percentage and still offers Download.
+    services.set_model_status(fake_model_downloading(50));
+    let probe = fresh_probe(cx, services, environment.clone());
+    let main = main_window(&probe, cx).expect("main window");
+    let view = visual(main, cx);
+    let root = root_entity(view, main);
+    pump_until(cx, view, |view| {
+        view.read(|cx| root.read(cx).onboarding_loaded())
+    });
+    redraw(view);
+
+    click(view, "onboarding-engine-whisper");
+    accept_whisper(cx, &probe, view);
+    let (status, error, downloading) = view.read(|cx| root.read(cx).onboarding_model_state());
+    assert!(!downloading, "no UI download job is running");
+    assert!(error.is_none());
+    let status = status.expect("stale Downloading status from the fake");
+    assert!(status.progress_percent().is_some());
+    assert!(status.summary_line().contains('%'));
+    assert!(view.debug_bounds("onboarding-model-download").is_some());
+    assert!(!view.read(|cx| root.read(cx).onboarding_is_ready()));
+
+    // Clicking Download restarts the stale download and can complete it.
+    probe.services.set_download_result(Ok(fake_model_ready()));
+    click(view, "onboarding-model-download");
+    pump_until(cx, view, |_| probe.services.download_calls() == 1);
+    pump_until(cx, view, |view| {
+        view.read(|cx| root.read(cx).onboarding_model_status())
+            .is_some_and(|status| status.is_ready())
+    });
+    redraw(view);
+    assert_eq!(probe.services.download_calls(), 1);
+    assert!(
+        view.read(|cx| root.read(cx).onboarding_model_status())
+            .is_some_and(|status| status.is_ready())
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[gpui_kit::gpui::test]
+fn local_finish_succeeds_with_loaded_addon_and_no_api_key(cx: &mut gpui::TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let environment = scratch_environment(home.path(), "/opt/warp-scribe/bin/warp-scribe");
+    let services = FakeServices::default();
+    services.set_model_status(fake_model_ready());
+    services.set_addon_status(Ok(fake_addon_status(true, true, false)));
+    let probe = fresh_probe(cx, services, environment.clone());
+    let main = main_window(&probe, cx).expect("main window");
+    let view = visual(main, cx);
+    let root = root_entity(view, main);
+    pump_until(cx, view, |view| {
+        view.read(|cx| root.read(cx).onboarding_loaded())
+    });
+    redraw(view);
+
+    click(view, "onboarding-engine-whisper");
+    accept_whisper(cx, &probe, view);
+    assert!(view.read(|cx| root.read(cx).onboarding_is_ready()));
+    assert!(
+        view.read(|cx| root.read(cx).onboarding_missing())
+            .is_empty()
+    );
+    assert!(view.debug_bounds("onboarding-ready").is_some());
+    assert!(view.debug_bounds("onboarding-key").is_none());
+    assert!(view.debug_bounds("onboarding-model-card").is_some());
+    assert!(!environment.paths.key_file.exists());
+    assert!(probe.services.verify_calls().is_empty());
+
+    let finish_focus = view
+        .update(|_, cx| root.read(cx).onboarding_action_focus("finish"))
+        .expect("finish focus");
+    press_action(view, finish_focus);
+    pump(cx, Some(view));
+    redraw(view);
+    assert!(onboarding::is_complete(&environment.paths));
+    assert_eq!(
+        probe.host.read_with(cx, |host, _| host.section()),
+        MainSection::History
+    );
+}
+
+#[gpui_kit::gpui::test]
+fn local_skip_keeps_the_engine_change_and_never_marks_complete(cx: &mut gpui::TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let environment = scratch_environment(home.path(), "/opt/warp-scribe/bin/warp-scribe");
+    let probe = fresh_probe(cx, FakeServices::default(), environment.clone());
+    let main = main_window(&probe, cx).expect("main window");
+    let view = visual(main, cx);
+    let root = root_entity(view, main);
+    pump_until(cx, view, |view| {
+        view.read(|cx| root.read(cx).onboarding_loaded())
+    });
+    redraw(view);
+
+    click(view, "onboarding-engine-whisper");
+    assert_eq!(
+        probe.core.settings_changes().last().cloned(),
+        Some(engine_change("whisper"))
+    );
+    let skip_focus = view
+        .update(|_, cx| root.read(cx).onboarding_action_focus("skip"))
+        .expect("skip focus");
+    press_action(view, skip_focus);
+    pump(cx, Some(view));
+    redraw(view);
+    assert!(
+        !onboarding::is_complete(&environment.paths),
+        "Skip never writes the onboarding completion marker"
+    );
+    assert_eq!(
+        probe.host.read_with(cx, |host, _| host.section()),
+        MainSection::History
+    );
+    assert_eq!(
+        probe.core.settings_changes().last().cloned(),
+        Some(engine_change("whisper")),
+        "the engine choice was sent before skipping and is not withdrawn"
+    );
+
+    // The queued write still lands in the core after Skip, so the chosen
+    // engine persists while setup stays incomplete.
+    probe.core.accept_settings(&whisper_settings());
+    pump(cx, Some(view));
+    assert_eq!(
+        probe.host.read_with(cx, |host, _| host.settings().engine),
+        Engine::Whisper
+    );
+    assert!(!onboarding::is_complete(&environment.paths));
+}
+
+#[gpui_kit::gpui::test]
+fn onboarding_seeds_the_local_engine_from_host_settings(cx: &mut gpui::TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let environment = scratch_environment(home.path(), "/opt/warp-scribe/bin/warp-scribe");
+    let services = FakeServices::default();
+    services.set_model_status(fake_model_ready());
+    services.set_addon_status(Ok(fake_addon_status(true, true, false)));
+    let core = FakeCore::new();
+    core.set_settings_snapshot(snapshot_of(&whisper_settings()));
+    let probe = start_probe(
+        cx,
+        core,
+        services,
+        ProbeOptions {
+            initial_section: MainSection::History,
+            environment: Some(environment.clone()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        probe.host.read_with(cx, |host, _| host.section()),
+        MainSection::Onboarding,
+        "a fresh HOME with engine=whisper still opens the onboarding flow"
+    );
+    let main = main_window(&probe, cx).expect("main window");
+    let view = visual(main, cx);
+    let root = root_entity(view, main);
+    pump_until(cx, view, |view| {
+        view.read(|cx| root.read(cx).onboarding_loaded())
+    });
+    redraw(view);
+
+    assert_eq!(
+        view.read(|cx| root.read(cx).onboarding_engine()),
+        Engine::Whisper,
+        "the onboarding seed reads engine from the host settings"
+    );
+    assert!(view.debug_bounds("onboarding-key").is_none());
+    assert!(view.debug_bounds("onboarding-field-api_key").is_none());
+    assert!(view.debug_bounds("onboarding-model-card").is_some());
+    assert!(view.debug_bounds("onboarding-local-privacy").is_some());
+    let (status, error, downloading) = view.read(|cx| root.read(cx).onboarding_model_state());
+    assert!(!downloading);
+    assert!(error.is_none());
+    assert!(status.is_some_and(|status| status.is_ready()));
+    assert!(!environment.paths.key_file.exists());
+    assert!(view.read(|cx| root.read(cx).onboarding_is_ready()));
+    assert!(
+        view.read(|cx| root.read(cx).onboarding_missing())
+            .is_empty()
+    );
+    assert!(probe.services.verify_calls().is_empty());
+}
+
+#[gpui_kit::gpui::test]
+fn reopening_setup_uses_the_current_engine_and_refreshes_model_status(
+    cx: &mut gpui::TestAppContext,
+) {
+    let home = tempfile::tempdir().unwrap();
+    let environment = scratch_environment(home.path(), "/opt/warp-scribe/bin/warp-scribe");
+    let probe = fresh_probe(cx, FakeServices::default(), environment.clone());
+    let main = main_window(&probe, cx).expect("main window");
+    let view = visual(main, cx);
+    let root = root_entity(view, main);
+    pump_until(cx, view, |view| {
+        view.read(|cx| root.read(cx).onboarding_loaded())
+    });
+    redraw(view);
+    assert_eq!(
+        view.read(|cx| root.read(cx).onboarding_engine()),
+        Engine::ElevenLabs
+    );
+
+    // Skip to History, open Settings, and change the engine there.
+    let skip_focus = view
+        .update(|_, cx| root.read(cx).onboarding_action_focus("skip"))
+        .expect("skip focus");
+    press_action(view, skip_focus);
+    pump(cx, Some(view));
+    redraw(view);
+    assert!(!onboarding::is_complete(&environment.paths));
+    click(view, "rail-settings");
+    pump(cx, Some(view));
+    redraw(view);
+    let calls_before = probe.services.model_status_calls();
+    probe.core.accept_settings(&whisper_settings());
+    pump(cx, Some(view));
+    redraw(view);
+
+    // Reopening setup from Settings reads the current engine and refreshes
+    // the model status off the foreground.
+    let open_focus = view
+        .update(|_, cx| root.read(cx).settings_action_focus("open_onboarding"))
+        .expect("open onboarding focus");
+    press_action(view, open_focus);
+    pump(cx, Some(view));
+    pump_until(cx, view, |_| {
+        probe.services.model_status_calls() > calls_before
+    });
+    redraw(view);
+    assert_eq!(
+        probe.host.read_with(cx, |host, _| host.section()),
+        MainSection::Onboarding
+    );
+    assert_eq!(
+        view.read(|cx| root.read(cx).onboarding_engine()),
+        Engine::Whisper
+    );
+    assert!(view.debug_bounds("onboarding-key").is_none());
+    assert!(view.debug_bounds("onboarding-model-card").is_some());
+    assert!(view.debug_bounds("onboarding-local-privacy").is_some());
+}
+
+#[gpui_kit::gpui::test]
+fn local_model_download_error_is_safe_and_retryable(cx: &mut gpui::TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let environment = scratch_environment(home.path(), "/opt/warp-scribe/bin/warp-scribe");
+    let services = FakeServices::default();
+    services.set_model_status(panel_support::fake_model_missing());
+    services.set_download_result(Err(
+        "the model download was refused (HTTP 503); try again".into()
+    ));
+    let probe = fresh_probe(cx, services, environment.clone());
+    let main = main_window(&probe, cx).expect("main window");
+    let view = visual(main, cx);
+    let root = root_entity(view, main);
+    pump_until(cx, view, |view| {
+        view.read(|cx| root.read(cx).onboarding_loaded())
+    });
+    redraw(view);
+
+    click(view, "onboarding-engine-whisper");
+    accept_whisper(cx, &probe, view);
+    click(view, "onboarding-model-download");
+    pump_until(cx, view, |view| {
+        view.read(|cx| root.read(cx).onboarding_model_state().1.is_some())
+    });
+    redraw(view);
+    assert_eq!(probe.services.download_calls(), 1);
+    let (status, error, downloading) = view.read(|cx| root.read(cx).onboarding_model_state());
+    assert!(!downloading);
+    let error = error.expect("safe download error");
+    assert!(error.contains("HTTP 503"));
+    assert!(status.is_some_and(|status| !status.is_ready()));
+    assert!(view.debug_bounds("onboarding-model-error").is_some());
+    assert!(view.debug_bounds("onboarding-model-download").is_some());
+    assert!(!view.read(|cx| root.read(cx).onboarding_is_ready()));
+}
+
+#[cfg(windows)]
+#[gpui_kit::gpui::test]
+fn windows_local_finish_requires_model_and_platform_readiness_without_key(
+    cx: &mut gpui::TestAppContext,
+) {
+    let home = tempfile::tempdir().unwrap();
+    let environment =
+        scratch_environment(home.path(), r"C:\Program Files\Warp Scribe\warp-scribe.exe");
+    let services = FakeServices::default();
+    services.set_model_status(panel_support::fake_model_missing());
+    let probe = fresh_probe(cx, services, environment.clone());
+    let main = main_window(&probe, cx).expect("main window");
+    let view = visual(main, cx);
+    let root = root_entity(view, main);
+    pump_until(cx, view, |view| {
+        view.read(|cx| root.read(cx).onboarding_loaded())
+    });
+    redraw(view);
+
+    click(view, "onboarding-engine-whisper");
+    accept_whisper(cx, &probe, view);
+    assert!(view.debug_bounds("onboarding-key").is_none());
+    assert!(view.debug_bounds("onboarding-model-card").is_some());
+    assert!(!view.read(|cx| root.read(cx).onboarding_is_ready()));
+    assert_eq!(
+        view.read(|cx| root.read(cx).onboarding_missing()),
+        vec!["the Whisper Medium model"]
+    );
+    let finish_focus = view
+        .update(|_, cx| root.read(cx).onboarding_action_focus("finish"))
+        .expect("finish focus");
+    press_action(view, finish_focus);
+    assert!(
+        view.read(|cx| root.read(cx).onboarding_action_error_text())
+            .is_some_and(|error| error.contains("the Whisper Medium model"))
+    );
+    assert!(!onboarding::is_complete(&environment.paths));
+
+    probe.services.set_download_result(Ok(fake_model_ready()));
+    click(view, "onboarding-model-download");
+    pump_until(cx, view, |_| probe.services.download_calls() == 1);
+    pump_until(cx, view, |view| {
+        view.read(|cx| root.read(cx).onboarding_is_ready())
+    });
+    redraw(view);
+    assert!(!environment.paths.key_file.exists());
+    let finish_focus = view
+        .update(|_, cx| root.read(cx).onboarding_action_focus("finish"))
+        .expect("finish focus");
+    press_action(view, finish_focus);
+    pump(cx, Some(view));
+    redraw(view);
+    assert!(onboarding::is_complete(&environment.paths));
+    assert_eq!(
+        probe.host.read_with(cx, |host, _| host.section()),
+        MainSection::History
+    );
 }

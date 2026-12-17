@@ -74,7 +74,7 @@ Commands:
   media [status] [--json]  show the players held by the media pause ticket (read-only)
   media resume             give held players back; works with the app stopped
   transcribe --file <wav> [--mode batch|realtime] [--json] [--events] [--pace realtime|none]
-                           transcribe a WAV through Scribe (standalone)
+                           transcribe a WAV with the selected engine (standalone)
   settings [--json] | settings get [--json] | settings set <key> <value> ...
                            app-required: read or validate/apply settings through the running app
   retry-last               app-required: retry the newest failed recording once
@@ -220,7 +220,7 @@ running; this command never launches it). `settings` and `settings get` print
 the full settings snapshot; `settings set` validates, writes atomically and
 applies live. `--json` prints the snapshot as one JSON object.
 
-Keys (26): model, language, commit, vad_silence_threshold_secs, keyterms,
+Keys (28): engine, fallback_to_local, model, language, commit, vad_silence_threshold_secs, keyterms,
 filter_background_audio, multilang_mode, secondary_languages,
 keepalive_interval_ms, reconnect_context, inject, live_preedit, hold_live,
 commit_timeout_ms, clipboard, paste_settle_ms, show_popup, tones, pause_media,
@@ -439,8 +439,12 @@ fn config_check(env: &Env, paths: &Paths) -> ExitCode {
         eprintln!("{PROGRAM}: warning: {warning}");
     }
     println!("config: ok ({})", paths.settings_file.display());
+    println!("engine: {}", settings.engine);
     match loaded_key.source_line() {
         Some(source) => println!("key: present ({source})"),
+        None if settings.engine == warp_scribe_core::settings::Engine::Whisper => {
+            println!("key: missing (not needed for the local Whisper engine)")
+        }
         None => println!("key: missing"),
     }
     ExitCode::SUCCESS
@@ -958,7 +962,7 @@ fn transcribe_command(rest: &[String]) -> ExitCode {
     } else {
         Box::new(io::stdout())
     };
-    let provider = provider::provider();
+    let provider = provider::engine_provider(&paths);
     let result = transcribe::run_blocking(
         &options,
         &settings,
@@ -1121,6 +1125,8 @@ fn render_settings(settings: &SettingsSnapshot, json: bool) -> Result<String, St
     };
     let lines = vec![
         format!("config: {}", settings.path),
+        format!("engine: {}", s.engine),
+        format!("fallback_to_local: {}", s.fallback_to_local),
         format!("model: {}", s.model),
         format!("language: {}", s.language),
         format!("commit: {}", s.commit),

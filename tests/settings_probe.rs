@@ -6,19 +6,25 @@ mod panel_support;
 
 use std::sync::Arc;
 
+use gpui::{Modifiers, Point};
 use panel_support::{
     FakeCore, FakeServices, ProbeOptions, assert_stored_key, bounds_inside_viewport, click,
-    field_focus, focus_and_type, get_field_value, main_window, open_panel_window, pump, pump_until,
-    redraw, root_entity, scratch_environment, scratch_environment_with, seed_history, snapshot_of,
-    start_probe, visual,
+    fake_model_missing, fake_model_ready, field_focus, focus_and_type, get_field_value,
+    main_window, open_panel_window, pump, pump_until, redraw, root_entity, scratch_environment,
+    scratch_environment_with, seed_history, snapshot_of, start_probe, visual,
 };
 use warp_scribe::host::MainSection;
-use warp_scribe::ui::settings::{CLIPBOARD_NOTE, PASTE_SETTLE_DESC};
+use warp_scribe::panel::ModelStatusView;
+use warp_scribe::ui::settings::{
+    CLIPBOARD_NOTE, CLOUD_MISSING_KEY_HINT, ENGINE_ROW_DESC, FALLBACK_TO_LOCAL_DESC,
+    MODEL_CARD_DESC, PASTE_SETTLE_DESC, PROVIDER_NOTE, WHISPER_KEYTERMS_DESC,
+    WHISPER_LANGUAGE_DESC, validate_setting,
+};
 use warp_scribe_core::doctor::{Check, Report};
 use warp_scribe_core::onboarding;
 use warp_scribe_core::provider::KeyCheck;
 use warp_scribe_core::session::Phase;
-use warp_scribe_core::settings::Settings;
+use warp_scribe_core::settings::{Engine, Settings};
 
 const FAKE_GOOD_KEY: &str = "probe_fake_good_key_12345";
 const FAKE_BAD_KEY: &str = "probe_fake_bad_key_99999";
@@ -67,6 +73,33 @@ fn background_settings_probe(
         cx,
         core,
         FakeServices::default(),
+        ProbeOptions {
+            launch: warp_scribe::host::Launch { background: true },
+            initial_section: MainSection::Settings,
+            environment: Some(environment.clone()),
+        },
+    );
+    (probe, home, environment)
+}
+
+fn background_settings_probe_with(
+    cx: &mut gpui::TestAppContext,
+    settings: Settings,
+    services: FakeServices,
+) -> (
+    panel_support::Probe,
+    tempfile::TempDir,
+    warp_scribe::host::HostEnvironment,
+) {
+    let home = tempfile::tempdir().unwrap();
+    let environment = scratch_environment(home.path(), "/opt/warp-scribe/bin/warp-scribe");
+    onboarding::mark_complete(&environment.paths).unwrap();
+    let core = FakeCore::new();
+    core.set_settings_snapshot(snapshot_of(&settings));
+    let probe = start_probe(
+        cx,
+        core,
+        services,
         ProbeOptions {
             launch: warp_scribe::host::Launch { background: true },
             initial_section: MainSection::Settings,
@@ -200,7 +233,7 @@ fn settings_dictation_validation_round_trip_and_live_apply(cx: &mut gpui::TestAp
         ..Settings::default()
     };
     let (probe, _home, _environment) = background_settings_probe(cx, seeded.clone());
-    let main = open_panel_window(cx, &probe, 1200., 1500.);
+    let main = open_panel_window(cx, &probe, 1200., 2200.);
     let view = visual(main, cx);
     let root = root_entity(view, main);
 
@@ -1119,5 +1152,514 @@ fn settings_segmented_rows_do_not_leak_keys_each_render() {
     assert!(
         !widgets.contains("Box::leak"),
         "the segmented wrapper must own its keys instead of leaking them"
+    );
+}
+
+#[test]
+fn settings_dictation_copy_describes_both_engines_honestly() {
+    let note = PROVIDER_NOTE.to_ascii_lowercase();
+    assert!(!note.contains("one provider"));
+    assert!(!note.contains("only provider"));
+    assert!(
+        !note.contains("stream"),
+        "the provider note must not claim streaming"
+    );
+    assert!(note.contains("elevenlabs scribe (cloud)"));
+    assert!(note.contains("whisper medium (local)"));
+    assert!(note.contains("needs no api key"));
+    assert!(note.contains("never sends dictation audio over the network"));
+    assert!(note.contains("pinned q8_0 model"));
+    assert!(note.contains("scribe_v2_realtime"));
+    assert!(note.contains("scribe_v3"));
+    assert!(note.contains("scribe_v2"));
+    assert!(note.contains("background filter"));
+
+    let engine = ENGINE_ROW_DESC.to_ascii_lowercase();
+    assert!(engine.contains("next take"));
+    assert!(engine.contains("no api key"));
+    assert!(engine.contains("never sends dictation audio over the network"));
+
+    let fallback = FALLBACK_TO_LOCAL_DESC.to_ascii_lowercase();
+    assert!(fallback.contains("off by default"));
+    assert!(fallback.contains("ui retry"));
+    assert!(fallback.contains("retry-last"));
+    assert!(fallback.contains("no mid-take switch"));
+    assert!(fallback.contains("no take-start fallback"));
+    assert!(fallback.contains("stays spooled"));
+    assert!(fallback.contains("no automatic cloud retry"));
+
+    let language = WHISPER_LANGUAGE_DESC.to_ascii_lowercase();
+    assert!(language.contains("auto"));
+    assert!(language.contains("whisper"));
+    assert!(language.contains("pins"));
+    assert!(language.contains("does not force a language"));
+
+    let keyterms = WHISPER_KEYTERMS_DESC.to_ascii_lowercase();
+    assert!(keyterms.contains("initial-prompt hotwords"));
+    assert!(keyterms.contains("do not incur the scribe keyterm surcharge"));
+    assert!(!keyterms.contains("incurs the api's keyterm surcharge"));
+
+    let cloud_hint = CLOUD_MISSING_KEY_HINT.to_ascii_lowercase();
+    assert!(cloud_hint.contains("elevenlabs api key"));
+    assert!(cloud_hint.contains("settings → general"));
+    assert!(cloud_hint.contains("elevenlabs_api_key"));
+
+    let card = MODEL_CARD_DESC.to_ascii_lowercase();
+    assert!(card.contains("q8_0"));
+    assert!(card.contains("no model is bundled"));
+    assert!(card.contains("only when you click"));
+
+    let source = include_str!("../src/ui/settings.rs");
+    assert!(
+        !source.contains("One provider:"),
+        "the old single-provider copy must be gone"
+    );
+}
+
+#[gpui_kit::gpui::test]
+fn settings_dictation_engine_switches_rows_and_fetches_status(cx: &mut gpui::TestAppContext) {
+    let (probe, _home, _environment) = background_settings_probe(cx, Settings::default());
+    let main = open_panel_window(cx, &probe, 1200., 2200.);
+    let view = visual(main, cx);
+    let root = root_entity(view, main);
+
+    click(view, "settings-section-dictation");
+    assert_eq!(
+        view.read(|cx| root.read(cx).settings_section_key()),
+        "dictation"
+    );
+    assert!(view.debug_bounds("settings-row-engine").is_some());
+    assert!(view.debug_bounds("settings-engine-segmented").is_some());
+    assert!(view.debug_bounds("settings-engine-elevenlabs").is_some());
+    assert!(view.debug_bounds("settings-engine-whisper").is_some());
+    assert!(view.debug_bounds("settings-provider-note").is_some());
+    for selector in [
+        "settings-row-model",
+        "settings-row-language",
+        "settings-row-commit",
+        "settings-row-vad_silence_threshold_secs",
+        "settings-row-keyterms",
+        "settings-row-secondary_languages",
+        "settings-row-filter_background_audio",
+        "settings-row-multilang_mode",
+        "settings-row-keepalive_interval_ms",
+        "settings-row-reconnect_context",
+        "settings-row-max_session_secs",
+        "settings-row-fallback_to_local",
+    ] {
+        assert!(
+            view.debug_bounds(selector).is_some(),
+            "{selector} should show while the cloud engine is selected"
+        );
+    }
+    assert!(view.debug_bounds("settings-model-card").is_none());
+    assert!(view.debug_bounds("settings-missing-requirement").is_some());
+    let status_calls_before = probe.services.model_status_calls();
+
+    // Selecting local writes `engine`, then the accepted snapshot switches the
+    // rows and triggers a fresh off-foreground model status read.
+    click(view, "settings-engine-whisper");
+    assert_eq!(
+        probe
+            .core
+            .settings_changes()
+            .last()
+            .and_then(|changes| changes.get("engine"))
+            .map(String::as_str),
+        Some("whisper")
+    );
+    let local = Settings {
+        engine: Engine::Whisper,
+        ..Settings::default()
+    };
+    probe.core.accept_settings(&local);
+    pump(cx, Some(view));
+    pump_until(cx, view, |view| {
+        view.read(|cx| root.read(cx).settings_model_card_state().0.is_some())
+    });
+    redraw(view);
+
+    for selector in [
+        "settings-row-model",
+        "settings-row-commit",
+        "settings-row-vad_silence_threshold_secs",
+        "settings-row-secondary_languages",
+        "settings-row-filter_background_audio",
+        "settings-row-multilang_mode",
+        "settings-row-keepalive_interval_ms",
+        "settings-row-reconnect_context",
+        "settings-row-fallback_to_local",
+    ] {
+        assert!(
+            view.debug_bounds(selector).is_none(),
+            "{selector} must hide while the local engine is selected"
+        );
+    }
+    for selector in [
+        "settings-row-engine",
+        "settings-engine-segmented",
+        "settings-model-card",
+        "settings-model-status",
+        "settings-row-language",
+        "settings-row-keyterms",
+        "settings-row-max_session_secs",
+    ] {
+        assert!(
+            view.debug_bounds(selector).is_some(),
+            "{selector} should show while the local engine is selected"
+        );
+    }
+    assert!(
+        probe.services.model_status_calls() > status_calls_before,
+        "switching to the local engine refreshes the model status through PanelServices"
+    );
+    assert_eq!(
+        view.read(|cx| root.read(cx).settings_model_card_state().0),
+        Some(fake_model_missing())
+    );
+}
+
+#[gpui_kit::gpui::test]
+fn settings_selecting_whisper_writes_engine_through_apply_settings(cx: &mut gpui::TestAppContext) {
+    let (probe, _home, _environment) = background_settings_probe(cx, Settings::default());
+    let main = open_panel_window(cx, &probe, 1200., 1200.);
+    let view = visual(main, cx);
+    click(view, "settings-section-dictation");
+    click(view, "settings-engine-whisper");
+    assert_eq!(
+        probe.core.settings_changes(),
+        vec![std::collections::BTreeMap::from([(
+            "engine".to_string(),
+            "whisper".to_string()
+        )])],
+        "the engine selection goes through the normal settings apply path"
+    );
+    assert_eq!(
+        probe.services.download_calls(),
+        0,
+        "selecting the local engine never starts a download"
+    );
+}
+
+#[test]
+fn settings_engine_and_fallback_validation() {
+    assert_eq!(
+        validate_setting("engine", "whisper"),
+        Ok("whisper".to_string())
+    );
+    assert_eq!(
+        validate_setting("engine", " elevenlabs "),
+        Ok("elevenlabs".to_string())
+    );
+    let invalid = validate_setting("engine", "cloud").expect_err("unknown engine is refused");
+    assert!(invalid.contains("elevenlabs"));
+    assert!(invalid.contains("whisper"));
+    assert!(invalid.contains("cloud"));
+
+    assert_eq!(
+        validate_setting("fallback_to_local", "true"),
+        Ok("true".to_string())
+    );
+    assert_eq!(
+        validate_setting("fallback_to_local", " FALSE "),
+        Ok("false".to_string())
+    );
+    let invalid = validate_setting("fallback_to_local", "yes")
+        .expect_err("fallback_to_local only accepts booleans");
+    assert!(invalid.contains("true"));
+    assert!(invalid.contains("false"));
+}
+
+#[gpui_kit::gpui::test]
+fn settings_local_model_missing_downloads_only_on_click_and_becomes_ready(
+    cx: &mut gpui::TestAppContext,
+) {
+    let services = FakeServices::default();
+    services.set_model_status(fake_model_missing());
+    services.set_download_result(Ok(fake_model_ready()));
+    let local = Settings {
+        engine: Engine::Whisper,
+        ..Settings::default()
+    };
+    let (probe, _home, _environment) = background_settings_probe_with(cx, local, services);
+    let main = open_panel_window(cx, &probe, 1200., 1800.);
+    let view = visual(main, cx);
+    let root = root_entity(view, main);
+
+    click(view, "settings-section-dictation");
+    pump_until(cx, view, |view| {
+        view.read(|cx| root.read(cx).settings_model_card_state().0.is_some())
+    });
+    redraw(view);
+    let (status, busy, error) = view.read(|cx| root.read(cx).settings_model_card_state());
+    assert_eq!(status, Some(fake_model_missing()));
+    assert!(!busy);
+    assert!(error.is_none());
+    assert_eq!(
+        probe.services.download_calls(),
+        0,
+        "opening the pane and reading status never auto-downloads"
+    );
+    assert!(view.debug_bounds("settings-missing-requirement").is_some());
+    assert!(view.debug_bounds("settings-model-card").is_some());
+    assert!(view.debug_bounds("settings-model-status").is_some());
+    assert_eq!(
+        view.read(|cx| root.read(cx).settings_model_download_control()),
+        (true, true, "Download")
+    );
+    pump(cx, Some(view));
+    assert_eq!(
+        probe.services.download_calls(),
+        0,
+        "waiting on the timer pump never auto-downloads"
+    );
+
+    click(view, "settings-model-download");
+    pump_until(cx, view, |view| {
+        view.read(|cx| {
+            root.read(cx)
+                .settings_model_card_state()
+                .0
+                .as_ref()
+                .is_some_and(|status| status.is_ready())
+        })
+    });
+    redraw(view);
+    assert_eq!(probe.services.download_calls(), 1);
+    let (status, busy, error) = view.read(|cx| root.read(cx).settings_model_card_state());
+    assert_eq!(status, Some(fake_model_ready()));
+    assert!(!busy);
+    assert!(error.is_none());
+    assert_eq!(
+        status.unwrap().summary_line(),
+        fake_model_ready().summary_line()
+    );
+    assert!(view.debug_bounds("settings-model-card").is_some());
+    assert!(view.debug_bounds("settings-model-status").is_some());
+    assert!(
+        view.debug_bounds("settings-model-download").is_none(),
+        "the Download action is hidden once the model is ready"
+    );
+    assert!(
+        view.debug_bounds("settings-missing-requirement").is_none(),
+        "the missing hint clears once the model is ready"
+    );
+}
+
+#[gpui_kit::gpui::test]
+fn settings_local_model_downloading_shows_progress(cx: &mut gpui::TestAppContext) {
+    let services = FakeServices::default();
+    // The pinned model has an odd byte count, so the helper's percent input
+    // rounds down (50 becomes 49). Use an exact half-full status to prove the
+    // card renders a real 50% progress line.
+    let half = ModelStatusView::Downloading {
+        downloaded: 50_000_000,
+        total: 100_000_000,
+    };
+    services.set_model_status(half.clone());
+    let local = Settings {
+        engine: Engine::Whisper,
+        ..Settings::default()
+    };
+    let (probe, _home, _environment) = background_settings_probe_with(cx, local, services);
+    let main = open_panel_window(cx, &probe, 1200., 1500.);
+    let view = visual(main, cx);
+    let root = root_entity(view, main);
+
+    click(view, "settings-section-dictation");
+    pump_until(cx, view, |view| {
+        view.read(|cx| {
+            root.read(cx)
+                .settings_model_card_state()
+                .0
+                .as_ref()
+                .and_then(|status| status.progress_percent())
+                == Some(50)
+        })
+    });
+    redraw(view);
+    let (status, busy, error) = view.read(|cx| root.read(cx).settings_model_card_state());
+    let status = status.expect("model status seeded through PanelServices");
+    assert_eq!(status, half);
+    assert_eq!(status.progress_percent(), Some(50));
+    assert!(
+        status.summary_line().contains("50%"),
+        "the status line renders the partial-download percentage"
+    );
+    assert!(!busy);
+    assert!(error.is_none());
+    assert!(view.debug_bounds("settings-model-status").is_some());
+    assert!(view.debug_bounds("settings-model-download").is_some());
+    assert!(view.debug_bounds("settings-missing-requirement").is_some());
+    // A `Downloading` status with our own job idle is a stale `.part` from a
+    // crashed/abandoned run: the action stays enabled so the user can restart
+    // the download (the core removes and rewrites the partial file).
+    assert_eq!(
+        view.read(|cx| root.read(cx).settings_model_download_control()),
+        (true, true, "Download")
+    );
+    let bounds = view
+        .debug_bounds("settings-model-download")
+        .expect("Download action draws for a stale partial");
+    let center = Point {
+        x: bounds.origin.x + bounds.size.width / 2.,
+        y: bounds.origin.y + bounds.size.height / 2.,
+    };
+    view.simulate_click(center, Modifiers::default());
+    let (_, busy_after_click, _) = view.read(|cx| root.read(cx).settings_model_card_state());
+    assert!(
+        busy_after_click,
+        "the explicit click starts the download job"
+    );
+    assert_eq!(
+        view.read(|cx| root.read(cx).settings_model_download_control()),
+        (true, false, "Downloading…"),
+        "the action is disabled only while this UI's download job runs"
+    );
+    view.run_until_parked();
+    redraw(view);
+    pump_until(cx, view, |view| {
+        view.read(|cx| {
+            let (status, busy, error) = root.read(cx).settings_model_card_state();
+            !busy && error.is_none() && status.is_some_and(|status| status.is_ready())
+        })
+    });
+    redraw(view);
+    assert_eq!(probe.services.download_calls(), 1);
+    assert_eq!(
+        view.read(|cx| root.read(cx).settings_model_card_state().0),
+        Some(fake_model_ready())
+    );
+    assert!(view.debug_bounds("settings-model-download").is_none());
+    assert!(view.debug_bounds("settings-missing-requirement").is_none());
+}
+
+#[gpui_kit::gpui::test]
+fn settings_model_download_error_shows_safe_text_and_allows_retry(cx: &mut gpui::TestAppContext) {
+    let services = FakeServices::default();
+    services.set_model_status(fake_model_missing());
+    services.set_download_result(Err("simulated network failure".to_string()));
+    let local = Settings {
+        engine: Engine::Whisper,
+        ..Settings::default()
+    };
+    let (probe, _home, _environment) = background_settings_probe_with(cx, local, services);
+    let main = open_panel_window(cx, &probe, 1200., 1800.);
+    let view = visual(main, cx);
+    let root = root_entity(view, main);
+
+    click(view, "settings-section-dictation");
+    pump_until(cx, view, |view| {
+        view.read(|cx| root.read(cx).settings_model_card_state().0.is_some())
+    });
+    redraw(view);
+    click(view, "settings-model-download");
+    pump_until(cx, view, |view| {
+        view.read(|cx| root.read(cx).settings_model_card_state().2.is_some())
+    });
+    redraw(view);
+    assert_eq!(probe.services.download_calls(), 1);
+    let (status, busy, error) = view.read(|cx| root.read(cx).settings_model_card_state());
+    assert!(!busy);
+    let error = error.expect("safe download error");
+    assert!(error.contains("simulated network failure"));
+    assert_eq!(status, Some(fake_model_missing()));
+    assert!(view.debug_bounds("settings-model-error").is_some());
+    assert_eq!(
+        view.read(|cx| root.read(cx).settings_model_download_control()),
+        (true, true, "Retry download")
+    );
+
+    // Retry after replacing the fake outcome; the stale error clears and the
+    // card reaches Ready.
+    probe.services.set_model_status(fake_model_missing());
+    probe.services.set_download_result(Ok(fake_model_ready()));
+    click(view, "settings-model-download");
+    pump_until(cx, view, |view| {
+        view.read(|cx| {
+            let (status, busy, error) = root.read(cx).settings_model_card_state();
+            !busy && error.is_none() && status.is_some_and(|status| status.is_ready())
+        })
+    });
+    redraw(view);
+    assert_eq!(probe.services.download_calls(), 2);
+    assert!(view.debug_bounds("settings-model-error").is_none());
+    assert!(view.debug_bounds("settings-model-download").is_none());
+    assert_eq!(
+        view.read(|cx| root.read(cx).settings_model_card_state().0),
+        Some(fake_model_ready())
+    );
+}
+
+#[gpui_kit::gpui::test]
+fn settings_cloud_without_key_shows_missing_requirement_and_fallback_switch(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (probe, _home, _environment) = background_settings_probe(cx, Settings::default());
+    let main = open_panel_window(cx, &probe, 1200., 2200.);
+    let view = visual(main, cx);
+    let root = root_entity(view, main);
+
+    click(view, "settings-section-dictation");
+    assert!(view.debug_bounds("settings-missing-requirement").is_some());
+    assert!(
+        view.debug_bounds("settings-field-api_key").is_none(),
+        "Dictation does not offer key editing"
+    );
+    click(view, "switch-Fallback to local");
+    assert_eq!(
+        probe
+            .core
+            .settings_changes()
+            .last()
+            .and_then(|changes| changes.get("fallback_to_local"))
+            .map(String::as_str),
+        Some("true")
+    );
+    assert_eq!(
+        probe.host.read_with(cx, |host, _| host.settings().engine),
+        Engine::ElevenLabs
+    );
+    assert_eq!(
+        view.read(|cx| root.read(cx).settings_section_key()),
+        "dictation"
+    );
+}
+
+#[gpui_kit::gpui::test]
+fn settings_cloud_with_key_has_no_missing_requirement_hint(cx: &mut gpui::TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let environment = scratch_environment_with(
+        home.path(),
+        "/opt/warp-scribe/bin/warp-scribe",
+        &[("ELEVENLABS_API_KEY", FAKE_ENV_KEY)],
+    );
+    onboarding::mark_complete(&environment.paths).unwrap();
+    let core = FakeCore::new();
+    core.set_settings_snapshot(warp_scribe_core::settings::SettingsSnapshot::new(
+        &Settings::default(),
+        &environment.paths.settings_file,
+        true,
+    ));
+    let probe = start_probe(
+        cx,
+        core,
+        FakeServices::default(),
+        ProbeOptions {
+            launch: warp_scribe::host::Launch { background: true },
+            initial_section: MainSection::Settings,
+            environment: Some(environment.clone()),
+        },
+    );
+    let main = open_panel_window(cx, &probe, 1200., 1800.);
+    let view = visual(main, cx);
+    click(view, "settings-section-dictation");
+    assert!(
+        view.debug_bounds("settings-row-fallback_to_local")
+            .is_some()
+    );
+    assert!(
+        view.debug_bounds("settings-missing-requirement").is_none(),
+        "a configured key removes the cloud missing-requirement hint"
     );
 }

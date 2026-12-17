@@ -26,8 +26,8 @@ use crate::inject::{
 use crate::key::ApiKey;
 use crate::paths::Paths;
 use crate::provider::{
-    BatchError, BatchOptions, BatchTranscript, LiveOptions, LiveSession, ProviderError,
-    ScribeProvider, TranscriptEvent, TranscriptionProvider,
+    BatchError, BatchOptions, BatchTranscript, EngineProvider, LiveOptions, LiveSession,
+    ProviderError, ScribeProvider, TranscriptEvent, TranscriptionProvider,
 };
 use crate::recovery::{Delivery, RetryAction, RetryBackend, RetryOptions, RetryResult};
 use crate::settings::Settings;
@@ -136,7 +136,7 @@ pub struct SessionConfig {
 impl SessionConfig {
     pub fn from_settings(settings: &Settings, paths: &Paths) -> Self {
         Self {
-            model: settings.model.clone(),
+            model: settings.display_model(),
             reconnect_context: settings.reconnect_context,
             recordings_dir: paths.recordings_dir.clone(),
             heartbeat: Duration::from_secs(2),
@@ -152,7 +152,7 @@ impl SessionConfig {
     /// Apply live settings without changing where recordings are spooled or
     /// the heartbeat cadence. Cue playback follows `tones` immediately.
     pub fn apply_settings(&mut self, settings: &Settings) {
-        self.model = settings.model.clone();
+        self.model = settings.display_model();
         self.reconnect_context = settings.reconnect_context;
         self.drain_timeout = crate::provider::DRAIN_TIMEOUT + DRAIN_GRACE;
         if let Some(player) = &mut self.cue_player {
@@ -347,16 +347,19 @@ impl RealtimeConnector {
         )
     }
 
-    pub fn options(&self) -> &LiveOptions {
-        &self.options
+    /// The production engine-aware connector: Scribe or the local Whisper
+    /// Medium model according to `settings.engine`, with the retry fallback
+    /// flag carried in the options.
+    pub fn for_engine(settings: &Settings, paths: &Paths, key: Option<ApiKey>) -> Self {
+        Self::new(
+            Arc::new(EngineProvider::new(paths.models_dir.clone())),
+            LiveOptions::from_settings(settings),
+            key,
+        )
     }
 
-    fn key(&self) -> Result<&ApiKey, ProviderError> {
-        self.key.as_ref().ok_or_else(|| {
-            ProviderError::Connect(
-                "no ElevenLabs API key; run `warp-scribe-cli config check`".to_string(),
-            )
-        })
+    pub fn options(&self) -> &LiveOptions {
+        &self.options
     }
 }
 
@@ -364,17 +367,17 @@ impl Connector for RealtimeConnector {
     type Client = Box<dyn LiveSession>;
 
     async fn connect(&mut self) -> Result<Self::Client, ProviderError> {
-        let key = self.key()?;
-        self.provider.connect_live(&self.options, key, None).await
+        self.provider
+            .connect_live(&self.options, self.key.as_ref(), None)
+            .await
     }
 
     async fn reconnect(
         &mut self,
         previous_text: Option<String>,
     ) -> Result<Self::Client, ProviderError> {
-        let key = self.key()?;
         self.provider
-            .connect_live(&self.options, key, previous_text)
+            .connect_live(&self.options, self.key.as_ref(), previous_text)
             .await
     }
 
@@ -393,19 +396,16 @@ impl Connector for RealtimeConnector {
         file_name: &str,
         wav: &[u8],
     ) -> Result<BatchTranscript, BatchError> {
-        let Some(key) = self.key.as_ref() else {
-            return Err(BatchError::Connect(
-                "no ElevenLabs API key; run `warp-scribe-cli config check`".to_string(),
-            ));
-        };
         let options = BatchOptions {
             language: self.options.language.clone(),
             keyterms: self.options.keyterms.clone(),
             no_verbatim: true,
             numbers_format: Some("digits"),
+            engine: self.options.engine,
+            local_fallback: self.options.fallback_to_local,
         };
         self.provider
-            .transcribe_batch(file_name, wav, key, &options)
+            .transcribe_batch(file_name, wav, self.key.as_ref(), &options)
             .await
     }
 }

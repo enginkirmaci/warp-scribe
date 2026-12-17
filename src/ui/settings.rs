@@ -18,6 +18,7 @@
 //! field set stay unchanged.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -30,7 +31,7 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use warp_scribe_core::doctor::{Level, Report};
 use warp_scribe_core::key;
 use warp_scribe_core::settings as core_settings;
-use warp_scribe_core::settings::Settings;
+use warp_scribe_core::settings::{Engine, Settings};
 use warpui_kit_core::palette;
 use warpui_kit_core::settings as kit;
 use warpui_kit_core::shell;
@@ -39,7 +40,7 @@ use warpui_kit_core::{field, scroll};
 use super::widgets::{keyboard_button, keyboard_segmented};
 use super::window::MainWindow;
 use crate::host::{Host, MainSection};
-use crate::panel::{KeyJobOutcome, run_key_job};
+use crate::panel::{KeyJobOutcome, ModelStatusView, run_key_job};
 use crate::theme;
 
 /// The clipboard disclosure shown on the Injection pane.
@@ -52,6 +53,26 @@ pub const CLIPBOARD_NOTE: &str = "Windows insertion: when target-guarded Unicode
 pub const PASTE_SETTLE_DESC: &str = "Guarded-paste-only and currently inert: under the v0.1 clipboard-only route no synthetic paste is sent, so this delay is not used.";
 #[cfg(windows)]
 pub const PASTE_SETTLE_DESC: &str = "Inert on Windows: no synthetic paste is sent and no clipboard settle delay is used; the fallback only copies the uncommitted remainder once.";
+
+/// The honest two-engine disclosure shown at the top of the Dictation pane.
+pub const PROVIDER_NOTE: &str = "Two selectable engines. ElevenLabs Scribe (cloud) sends dictation audio to ElevenLabs and needs an API key; if the server rejects the configured model as unavailable, a live take retries once with scribe_v2_realtime and batch retries use scribe_v3, then scribe_v2, and the background filter, multilang mode and keepalive options are Scribe v3 Live only and are omitted on the fallback model. Whisper Medium (local) runs in-process on this machine's CPU, needs no API key, never sends dictation audio over the network, and uses the pinned q8_0 model (about 0.8 GB) that is downloaded only when you ask.";
+/// The engine selector's description: what each choice requires.
+pub const ENGINE_ROW_DESC: &str = "Applies to the next take. Cloud uses ElevenLabs Scribe and the API key; local runs Whisper Medium in-process on this machine with no API key and never sends dictation audio over the network.";
+/// The retry-only local fallback copy for the cloud engine.
+pub const FALLBACK_TO_LOCAL_DESC: &str = "Off by default. Only affects retry of a failed cloud take (UI Retry / retry-last): when the verified local Whisper Medium model is ready, that retry runs locally. There is no mid-take switch and no take-start fallback; if the local retry also fails, the WAV stays spooled and no automatic cloud retry happens.";
+/// Shown while the cloud engine is selected and no key is present.
+pub const CLOUD_MISSING_KEY_HINT: &str = "Cloud dictation needs an ElevenLabs API key; add or verify it in Settings → General (or ELEVENLABS_API_KEY).";
+/// Language copy for the local engine.
+pub const WHISPER_LANGUAGE_DESC: &str = "`auto` lets Whisper detect the language; a 2–3 letter code such as `tr` pins it (the MVP does not force a language).";
+/// Keyterms copy for the local engine.
+pub const WHISPER_KEYTERMS_DESC: &str = "Comma-separated names, products or jargon used as Whisper initial-prompt hotwords. Up to 100 terms, 50 characters each and 1000 characters total. Applying keyterms during a take is sent live; local hotwords do not incur the Scribe keyterm surcharge.";
+/// The local model card's static description.
+pub const MODEL_CARD_DESC: &str = "Pinned Whisper Medium q8_0 model (about 0.8 GB). No model is bundled; the download starts only when you click the button and finishes with a size and checksum check.";
+/// Local missing-model hints, shown until the model is verified ready.
+pub const LOCAL_MODEL_MISSING_HINT: &str = "Local dictation needs the Whisper Medium model; use Download below (or place the pinned q8_0 file in ~/.warp/scribe/models/). No API key is needed.";
+pub const LOCAL_MODEL_INVALID_HINT: &str =
+    "Local dictation needs a valid Whisper Medium model; retry the download below.";
+pub const LOCAL_MODEL_DOWNLOADING_HINT: &str = "Local dictation needs the Whisper Medium model; a partial download is present but not verified yet. Finish or restart it with Download.";
 
 #[cfg(windows)]
 const WINDOWS_START_AT_LOGIN_DESC: &str = "Start Warp Scribe in the background when you sign in to Windows by launching the current executable with --background. Off removes the per-user startup entry. Takes effect live.";
@@ -147,6 +168,20 @@ pub struct DoctorUi {
     pub started: bool,
 }
 
+/// The local Whisper Medium model card's UI state. `status` is seeded through
+/// `PanelServices::model_status` off the foreground thread; the UI never reads
+/// the filesystem or hashes the model.
+#[derive(Default)]
+pub struct ModelCardUi {
+    pub status: Option<ModelStatusView>,
+    pub busy: bool,
+    pub error: Option<String>,
+    pub status_loading: bool,
+    pub status_generation: u64,
+    pub last_engine: Option<Engine>,
+    pub refresh_due: bool,
+}
+
 /// The app-owned state of the Settings view.
 pub struct SettingsUi {
     pub section: SettingsSection,
@@ -184,6 +219,9 @@ pub struct SettingsUi {
     pub key_verified: Option<String>,
     pub key_error: Option<String>,
     pub key_notice: Option<String>,
+    // local Whisper Medium model card
+    pub model_card: ModelCardUi,
+    pub host_was_in_settings: bool,
     // diagnostics
     pub doctor: DoctorUi,
 }
@@ -331,9 +369,11 @@ impl SettingsUi {
             "section:history",
             "section:feedback",
             "section:diagnostics",
+            "segment:engine",
             "segment:commit",
             "segment:inject",
             "segment:clipboard",
+            "model_download",
             "open_onboarding",
             "open_history",
             "open_diagnostics",
@@ -379,6 +419,8 @@ impl SettingsUi {
             key_verified: None,
             key_error: None,
             key_notice: None,
+            model_card: ModelCardUi::default(),
+            host_was_in_settings: true,
             doctor: DoctorUi::default(),
         }
     }
@@ -425,6 +467,7 @@ pub fn validate_setting(key: &str, raw: &str) -> Result<String, String> {
             .map_err(|_| format!("{name} must be a whole number, not `{raw}`"))
     };
     match key {
+        "engine" => core_settings::validate_engine(raw),
         "model" => core_settings::validate_model(raw),
         "language" => core_settings::validate_language(raw),
         "commit" => core_settings::validate_commit(raw),
@@ -464,6 +507,7 @@ pub fn validate_setting(key: &str, raw: &str) -> Result<String, String> {
         | "close_to_tray"
         | "show_popup"
         | "reduce_motion"
+        | "fallback_to_local"
         | "filter_background_audio"
         | "multilang_mode"
         | "reconnect_context"
@@ -600,6 +644,7 @@ fn setting_bool(settings: &Settings, key: &str) -> bool {
         "close_to_tray" => settings.close_to_tray,
         "show_popup" => settings.show_popup,
         "reduce_motion" => settings.reduce_motion,
+        "fallback_to_local" => settings.fallback_to_local,
         "filter_background_audio" => settings.filter_background_audio,
         "multilang_mode" => settings.multilang_mode,
         "reconnect_context" => settings.reconnect_context,
@@ -614,6 +659,7 @@ fn setting_bool(settings: &Settings, key: &str) -> bool {
 
 fn setting_string(settings: &Settings, key: &str) -> String {
     match key {
+        "engine" => settings.engine.as_str().to_string(),
         "commit" => settings.commit.clone(),
         "inject" => settings.inject.as_str().to_string(),
         "clipboard" => settings.clipboard.as_str().to_string(),
@@ -623,6 +669,7 @@ fn setting_string(settings: &Settings, key: &str) -> String {
 
 fn display_value(settings: &Settings, key: &str) -> String {
     match key {
+        "engine" => settings.engine.as_str().to_string(),
         "model" => settings.model.clone(),
         "language" => settings.language.clone(),
         "vad_silence_threshold_secs" => settings.vad_silence_threshold_secs.to_string(),
@@ -701,6 +748,18 @@ impl MainWindow {
             self.settings_ui.last_host_notice = host_notice.clone();
             self.settings_ui.host_notice = host_notice;
         }
+        // Returning to Settings while the Dictation pane is the active one
+        // counts as opening the pane again; the render pump starts the
+        // off-foreground model status read (a Host method has no window
+        // context to spawn one itself).
+        let in_settings = host.section() == MainSection::Settings;
+        if in_settings
+            && !self.settings_ui.host_was_in_settings
+            && self.settings_ui.section == SettingsSection::Dictation
+        {
+            self.settings_ui.model_card.refresh_due = true;
+        }
+        self.settings_ui.host_was_in_settings = in_settings;
     }
 
     /// Refresh text fields from the live settings document when it changed
@@ -827,6 +886,9 @@ impl MainWindow {
             && !self.settings_ui.doctor.busy
         {
             self.settings_refresh_doctor(cx);
+        }
+        if section == SettingsSection::Dictation {
+            self.settings_refresh_model_status(cx);
         }
         cx.notify();
     }
@@ -999,6 +1061,187 @@ impl MainWindow {
             },
         );
     }
+
+    /// Read the local model status off the foreground thread. The read may
+    /// hash the model file once per process, so it always runs through
+    /// `PanelServices::model_status` on the background executor.
+    fn settings_refresh_model_status(&mut self, cx: &mut Context<Self>) {
+        let card = &self.settings_ui.model_card;
+        if card.busy || card.status_loading {
+            return;
+        }
+        let Some(environment) = self.host.read(cx).environment().cloned() else {
+            self.settings_ui.model_card.status = Some(ModelStatusView::Invalid {
+                reason: "the app data folder is unavailable".to_string(),
+            });
+            self.settings_ui.model_card.status_loading = false;
+            cx.notify();
+            return;
+        };
+        let services = self.host.read(cx).panel_services();
+        let generation = self
+            .settings_ui
+            .model_card
+            .status_generation
+            .wrapping_add(1);
+        self.settings_ui.model_card.status_generation = generation;
+        self.settings_ui.model_card.status_loading = true;
+        spawn_polled(
+            cx,
+            move || services.model_status(&environment.env),
+            move |this, status, cx| {
+                let card = &mut this.settings_ui.model_card;
+                if card.status_generation == generation {
+                    card.status = Some(status);
+                    card.status_loading = false;
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    /// Whether the model card shows its Download action, whether the action is
+    /// enabled, and the button's label. A ready model hides the action; while
+    /// a download is running the action is disabled; after an error it offers
+    /// a retry and is enabled again once the job has stopped.
+    fn settings_model_download_view(&self) -> (bool, bool, &'static str) {
+        let card = &self.settings_ui.model_card;
+        if card.status.as_ref().is_some_and(ModelStatusView::is_ready) {
+            return (false, false, "Download");
+        }
+        // `Downloading` alone can be a stale `.part` left by a crashed or
+        // abandoned download, not this UI's job. Only our own busy flag
+        // disables the action; otherwise Download/Retry stays enabled so the
+        // user can restart it (download_model removes and restarts the
+        // partial file).
+        let label = if card.busy {
+            "Downloading…"
+        } else if card.error.is_some() {
+            "Retry download"
+        } else {
+            "Download"
+        };
+        (true, !card.busy, label)
+    }
+
+    /// Explicit local model download. Never called automatically: only the
+    /// model card's button reaches this. The blocking download runs on the
+    /// background executor while a second background task samples
+    /// `model_status` for `.part` progress; a foreground timer publishes the
+    /// latest sample and stops when the download job finishes.
+    fn settings_start_model_download(&mut self, cx: &mut Context<Self>) {
+        if self.settings_ui.model_card.busy {
+            return;
+        }
+        let Some(environment) = self.host.read(cx).environment().cloned() else {
+            self.settings_ui.model_card.error = Some(
+                "The app data folder is unavailable, so the model cannot be downloaded."
+                    .to_string(),
+            );
+            cx.notify();
+            return;
+        };
+        let services = self.host.read(cx).panel_services();
+        {
+            let card = &mut self.settings_ui.model_card;
+            card.busy = true;
+            card.error = None;
+            card.status_loading = false;
+            card.status_generation = card.status_generation.wrapping_add(1);
+        }
+        cx.notify();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let latest: Arc<Mutex<Option<ModelStatusView>>> = Arc::new(Mutex::new(None));
+        let result: Arc<Mutex<Option<Result<ModelStatusView, String>>>> =
+            Arc::new(Mutex::new(None));
+
+        let download_services = Arc::clone(&services);
+        let download_env = environment.env.clone();
+        let download_result = Arc::clone(&result);
+        let download_stop = Arc::clone(&stop);
+        cx.background_executor()
+            .spawn(async move {
+                let outcome = download_services.download_model(&download_env);
+                *download_result
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(outcome);
+                download_stop.store(true, Ordering::Release);
+            })
+            .detach();
+
+        let poll_services = Arc::clone(&services);
+        let poll_env = environment.env.clone();
+        let poll_latest = Arc::clone(&latest);
+        let poll_stop = Arc::clone(&stop);
+        let executor = cx.background_executor().clone();
+        cx.background_executor()
+            .spawn(async move {
+                loop {
+                    if poll_stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let status = poll_services.model_status(&poll_env);
+                    *poll_latest
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(status);
+                    executor.timer(Duration::from_millis(200)).await;
+                }
+            })
+            .detach();
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(200))
+                    .await;
+                let latest = latest
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone();
+                let outcome = result
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
+                let done = outcome.is_some();
+                let _ = this.update(cx, |this, cx| {
+                    let mut refresh_after_error = false;
+                    {
+                        let card = &mut this.settings_ui.model_card;
+                        if card.busy
+                            && let Some(status) = latest
+                        {
+                            card.status = Some(status);
+                        }
+                        if let Some(outcome) = outcome {
+                            card.busy = false;
+                            match outcome {
+                                Ok(status) => {
+                                    card.status = Some(status);
+                                    card.error = None;
+                                    card.status_loading = false;
+                                }
+                                Err(error) => {
+                                    card.error = Some(error);
+                                    refresh_after_error = true;
+                                }
+                            }
+                        }
+                    }
+                    if refresh_after_error {
+                        // A failed download can leave a stale or missing
+                        // status; read it again off the foreground thread.
+                        this.settings_refresh_model_status(cx);
+                    }
+                    cx.notify();
+                });
+                if done {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
 }
 
 // ---- rendering -------------------------------------------------------------
@@ -1016,6 +1259,19 @@ impl MainWindow {
             && !self.settings_ui.doctor.busy
         {
             self.settings_refresh_doctor(cx);
+        }
+        if active == SettingsSection::Dictation {
+            let engine = self.host.read(cx).settings().engine;
+            let (engine_changed, due) = {
+                let card = &mut self.settings_ui.model_card;
+                let changed = card.last_engine != Some(engine);
+                card.last_engine = Some(engine);
+                (changed, std::mem::take(&mut card.refresh_due))
+            };
+            let needs_status = self.settings_ui.model_card.status.is_none();
+            if due || (engine_changed && engine == Engine::Whisper) || needs_status {
+                self.settings_refresh_model_status(cx);
+            }
         }
 
         let nav = self.render_settings_nav(active, cx);
@@ -1584,6 +1840,20 @@ impl MainWindow {
                 first = false;
             }};
         }
+        let engine = self.host.read(cx).settings().engine;
+        push!(self.settings_segmented_row(
+            "engine",
+            "Dictation engine",
+            ENGINE_ROW_DESC,
+            "settings-engine",
+            "segment:engine",
+            &[
+                ("elevenlabs", "ElevenLabs (cloud)"),
+                ("whisper", "Whisper Medium (local)"),
+            ],
+            first,
+            cx,
+        ));
         rows.push(
             div()
                 .debug_selector(|| "settings-provider-note".into())
@@ -1592,100 +1862,231 @@ impl MainWindow {
                 .whitespace_normal()
                 .text_size(px(theme::font_meta()))
                 .text_color(theme::text_dim())
-                .child("One provider: ElevenLabs Scribe Realtime. If the server rejects the configured model as unavailable, a live take retries once with scribe_v2_realtime; batch retries use scribe_v3, then scribe_v2. The background filter, multilang mode and keepalive options are Scribe v3 Live only and are omitted on the fallback model.")
+                .child(PROVIDER_NOTE)
                 .into_any_element(),
         );
-        push!(self.settings_text_row(
-            "model",
-            "Model",
-            "Live model id (1–64 letters, digits, `.`, `_` or `-`). The fallback is automatic and is never a second provider.",
-            first,
-            window,
-            cx,
-        ));
-        push!(self.settings_text_row(
-            "language",
-            "Language",
-            "`auto` lets Scribe detect the language, or use a 2–3 letter code such as `tr`.",
-            first,
-            window,
-            cx,
-        ));
-        push!(self.settings_segmented_row(
-            "commit",
-            "Commit strategy",
-            "turn_prediction lets Scribe v3 Live decide when a turn ends; vad uses the silence threshold; manual still commits when the take stops.",
-            "settings-commit",
-            "segment:commit",
-            &[
-                ("turn_prediction", "Turn prediction"),
-                ("vad", "VAD"),
-                ("manual", "Manual"),
-            ],
-            first,
-            cx,
-        ));
-        push!(self.settings_text_row(
-            "vad_silence_threshold_secs",
-            "VAD silence (seconds)",
-            "0.192–3.0. Silence at which the server commits a segment when turn prediction has not.",
-            first,
-            window,
-            cx,
-        ));
-        push!(self.settings_stack_text_row(
-            "keyterms",
-            "Keyterms",
-            "Comma-separated names, products or jargon. Up to 100 terms, 50 characters each and 1000 characters total. Applying keyterms during a take is sent live; a non-empty list incurs the API's keyterm surcharge while it applies.",
-            first,
-            window,
-            cx,
-        ));
-        push!(self.settings_stack_text_row(
-            "secondary_languages",
-            "Secondary languages",
-            "Comma-separated 2–3 letter codes (up to 10, duplicates dropped) that narrow detection around the main language. Not a translation feature.",
-            first,
-            window,
-            cx,
-        ));
-        push!(self.settings_switch_row(
-            "filter_background_audio",
-            "Filter background audio",
-            "Ask the server's voice-activity detector to ignore nearby conversations. Scribe v3 Live only; omitted on the fallback model.",
-            first,
-            cx,
-        ));
-        push!(self.settings_switch_row(
-            "multilang_mode",
-            "Multilang mode",
-            "Follow speakers who switch language mid-sentence, each in its own script. Scribe v3 Live only; omitted on the fallback model.",
-            first,
-            cx,
-        ));
-        push!(self.settings_text_row(
-            "keepalive_interval_ms",
-            "Keepalive interval (ms)",
-            "0 (off) or 500–10000. Scribe v3 Live only; useful behind proxies that close idle sockets.",
-            first,
-            window,
-            cx,
-        ));
-        push!(self.settings_switch_row(
-            "reconnect_context",
-            "Reconnect context",
-            "When the realtime socket drops mid-take, reconnect and send the last 50 characters already shown so the sentence continues (audio up to two seconds is replayed).",
-            first,
-            cx,
-        ));
-        push!(self.settings_text_row(
-            "max_session_secs",
-            "Max session (seconds)",
-            "Positive integer. Stop recording at this limit even if the hold key was not released; the take is still transcribed.",
-            first,
-            window,
-            cx,
-        ));
+        match engine {
+            Engine::ElevenLabs => {
+                if !self.settings_ui.key_present {
+                    push!(
+                        div()
+                            .pb_1()
+                            .child(message_line(
+                                SharedString::from("settings-missing-requirement"),
+                                CLOUD_MISSING_KEY_HINT.to_string(),
+                                palette::WARN,
+                            ))
+                            .into_any_element()
+                    );
+                }
+                push!(self.settings_text_row(
+                    "model",
+                    "Model",
+                    "Live model id (1–64 letters, digits, `.`, `_` or `-`). The fallback is automatic and is never a second provider.",
+                    first,
+                    window,
+                    cx,
+                ));
+                push!(self.settings_text_row(
+                    "language",
+                    "Language",
+                    "`auto` lets Scribe detect the language, or use a 2–3 letter code such as `tr`.",
+                    first,
+                    window,
+                    cx,
+                ));
+                push!(self.settings_segmented_row(
+                    "commit",
+                    "Commit strategy",
+                    "turn_prediction lets Scribe v3 Live decide when a turn ends; vad uses the silence threshold; manual still commits when the take stops.",
+                    "settings-commit",
+                    "segment:commit",
+                    &[
+                        ("turn_prediction", "Turn prediction"),
+                        ("vad", "VAD"),
+                        ("manual", "Manual"),
+                    ],
+                    first,
+                    cx,
+                ));
+                push!(self.settings_text_row(
+                    "vad_silence_threshold_secs",
+                    "VAD silence (seconds)",
+                    "0.192–3.0. Silence at which the server commits a segment when turn prediction has not.",
+                    first,
+                    window,
+                    cx,
+                ));
+                push!(self.settings_stack_text_row(
+                    "keyterms",
+                    "Keyterms",
+                    "Comma-separated names, products or jargon. Up to 100 terms, 50 characters each and 1000 characters total. Applying keyterms during a take is sent live; a non-empty list incurs the API's keyterm surcharge while it applies.",
+                    first,
+                    window,
+                    cx,
+                ));
+                push!(self.settings_stack_text_row(
+                    "secondary_languages",
+                    "Secondary languages",
+                    "Comma-separated 2–3 letter codes (up to 10, duplicates dropped) that narrow detection around the main language. Not a translation feature.",
+                    first,
+                    window,
+                    cx,
+                ));
+                push!(self.settings_switch_row(
+                    "filter_background_audio",
+                    "Filter background audio",
+                    "Ask the server's voice-activity detector to ignore nearby conversations. Scribe v3 Live only; omitted on the fallback model.",
+                    first,
+                    cx,
+                ));
+                push!(self.settings_switch_row(
+                    "multilang_mode",
+                    "Multilang mode",
+                    "Follow speakers who switch language mid-sentence, each in its own script. Scribe v3 Live only; omitted on the fallback model.",
+                    first,
+                    cx,
+                ));
+                push!(self.settings_text_row(
+                    "keepalive_interval_ms",
+                    "Keepalive interval (ms)",
+                    "0 (off) or 500–10000. Scribe v3 Live only; useful behind proxies that close idle sockets.",
+                    first,
+                    window,
+                    cx,
+                ));
+                push!(self.settings_switch_row(
+                    "reconnect_context",
+                    "Reconnect context",
+                    "When the realtime socket drops mid-take, reconnect and send the last 50 characters already shown so the sentence continues (audio up to two seconds is replayed).",
+                    first,
+                    cx,
+                ));
+                push!(self.settings_switch_row(
+                    "fallback_to_local",
+                    "Fallback to local",
+                    FALLBACK_TO_LOCAL_DESC,
+                    first,
+                    cx,
+                ));
+                push!(self.settings_text_row(
+                    "max_session_secs",
+                    "Max session (seconds)",
+                    "Positive integer. Stop recording at this limit even if the hold key was not released; the take is still transcribed.",
+                    first,
+                    window,
+                    cx,
+                ));
+            }
+            Engine::Whisper => {
+                let status = self.settings_ui.model_card.status.clone();
+                let error = self.settings_ui.model_card.error.clone();
+                let (show_download, download_enabled, download_label) =
+                    self.settings_model_download_view();
+                let status_text = match &status {
+                    Some(status) => status.summary_line(),
+                    None => "Checking Whisper Medium model status…".to_string(),
+                };
+                let mut card_control = div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .w_full()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .text_size(px(theme::font_meta()))
+                            .text_color(theme::text_dim())
+                            .child(MODEL_CARD_DESC),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| "settings-model-status".into())
+                            .min_w_0()
+                            .whitespace_normal()
+                            .text_size(px(theme::font_body()))
+                            .text_color(theme::text())
+                            .child(status_text),
+                    );
+                if let Some(error) = error {
+                    card_control = card_control.child(message_line(
+                        SharedString::from("settings-model-error"),
+                        format!("Model download failed: {error}"),
+                        palette::DANGER,
+                    ));
+                }
+                if show_download {
+                    let download = self.settings_action_button(
+                        "settings-model-download",
+                        download_label,
+                        warpui_kit_core::controls::BtnKind::Primary(theme::on_accent()),
+                        download_enabled,
+                        "model_download",
+                        cx,
+                        |this, cx| this.settings_start_model_download(cx),
+                    );
+                    card_control = card_control.child(div().flex().child(download));
+                }
+                let card = div()
+                    .debug_selector(|| "settings-model-card".into())
+                    .child(kit::stack_row(
+                        row_id("model_card"),
+                        "Whisper Medium model",
+                        card_control,
+                        first,
+                    ))
+                    .into_any_element();
+                push!(card);
+                if let Some(status) = &status
+                    && !status.is_ready()
+                {
+                    let hint = match status {
+                        ModelStatusView::Missing => LOCAL_MODEL_MISSING_HINT,
+                        ModelStatusView::Downloading { .. } => LOCAL_MODEL_DOWNLOADING_HINT,
+                        ModelStatusView::Invalid { .. } => LOCAL_MODEL_INVALID_HINT,
+                        ModelStatusView::Ready { .. } => "",
+                    };
+                    if !hint.is_empty() {
+                        push!(
+                            div()
+                                .pb_1()
+                                .child(message_line(
+                                    SharedString::from("settings-missing-requirement"),
+                                    hint.to_string(),
+                                    palette::WARN,
+                                ))
+                                .into_any_element()
+                        );
+                    }
+                }
+                push!(self.settings_text_row(
+                    "language",
+                    "Language",
+                    WHISPER_LANGUAGE_DESC,
+                    first,
+                    window,
+                    cx,
+                ));
+                push!(self.settings_stack_text_row(
+                    "keyterms",
+                    "Keyterms",
+                    WHISPER_KEYTERMS_DESC,
+                    first,
+                    window,
+                    cx,
+                ));
+                push!(self.settings_text_row(
+                    "max_session_secs",
+                    "Max session (seconds)",
+                    "Positive integer. Stop recording at this limit even if the hold key was not released; the take is still transcribed.",
+                    first,
+                    window,
+                    cx,
+                ));
+            }
+        }
         let _ = first;
         rows
     }
@@ -2096,6 +2497,24 @@ impl MainWindow {
     #[doc(hidden)]
     pub fn settings_doctor_report(&self) -> Option<Report> {
         self.settings_ui.doctor.report.clone()
+    }
+
+    /// `(status, busy, error)`: the model card state seeded through
+    /// `PanelServices::model_status` / `download_model`. Safe sentences only;
+    /// the UI never reads the filesystem itself.
+    #[doc(hidden)]
+    pub fn settings_model_card_state(&self) -> (Option<ModelStatusView>, bool, Option<String>) {
+        (
+            self.settings_ui.model_card.status.clone(),
+            self.settings_ui.model_card.busy,
+            self.settings_ui.model_card.error.clone(),
+        )
+    }
+
+    /// `(shown, enabled, label)` for the model card's Download action.
+    #[doc(hidden)]
+    pub fn settings_model_download_control(&self) -> (bool, bool, &'static str) {
+        self.settings_model_download_view()
     }
 }
 

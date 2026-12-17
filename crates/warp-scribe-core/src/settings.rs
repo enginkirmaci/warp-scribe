@@ -108,6 +108,31 @@ impl std::fmt::Display for ClipboardMode {
     }
 }
 
+/// Which dictation engine runs the take. `elevenlabs` is the cloud Scribe
+/// path (the default); `whisper` is the in-process local Whisper Medium model.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Engine {
+    #[default]
+    ElevenLabs,
+    Whisper,
+}
+
+impl Engine {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ElevenLabs => "elevenlabs",
+            Self::Whisper => "whisper",
+        }
+    }
+}
+
+impl std::fmt::Display for Engine {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
 /// A remembered main-window box in window pixels, the shape the suite's other
 /// windows store (`{x, y, w, h}`). The rules match `warp-notes`: a side under
 /// the 640x480 window floor is dropped, origins are clamped to a sane range
@@ -141,6 +166,12 @@ impl WindowBox {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    /// The dictation engine: ElevenLabs Scribe (default) or the local Whisper
+    /// Medium model.
+    pub engine: Engine,
+    /// When the engine is ElevenLabs, a failed take's retry may use the
+    /// verified local model instead of the cloud batch endpoint (default off).
+    pub fallback_to_local: bool,
     pub model: String,
     pub language: String,
     pub commit: String,
@@ -178,6 +209,8 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            engine: Engine::ElevenLabs,
+            fallback_to_local: false,
             model: "scribe_v3_live".to_string(),
             language: "auto".to_string(),
             commit: "turn_prediction".to_string(),
@@ -231,7 +264,9 @@ pub const PANEL_FIELDS: [&str; 14] = [
 /// Every app setting and switch, accepted by
 /// [`apply_changes`]. `keep_audio`, `key_file` and the old `osd` name are not
 /// settings in Warp Scribe.
-pub const FIELDS: [&str; 26] = [
+pub const FIELDS: [&str; 28] = [
+    "engine",
+    "fallback_to_local",
     "model",
     "language",
     "commit",
@@ -302,6 +337,15 @@ pub enum SettingsError {
 }
 
 impl Settings {
+    /// The model identifier recorded in status/history for the active engine:
+    /// the configured Scribe model, or the single pinned local model.
+    pub fn display_model(&self) -> String {
+        match self.engine {
+            Engine::ElevenLabs => self.model.clone(),
+            Engine::Whisper => crate::whisper::MODEL_ID.to_string(),
+        }
+    }
+
     /// Load the settings document.
     ///
     /// A missing file is valid and yields defaults. A newer schema, malformed
@@ -664,6 +708,16 @@ pub fn validate_language(raw: &str) -> Result<String, String> {
     })
 }
 
+/// Validate the dictation engine name (`elevenlabs` or `whisper`).
+pub fn validate_engine(raw: &str) -> Result<String, String> {
+    match raw.trim() {
+        "elevenlabs" | "whisper" => Ok(raw.trim().to_string()),
+        other => Err(format!(
+            "engine must be `elevenlabs` or `whisper`, not `{other}`"
+        )),
+    }
+}
+
 /// Validate the commit strategy name.
 pub fn validate_commit(raw: &str) -> Result<String, String> {
     let raw = raw.trim();
@@ -815,6 +869,16 @@ pub fn parse_clipboard_mode(raw: &str) -> Result<ClipboardMode, String> {
     }
 }
 
+fn parse_engine(raw: &str) -> Result<Engine, SettingsError> {
+    match raw.trim() {
+        "elevenlabs" => Ok(Engine::ElevenLabs),
+        "whisper" => Ok(Engine::Whisper),
+        other => Err(invalid(format!(
+            "engine must be `elevenlabs` or `whisper`, not `{other}`"
+        ))),
+    }
+}
+
 fn parse_inject(raw: &str) -> Result<InjectMode, SettingsError> {
     parse_inject_mode(raw).map_err(invalid)
 }
@@ -838,6 +902,8 @@ fn parse_u64(key: &str, raw: &str) -> Result<u64, SettingsError> {
 fn apply_change(settings: &mut Settings, key: &str, raw: &str) -> Result<(), SettingsError> {
     let raw = raw.trim();
     match key {
+        "engine" => settings.engine = parse_engine(raw)?,
+        "fallback_to_local" => settings.fallback_to_local = parse_bool(key, raw)?,
         "model" => settings.model = validate_model(raw).map_err(invalid)?,
         "language" => settings.language = validate_language(raw).map_err(invalid)?,
         "commit" => settings.commit = validate_commit(raw).map_err(invalid)?,

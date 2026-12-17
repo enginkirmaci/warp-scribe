@@ -313,14 +313,21 @@ fn closed_early() -> ProviderError {
     ProviderError::Transport("the connection closed before the audio finished".to_string())
 }
 
+/// The missing-key sentence shared by every cloud entry point. Local engine
+/// paths never pass through this check.
+pub const MISSING_KEY: &str = "no ElevenLabs API key; run `warp-scribe-cli config check`";
+
 impl TranscriptionProvider for ScribeProvider {
     fn connect_live<'a>(
         &'a self,
         options: &'a LiveOptions,
-        key: &'a ApiKey,
+        key: Option<&'a ApiKey>,
         previous_text: Option<String>,
     ) -> ProviderFuture<'a, Result<Box<dyn LiveSession>, ProviderError>> {
         Box::pin(async move {
+            let Some(key) = key else {
+                return Err(ProviderError::Connect(MISSING_KEY.to_string()));
+            };
             let session = self
                 .connect_with_context(options, key, previous_text)
                 .await?;
@@ -332,10 +339,13 @@ impl TranscriptionProvider for ScribeProvider {
         &'a self,
         file_name: &'a str,
         wav: &'a [u8],
-        key: &'a ApiKey,
+        key: Option<&'a ApiKey>,
         options: &'a BatchOptions,
     ) -> ProviderFuture<'a, Result<BatchTranscript, BatchError>> {
         Box::pin(async move {
+            let Some(key) = key else {
+                return Err(BatchError::Connect(MISSING_KEY.to_string()));
+            };
             ScribeProvider::transcribe_batch(self, file_name, wav, key, options).await
         })
     }
@@ -343,9 +353,14 @@ impl TranscriptionProvider for ScribeProvider {
     fn verify_key<'a>(
         &'a self,
         options: &'a LiveOptions,
-        key: &'a ApiKey,
+        key: Option<&'a ApiKey>,
     ) -> ProviderFuture<'a, Result<VerifiedKey, ProviderError>> {
-        Box::pin(async move { ScribeProvider::verify_key(self, options, key).await })
+        Box::pin(async move {
+            let Some(key) = key else {
+                return Err(ProviderError::Connect(MISSING_KEY.to_string()));
+            };
+            ScribeProvider::verify_key(self, options, key).await
+        })
     }
 }
 

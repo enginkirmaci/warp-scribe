@@ -70,6 +70,8 @@ pub struct Paths {
     pub history_file: PathBuf,
     pub key_file: PathBuf,
     pub recordings_dir: PathBuf,
+    /// `~/.warp/scribe/models` — the explicitly downloaded local Whisper model.
+    pub models_dir: PathBuf,
     pub media_pause_file: PathBuf,
     pub cues_dir: PathBuf,
     pub ipc_port_file: PathBuf,
@@ -107,6 +109,7 @@ impl Paths {
             history_file: config_dir.join("history.json"),
             key_file: config_dir.join("api-key"),
             recordings_dir: config_dir.join("recordings"),
+            models_dir: config_dir.join("models"),
             media_pause_file: config_dir.join("media-pause.json"),
             cues_dir: config_dir.join("cues"),
             ipc_port_file: config_dir.join("ipc.port"),

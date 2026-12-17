@@ -24,6 +24,7 @@ use warp_scribe_core::key;
 use warp_scribe_core::paths::{Env, Paths};
 use warp_scribe_core::provider::{self, KeyCheck};
 use warp_scribe_core::snippet;
+use warp_scribe_core::whisper::{self, ModelState};
 
 /// A plain view of the read-only addon status, safe to keep in app state.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -154,6 +155,67 @@ impl Default for PlatformReadinessView {
     }
 }
 
+/// A plain view of the local Whisper Medium model state for the settings and
+/// onboarding cards. `Downloading` is derived from the private `.part` file
+/// while an explicit download runs, so a UI can poll progress cheaply.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ModelStatusView {
+    Missing,
+    Downloading { downloaded: u64, total: u64 },
+    Ready { path: PathBuf, size: u64 },
+    Invalid { reason: String },
+}
+
+impl ModelStatusView {
+    pub fn from_state(state: ModelState) -> Self {
+        match state {
+            ModelState::Missing => Self::Missing,
+            ModelState::Downloading { downloaded, total } => {
+                Self::Downloading { downloaded, total }
+            }
+            ModelState::Ready { path, size } => Self::Ready { path, size },
+            ModelState::Invalid { reason, .. } => Self::Invalid { reason },
+        }
+    }
+
+    pub fn is_ready(&self) -> bool {
+        matches!(self, Self::Ready { .. })
+    }
+
+    /// Percent complete while a download is running (0-100), rounded to the
+    /// nearest whole percent so the pinned odd byte total shows 50% at half.
+    pub fn progress_percent(&self) -> Option<u8> {
+        match self {
+            Self::Downloading { downloaded, total } if *total > 0 => {
+                let downloaded = u128::from((*downloaded).min(*total));
+                let total = u128::from(*total);
+                Some(((downloaded * 100 + total / 2) / total).min(100) as u8)
+            }
+            _ => None,
+        }
+    }
+
+    /// One safe sentence for the card.
+    pub fn summary_line(&self) -> String {
+        match self {
+            Self::Missing => "Whisper Medium model not downloaded yet.".to_string(),
+            Self::Downloading { downloaded, total } => format!(
+                "Downloading Whisper Medium model: {}% ({} of {} MB).",
+                self.progress_percent().unwrap_or(0),
+                downloaded / 1_000_000,
+                total / 1_000_000
+            ),
+            Self::Ready { size, .. } => format!(
+                "Whisper Medium model ready ({} MB, verified).",
+                size / 1_000_000
+            ),
+            Self::Invalid { reason } => {
+                format!("Whisper Medium model is not usable ({reason}); download it again.")
+            }
+        }
+    }
+}
+
 /// The panel operations the UI needs. Implementations must be safe to call
 /// from a background thread and must never log or return the API key value.
 pub trait PanelServices: Send + Sync + 'static {
@@ -173,6 +235,19 @@ pub trait PanelServices: Send + Sync + 'static {
     /// The installed console-client path the generated Hyprland snippet calls.
     fn cli_path(&self, executable: &Path) -> PathBuf {
         default_cli_path(executable)
+    }
+
+    /// Read the local Whisper Medium model status. May hash the model file
+    /// once per process (cached), so callers run it off the foreground thread.
+    fn model_status(&self, _env: &Env) -> ModelStatusView {
+        ModelStatusView::Missing
+    }
+
+    /// Explicitly download and verify the pinned local model. Blocking; the
+    /// UI runs it on the background executor and polls `model_status` for
+    /// `.part` progress. Never called automatically.
+    fn download_model(&self, _env: &Env) -> Result<ModelStatusView, String> {
+        Err("model download is not configured in this host".to_string())
     }
 
     /// Best-effort readiness of the native input/capture platform.
@@ -247,6 +322,30 @@ impl PanelServices for ProductionServices {
     #[cfg(windows)]
     fn addon_install(&self, _env: &Env) -> Result<AddonInstallView, String> {
         Err("The fcitx5 addon is not applicable on Windows and cannot be installed; Warp Scribe uses native Windows input instead.".to_string())
+    }
+
+    fn model_status(&self, env: &Env) -> ModelStatusView {
+        match Paths::discover(env) {
+            Ok(paths) => ModelStatusView::from_state(whisper::model_state(&paths.models_dir)),
+            Err(error) => ModelStatusView::Invalid {
+                reason: error.to_string(),
+            },
+        }
+    }
+
+    fn download_model(&self, env: &Env) -> Result<ModelStatusView, String> {
+        let paths = Paths::discover(env).map_err(|error| error.to_string())?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| format!("cannot start the download runtime: {error}"))?;
+        runtime
+            .block_on(whisper::download_model(
+                &paths.models_dir,
+                &whisper::pinned_model(),
+            ))
+            .map_err(|error| error.to_string())?;
+        Ok(self.model_status(env))
     }
 
     #[cfg(windows)]

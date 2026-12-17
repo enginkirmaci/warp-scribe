@@ -1156,7 +1156,7 @@ impl<S: SessionControl> Controller<S> {
         let model = result
             .model
             .clone()
-            .unwrap_or_else(|| self.settings.model.clone());
+            .unwrap_or_else(|| self.settings.display_model());
         let entry = crate::history::Entry::finished(
             model,
             self.settings.language.clone(),

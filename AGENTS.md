@@ -19,6 +19,11 @@ the provenance rules that are easy to break.
   `NOTICE`. Do not copy prose from GPL app/suite docs or old Omarchy docs; only
   the MIT old app is a behavioural source (with notice preserved) and its prose
   still gets rewritten fresh.
+- Third-party notices: the local Whisper engine compiles whisper.cpp and ggml
+  (MIT, Copyright (c) 2023-2024 The ggml authors) through whisper-rs
+  (Unlicense). Keep their attribution and the whisper.cpp MIT notice in
+  `NOTICE`. The model file is not distributed in the repository or bundles
+  (only a pinned URL, size and SHA-256); never commit it.
 - No keys, audio, transcripts, IPC tokens or window titles in code, tests,
   logs, docs, screenshots or commits. Tests use fake keys and sample text only.
 
@@ -49,7 +54,9 @@ the provenance rules that are easy to break.
   under `~/.warp/logs`; summary in [docs/privacy.md](docs/privacy.md). History
   stores text + metadata only — never audio paths. Successful/empty live takes
   delete their WAV; failed takes stay in the private `recordings/` spool for
-  retry. The retry path writes an **empty** `0600` `<take>.txt` metadata-only
+  retry. `~/.warp/scribe/models/` holds the explicitly downloaded or manually
+  placed pinned Whisper model (not audio, not history, not bundled). The retry
+  path writes an **empty** `0600` `<take>.txt` metadata-only
   finished marker (no transcript text; an old text sidecar is still respected
   as a finished marker) that is kept as the idempotency marker; the recovered
   text is recorded in history when history is enabled (once, with source
@@ -60,7 +67,81 @@ the provenance rules that are easy to break.
   `settings.json`; unknown keys survive, newer schema is left untouched,
   malformed files are reported without crashing startup, and the API key is
   never in settings. `keep_audio`, `key_file` and `osd` do not exist here
-  (`osd` → `show_popup`).
+  (`osd` → `show_popup`). The dictation-engine keys are `engine`
+  (`elevenlabs` default, or `whisper`) and `fallback_to_local` (default
+  `false`); `FIELDS` is 28 editable keys and `Settings::display_model()`
+  returns `whisper-medium` for the local engine.
+
+## Dictation engines (local Whisper Medium)
+
+- `engine` selects ElevenLabs Scribe (cloud, default) or the in-process local
+  Whisper Medium model. `EngineProvider` dispatches live and batch work from
+  `LiveOptions`/`BatchOptions`; `RealtimeConnector::for_engine` builds it.
+  Both engines stay behind the shared `TranscriptionProvider`/`LiveSession`
+  seam, and the core stays free of GPUI. `status`/history record the
+  `display_model()` string (`whisper-medium` locally). Idle settings changes
+  (including engine and fallback) apply to the next take; during a take only
+  `keyterms` is accepted and forwarded live.
+- Local engine: in-process whisper.cpp via `whisper-rs`, CPU-only
+  (`use_gpu(false)`), one worker thread, automatic inference thread budget =
+  logical CPUs capped at 16 (available-parallelism fallback 4); this is not a
+  setting. The only model is the pinned `ggml-medium-q8_0.bin`:
+  `https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-medium-q8_0.bin`,
+  823,369,779 bytes, SHA-256
+  `42a1ffcbe4167d224232443396968db4d02d4e8e87e213d3ee2e03095dea6502`, under
+  `~/.warp/scribe/models/`. No small/base/turbo ladder, other quantizations or
+  file picker.
+- Download is explicit only: Settings → Dictation / onboarding model card, or
+  manual placement of the pinned file. Never auto-download and never download
+  from `doctor` or a CLI command. The download streams to a private
+  `<file>.part`, checks declared length, byte count and SHA-256, then renames
+  atomically; any failure removes the partial. A missing, invalid or partial
+  model makes local dictation refuse to start with a clear sentence. No model
+  is bundled in the repo or release payloads.
+- Fixed local live defaults (not settings): 16 kHz mono 100 ms stream; trailing
+  silence 0.6 s at RMS < 0.01 with >= 1.0 s buffered and >= 0.35 s speech →
+  final; longest segment 25 s; preview every 5 s of audio over the last 8 s at
+  beam 1; finals beam 5; temperature 0 with no temperature fallback; no
+  previous-text conditioning; prompt = keyterms then the last 30 normalized
+  context words; no audio overlap. Previews update only the overlay/active
+  segment and never enter the transcript; finals are `Committed` in order.
+  `stop_and_drain` flushes the remaining buffer only when >= 0.5 s and the
+  speech gate passed. Silence/short audio is discarded. `language = auto` lets
+  Whisper detect; a fixed 2-3 letter code pins it. Do not claim streaming,
+  audio overlap, a model ladder, an automatic download or a separate local-only
+  mode.
+- The local route needs no API key and sends no dictation audio over the
+  network; its only network action is the user-initiated pinned model download
+  from Hugging Face. `transcribe --file` (both modes), `retry-last`,
+  failed-take recovery and `--mode realtime` file tests use the same local
+  model when selected (local realtime runs the live gate).
+- Retry fallback: `fallback_to_local = true` is meaningful only while
+  `engine = elevenlabs`. Only a failed take's retry (UI Retry / `retry-last`
+  with the spooled WAV) may use the verified local model; `RetryOptions`
+  carries the engine and `local_fallback` through `BatchOptions::for_retry`.
+  If the model is missing/invalid, retry keeps its previous cloud behaviour.
+  If a local retry fails, the WAV stays spooled and no automatic cloud retry is
+  attempted. Mid-take reconnect is unchanged and never switches engines;
+  take-start cloud errors are never recovered by local; there is no silent
+  engine switch.
+- Doctor: with `engine = whisper`, emit the stable checks `local_model`
+  (presence, size and SHA-256; missing/invalid fail, downloading warns) and
+  `local_runtime` (CPU/thread readiness). A missing key is an OK info note for
+  `key_present`; existing ids for the default engine stay unchanged.
+  `--online` and `verify-key` remain cloud key checks (no key: online check is
+  skipped, `verify-key` reports no key); `doctor` never downloads the model.
+- UI: Settings → Dictation selects the engine and hides Scribe-only fields for
+  local, showing the model status and explicit download instead; onboarding
+  offers Cloud (ElevenLabs) / Local (Whisper Medium) with conditional cards.
+  Local Finish requires model ready + addon (loaded or restart-needed) +
+  snippet on Linux, or model ready + platform readiness on Windows; cloud
+  keeps its existing conditions. Skip never writes the completion marker but
+  keeps the selected engine. Model status/download run through the
+  `PanelServices` seam off the foreground thread, with fakes in headless
+  probes. Status/overlay show the active engine/model compactly.
+- Footprint: whisper.cpp is compiled into both binaries, so app size grows;
+  the model is never bundled (~0.8 GB download, ~1.6 GB class RAM). Source
+  builds need CMake and a C++ toolchain (plus libclang for bindgen).
 
 ## Input, addon and focus safety
 
@@ -139,16 +220,18 @@ the provenance rules that are easy to break.
   clear, usage line, empty states, keyboard list navigation), T30–T31
   Settings panes (General, Dictation, Injection, History, Feedback,
   Diagnostics) and T32 onboarding page (fresh HOME with no `onboarding.json`
-  opens it; Finish requires key + addon loaded/restart-needed + generated
-  snippet and writes the marker; Skip never writes it and leaves the Continue
+  opens it; cloud Finish requires key + addon loaded/restart-needed + generated
+  snippet; local Finish conditions are in the dictation-engine section above;
+  either writes the marker; Skip never writes it and leaves the Continue
   setup route; it never blocks tray/quit and can be reopened from Settings →
   General → Open setup) are implemented. T39 acceptance and the T40 app
   release/suite pin are recorded; no old-app import/migration ships.
 - **Settings/onboarding side effects go through `src/panel.rs`'s
   `PanelServices` seam** off the GPUI foreground thread (background executor +
   timer poll): key verification via the free realtime handshake (no audio),
-  offline doctor checks, read-only addon status/install and the installed CLI
-  path. Production wires `ProductionServices` in `main`; headless probes
+  offline doctor checks, read-only addon status/install, the installed CLI
+  path, and local model status/explicit download. Production wires
+  `ProductionServices` in `main`; headless probes
   inject fakes. A candidate key is verified in memory and only then stored with
   `key::store` (`0600`); the key value never crosses the seam in a report or
   panel state, and `ELEVENLABS_API_KEY` is used directly without being copied.
@@ -219,6 +302,15 @@ the provenance rules that are easy to break.
   `session_started` handshake with **no audio upload**; never print the key,
   even if a server echoes it (the report is scrubbed). The old silence-upload
   or audio-cost claim must not reappear.
+- `doctor` with `engine = whisper` adds `local_model` and `local_runtime` and
+  reports a missing key as an OK info note; it still never downloads the
+  model. `--online`/`verify-key` remain cloud key checks. There is no CLI
+  model-download command; the Settings/onboarding model card performs the
+  explicit download and manual placement in `~/.warp/scribe/models/` is
+  supported. `transcribe` uses the selected engine and the local path needs no
+  key; `retry-last` is app-required and follows the app's engine and
+  retry-fallback logic (retry fallback is only for a failed take's retry,
+  never mid-take reconnect).
 - Settings edits validate the whole document before writing; idle changes
   apply live without restart; during a take only `keyterms` is accepted and
   forwarded live, every other key is refused without touching the running
@@ -226,6 +318,11 @@ the provenance rules that are easy to break.
   `~/.warp/scribe/api-key` (`0600`, `Debug` redacted). Never log or print a
   key/transcript; `status` intentionally exposes `last_transcript`, and logs
   carry state/error sentences only.
+- The local engine needs no API key, and its only network use is the explicit
+  model download from Hugging Face. A missing key remains the cloud path's
+  normal sentence; do not make local dictation or a local retry fail for a
+  missing key, and do not silently fall back from cloud to local outside the
+  documented retry rule.
 - There is **no old-app import or migration**. The T11 importer and the
   onboarding/diagnostics import-report surfaces were removed by owner direction
   on 2026-12-16; the core, UI and CLI must not read `~/.config/omarchy-scribe`,
@@ -306,8 +403,13 @@ Tests never call the live API, the microphone, the user's fcitx5/DBus session,
 the compositor, real media players or the notification server. Use fake
 executables on `PATH`, local WebSocket/HTTP servers, a peer-to-peer D-Bus fake,
 a fake MPRIS/notification backend, scratch `HOME`/XDG roots and headless GPUI
-probes. Owner-assisted live checks are explicit manual steps recorded with
-their task; they are not automated tests. The only opt-in live smoke test is
+probes. Local-engine tests never download the real ~0.8 GB Whisper model from
+Hugging Face and never load it: inject a test `ModelPin` and a local HTTP
+server for download tests, and a scripted `LocalEngine` through
+`WhisperProvider::with_pin_and_loader` for live/batch tests; use small
+scratch files and `HOME` roots. Real-model download/inference and the manual
+live acceptance checks are explicit owner-assisted steps, not automated
+tests, recorded with their task. The only opt-in live smoke test is
 `provider_live_smoke` (`#[ignore]`, requires `WARP_SCRIBE_LIVE_SMOKE=1` and a
 real key, uploads no audio).
 

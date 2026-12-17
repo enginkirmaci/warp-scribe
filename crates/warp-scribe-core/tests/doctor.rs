@@ -328,7 +328,7 @@ impl TranscriptionProvider for FakeProvider {
     fn connect_live<'a>(
         &'a self,
         _options: &'a LiveOptions,
-        _key: &'a ApiKey,
+        _key: Option<&'a ApiKey>,
         _previous_text: Option<String>,
     ) -> ProviderFuture<'a, Result<Box<dyn LiveSession>, ProviderError>> {
         let result: Result<Box<dyn LiveSession>, ProviderError> = Err(ProviderError::Connect(
@@ -341,7 +341,7 @@ impl TranscriptionProvider for FakeProvider {
         &'a self,
         _file_name: &'a str,
         _wav: &'a [u8],
-        _key: &'a ApiKey,
+        _key: Option<&'a ApiKey>,
         _options: &'a BatchOptions,
     ) -> ProviderFuture<'a, Result<BatchTranscript, BatchError>> {
         let result: Result<BatchTranscript, BatchError> = Err(BatchError::Timeout);
@@ -351,8 +351,11 @@ impl TranscriptionProvider for FakeProvider {
     fn verify_key<'a>(
         &'a self,
         options: &'a LiveOptions,
-        key: &'a ApiKey,
+        key: Option<&'a ApiKey>,
     ) -> ProviderFuture<'a, Result<VerifiedKey, ProviderError>> {
+        let Some(key) = key else {
+            return Box::pin(async { Err(ProviderError::Connect("no key".to_string())) });
+        };
         self.calls
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1607,4 +1610,102 @@ async fn verify_key_candidate_verifies_in_memory_without_writing_or_leaking() {
     assert!(!check.is_valid());
     assert!(check.line().contains("no ElevenLabs API key"));
     assert!(provider.calls().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Local Whisper engine checks (engine = whisper)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn local_engine_doctor_reports_missing_key_as_information_and_the_model_as_required() {
+    let fixture = Fixture::new();
+    // A local-only user has no ElevenLabs key file.
+    let _ = fs::remove_file(&fixture.paths.key_file);
+    fixture.write_settings(r#"{"schema_version":1,"engine":"whisper"}"#);
+    let probe = fixture.probe(true);
+    let addon = FakeAddonClient::ok();
+    let provider = FakeProvider::valid();
+    let deps = healthy_deps(&probe, &addon, &provider);
+
+    let report = doctor::check_with(&fixture.env(), &Options::default(), &deps).await;
+
+    let key = check(&report, ids::KEY_PRESENT);
+    assert_eq!(key.level, Level::Ok, "missing key is information for local");
+    assert!(key.message.contains("does not need one"), "{}", key.message);
+
+    let model = check(&report, ids::LOCAL_MODEL);
+    assert_eq!(model.level, Level::Fail, "the model is required for local");
+    assert!(model.message.contains("not found"), "{}", model.message);
+    assert!(
+        model.hint.contains("ggml-medium-q8_0.bin"),
+        "{}",
+        model.hint
+    );
+    assert!(
+        model.hint.contains("doctor never downloads"),
+        "{}",
+        model.hint
+    );
+
+    let runtime = check(&report, ids::LOCAL_RUNTIME);
+    assert_eq!(runtime.level, Level::Ok);
+    assert!(runtime.message.contains("CPU-only"), "{}", runtime.message);
+    assert!(runtime.message.contains("thread"), "{}", runtime.message);
+
+    // Missing key must not trigger an online key provider call.
+    assert!(provider.calls().is_empty());
+    // The model check is the only failure added by the local engine.
+    assert_eq!(report.exit_code(), 1);
+}
+
+#[tokio::test]
+async fn local_engine_doctor_reports_a_download_in_progress_and_a_bad_model_file() {
+    let fixture = Fixture::new();
+    let _ = fs::remove_file(&fixture.paths.key_file);
+    fixture.write_settings(r#"{"schema_version":1,"engine":"whisper"}"#);
+    fs::create_dir_all(&fixture.paths.models_dir).unwrap();
+    let part = fixture.paths.models_dir.join("ggml-medium-q8_0.bin.part");
+    fs::write(&part, b"partial").unwrap();
+    let probe = fixture.probe(true);
+    let addon = FakeAddonClient::ok();
+    let provider = FakeProvider::valid();
+    let deps = healthy_deps(&probe, &addon, &provider);
+
+    let report = doctor::check_with(&fixture.env(), &Options::default(), &deps).await;
+    let model = check(&report, ids::LOCAL_MODEL);
+    assert_eq!(
+        model.level,
+        Level::Warn,
+        "in-progress download is a warning"
+    );
+    assert!(model.message.contains("in progress"), "{}", model.message);
+
+    fs::remove_file(&part).unwrap();
+    fs::write(
+        fixture.paths.models_dir.join("ggml-medium-q8_0.bin"),
+        b"wrong",
+    )
+    .unwrap();
+    let report = doctor::check_with(&fixture.env(), &Options::default(), &deps).await;
+    let model = check(&report, ids::LOCAL_MODEL);
+    assert_eq!(model.level, Level::Fail, "a wrong-size file is a failure");
+    assert!(
+        model.message.contains("not the pinned model"),
+        "{}",
+        model.message
+    );
+    assert_eq!(report.exit_code(), 1);
+}
+
+#[tokio::test]
+async fn default_engine_doctor_keeps_the_cloud_checks_and_adds_no_local_rows() {
+    let fixture = Fixture::new();
+    let probe = fixture.probe(true);
+    let addon = FakeAddonClient::ok();
+    let provider = FakeProvider::valid();
+    let deps = healthy_deps(&probe, &addon, &provider);
+    let report = doctor::check_with(&fixture.env(), &Options::default(), &deps).await;
+    assert!(report.get(ids::LOCAL_MODEL).is_none());
+    assert!(report.get(ids::LOCAL_RUNTIME).is_none());
+    assert_eq!(check(&report, ids::KEY_PRESENT).level, Level::Ok);
 }

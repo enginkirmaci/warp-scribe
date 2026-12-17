@@ -212,6 +212,18 @@ impl OverlayMode {
     }
 }
 
+/// The compact engine label shown in the overlay heading row. The model
+/// string `whisper-medium` identifies the local engine; anything else is the
+/// ElevenLabs cloud path (the configured Scribe model). Kept short so the
+/// existing 520x124 window / 480x92 card footprint does not grow.
+pub fn engine_label(model: &str) -> &'static str {
+    if model == "whisper-medium" {
+        "Whisper Medium"
+    } else {
+        "ElevenLabs Scribe"
+    }
+}
+
 /// The heading for a core phase (the T21 helper kept for the phase map
 /// probes); the overlay itself renders [`OverlayMode`].
 pub fn phase_heading(phase: Phase) -> &'static str {
@@ -339,12 +351,13 @@ impl OverlayView {
 
 impl Render for OverlayView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (mode, partial, bands) = {
+        let (mode, partial, bands, engine) = {
             let host = self.host.read(cx);
             let mode = host.overlay_mode().clone();
             let partial = host.partial().map(str::to_string);
             let bands = host.displayed_bands();
-            (mode, partial, bands)
+            let engine = engine_label(&host.snapshot().model);
+            (mode, partial, bands, engine)
         };
         let heading = mode.heading();
         let detail = mode.detail(partial.as_deref());
@@ -420,6 +433,14 @@ impl Render for OverlayView {
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(theme::text())
                                             .child("Warp Scribe"),
+                                    )
+                                    .child(
+                                        div()
+                                            .debug_selector(|| "scribe-overlay-engine".into())
+                                            .flex_none()
+                                            .text_size(px(theme::font_meta()))
+                                            .text_color(theme::text_dim())
+                                            .child(engine),
                                     )
                                     .child(
                                         div()
@@ -552,6 +573,13 @@ mod tests {
         assert_eq!(policy.reason(), Some("test reason"));
         assert_eq!(OverlayPolicy::WaylandLayerShell.reason(), None);
         assert_eq!(OverlayPolicy::WindowsTopmost.reason(), None);
+    }
+
+    #[test]
+    fn engine_label_names_local_and_cloud_models_compactly() {
+        assert_eq!(engine_label("whisper-medium"), "Whisper Medium");
+        assert_eq!(engine_label("scribe_v3_live"), "ElevenLabs Scribe");
+        assert_eq!(engine_label("scribe_v2_realtime"), "ElevenLabs Scribe");
     }
 
     #[test]

@@ -998,7 +998,7 @@ async fn the_scribe_provider_satisfies_the_boxed_seam_with_context() {
     fn accepts(_provider: &dyn TranscriptionProvider) {}
     accepts(provider.as_ref());
     let mut session = provider
-        .connect_live(&options(), &key(), Some("önceki metin".to_string()))
+        .connect_live(&options(), Some(&key()), Some("önceki metin".to_string()))
         .await
         .unwrap();
     assert_eq!(session.model(), "scribe_v3_live");
