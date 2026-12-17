@@ -7,7 +7,7 @@
 
 [package]
 name = "warp-scribe"
-version = "0.1.53"
+version = "0.1.54"
 edition = "2024"
 description = "Warp Scribe — live dictation at the cursor with ElevenLabs Scribe"
 license = "MIT"

@@ -17,7 +17,8 @@ fn write_private(paths: &Paths, text: &str) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&paths.config_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&paths.config_dir, std::fs::Permissions::from_mode(0o700))
+            .unwrap();
     }
     #[cfg(windows)]
     warp_scribe_core::windows_support::apply_owner_only_acl(&paths.config_dir, true).unwrap();
@@ -25,11 +26,8 @@ fn write_private(paths: &Paths, text: &str) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(
-            &paths.settings_file,
-            std::fs::Permissions::from_mode(0o600),
-        )
-        .unwrap();
+        std::fs::set_permissions(&paths.settings_file, std::fs::Permissions::from_mode(0o600))
+            .unwrap();
     }
     #[cfg(windows)]
     warp_scribe_core::windows_support::apply_owner_only_acl(&paths.settings_file, false).unwrap();
