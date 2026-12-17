@@ -572,7 +572,7 @@ fn core_handle_enqueues_retry_and_media_resume_commands() {
     assert!(running.handle.retry_last());
     // The fake session removes the WAV; the controller records history once.
     wait_until("retry command from handle", || {
-        running.handle.history().lock().unwrap().len() == 1
+        running.handle.history().lock().unwrap().len() == 1 && !running.handle.retry_available()
     });
     assert!(!running.handle.retry_available());
     assert_eq!(running.state.retry_calls.load(Ordering::SeqCst), 1);
