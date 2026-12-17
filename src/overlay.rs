@@ -14,10 +14,12 @@
 //! On Windows the same [`OverlayView`] renders in a raw GPUI window whose
 //! exact native HWND is restyled and positioned by `overlay_windows`: a
 //! topmost, non-activating, click-through tool window at the bottom-centre of
-//! the appropriate monitor's work area. `set_input_region` is a no-op in
-//! GPUI's Windows backend, so the native extended styles are what makes the
-//! card pointer-transparent there. Layer-shell types and options stay
-//! Linux-only; the state language, timings, 13 bands, `show_popup` and
+//! the appropriate monitor's work area. The Windows surface is deliberately an
+//! opaque, square, full-window card: the transparent surround, rounded corners
+//! and drop shadow are the Linux layer-shell look only. `set_input_region` is a
+//! no-op in GPUI's Windows backend, so the native extended styles are what
+//! makes the rectangle pointer-transparent there. Layer-shell types and options
+//! stay Linux-only; the state language, timings, 13 bands, `show_popup` and
 //! `reduce_motion` handling are shared unchanged.
 //!
 //! T24 carries the old HUD state language and timing feel without the old
@@ -51,6 +53,18 @@ pub const OVERLAY_NAMESPACE: &str = "warp-scribe-overlay";
 /// the whole rectangle is pointer-transparent regardless.
 pub const OVERLAY_WIDTH: f32 = 520.;
 pub const OVERLAY_HEIGHT: f32 = 124.;
+/// The rendered card footprint. Linux keeps the 480x92 rounded card inside the
+/// transparent 520x124 layer surface; Windows paints an opaque square card that
+/// fills the whole window (no transparent surround, no rounded corners, no
+/// shadow).
+#[cfg(target_os = "linux")]
+pub const OVERLAY_CARD_WIDTH: f32 = OVERLAY_WIDTH - 40.;
+#[cfg(not(target_os = "linux"))]
+pub const OVERLAY_CARD_WIDTH: f32 = OVERLAY_WIDTH;
+#[cfg(target_os = "linux")]
+pub const OVERLAY_CARD_HEIGHT: f32 = OVERLAY_HEIGHT - 32.;
+#[cfg(not(target_os = "linux"))]
+pub const OVERLAY_CARD_HEIGHT: f32 = OVERLAY_HEIGHT;
 /// Gap between the overlay and the bottom screen edge.
 pub const OVERLAY_BOTTOM_MARGIN: f32 = 40.;
 
@@ -181,7 +195,7 @@ impl OverlayMode {
     /// The heading the overlay shows for this state.
     pub fn heading(&self) -> &'static str {
         match self {
-            Self::Hidden => "Warp Scribe",
+            Self::Hidden => "",
             Self::Preparing => "Preparing…",
             Self::Listening => "Listening…",
             Self::Transcribing => "Transcribing…",
@@ -192,9 +206,11 @@ impl OverlayMode {
         }
     }
 
-    /// The detail text: live partial tail while listening, a safe sentence on
-    /// error, or the short state description. The view clamps it to two lines;
-    /// the listening state uses the title type step.
+    /// The detail text: live partial tail while listening (empty until the
+    /// first partial arrives — the overlay shows only the Listening heading,
+    /// the level animation and the live text), a safe sentence on error, or the
+    /// short state description. The view clamps it to two lines; the listening
+    /// state uses the title type step.
     pub fn detail(&self, partial: Option<&str>) -> String {
         match self {
             Self::Hidden => String::new(),
@@ -202,25 +218,13 @@ impl OverlayMode {
             Self::Listening => partial
                 .filter(|text| !text.trim().is_empty())
                 .map(str::to_string)
-                .unwrap_or_else(|| "Speak now".into()),
+                .unwrap_or_default(),
             Self::Transcribing => "Finishing the take".into(),
             Self::Done => "Inserted at the cursor".into(),
             Self::Copied => "Transcript copied to the clipboard".into(),
             Self::NoSpeech => "Nothing was transcribed".into(),
             Self::Error { message } => message.clone(),
         }
-    }
-}
-
-/// The compact engine label shown in the overlay heading row. The model
-/// string `whisper-medium` identifies the local engine; anything else is the
-/// ElevenLabs cloud path (the configured Scribe model). Kept short so the
-/// existing 520x124 window / 480x92 card footprint does not grow.
-pub fn engine_label(model: &str) -> &'static str {
-    if model == "whisper-medium" {
-        "Whisper Medium"
-    } else {
-        "ElevenLabs Scribe"
     }
 }
 
@@ -313,8 +317,9 @@ pub fn overlay_window_options() -> Option<WindowOptions> {
         titlebar: None,
         // GPUI's Windows backend maps `PopUp` to a tool window that is
         // initially `WS_EX_TOPMOST`, and maps `focus: false` to
-        // `SW_SHOWNOACTIVATE`. `overlay_windows` then adds the remaining
-        // no-activate, click-through and per-pixel layered styles through the
+        // `SW_SHOWNOACTIVATE`. The surface is opaque: there is no transparent
+        // surround or rounded card on Windows. `overlay_windows` then adds the
+        // remaining no-activate, click-through and topmost styles through the
         // raw HWND and positions the window on the target monitor.
         window_bounds: Some(WindowBounds::Windowed(gpui::Bounds {
             origin: point(px(0.), px(0.)),
@@ -322,7 +327,7 @@ pub fn overlay_window_options() -> Option<WindowOptions> {
         })),
         focus: false,
         kind: WindowKind::PopUp,
-        window_background: WindowBackgroundAppearance::Transparent,
+        window_background: WindowBackgroundAppearance::Opaque,
         app_id: Some("warp-scribe".into()),
         is_resizable: false,
         is_minimizable: false,
@@ -351,13 +356,12 @@ impl OverlayView {
 
 impl Render for OverlayView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (mode, partial, bands, engine) = {
+        let (mode, partial, bands) = {
             let host = self.host.read(cx);
             let mode = host.overlay_mode().clone();
             let partial = host.partial().map(str::to_string);
             let bands = host.displayed_bands();
-            let engine = engine_label(&host.snapshot().model);
-            (mode, partial, bands, engine)
+            (mode, partial, bands)
         };
         let heading = mode.heading();
         let detail = mode.detail(partial.as_deref());
@@ -384,119 +388,113 @@ impl Render for OverlayView {
             theme::font_meta()
         };
 
-        div()
+        let card = div()
+            .w(px(OVERLAY_CARD_WIDTH))
+            .h(px(OVERLAY_CARD_HEIGHT))
+            .debug_selector(|| "scribe-overlay-card".into())
+            .px_4()
+            .flex()
+            .items_center()
+            .gap_3()
+            .overflow_hidden()
+            .bg(theme::popup())
+            .border_1()
+            .border_color(theme::line_strong());
+        // The transparent surround, rounded corners and shadow are the Linux
+        // look; Windows uses an opaque square card with no rounding.
+        #[cfg(target_os = "linux")]
+        let card = card.rounded(px(14.)).shadow_lg();
+
+        let card = card
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .child(about::glyph(
+                        AppId::Scribe,
+                        px(theme::icon_large()),
+                        glyph_color,
+                    )),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .debug_selector(|| "scribe-overlay-heading".into())
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(theme::font_meta()))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::accent_ink())
+                                    .child(heading),
+                            )
+                            .when(listening, |row| {
+                                row.child(
+                                    div()
+                                        .debug_selector(|| "scribe-overlay-bands".into())
+                                        .flex()
+                                        .flex_shrink_0()
+                                        .items_end()
+                                        .gap_1()
+                                        .h(px(28.))
+                                        .children((0..BANDS).map(move |index| {
+                                            let band = bands[index].clamp(0.0, 1.0);
+                                            div()
+                                                .debug_selector(move || {
+                                                    format!("scribe-overlay-band-{index}")
+                                                })
+                                                .w(px(6.))
+                                                .h(px(4. + 24. * band))
+                                                .rounded_full()
+                                                .bg(if band > 0.03 {
+                                                    theme::accent()
+                                                } else {
+                                                    theme::line_strong()
+                                                })
+                                        })),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(move || detail_selector.into())
+                            .min_w_0()
+                            .text_size(px(detail_size))
+                            .text_color(if error {
+                                theme::text()
+                            } else {
+                                theme::text_muted()
+                            })
+                            .overflow_hidden()
+                            .line_clamp(2)
+                            .text_ellipsis()
+                            .when(listening, |text| text.line_height(relative(1.2)))
+                            .child(detail),
+                    ),
+            );
+        let surface = div()
             .size_full()
             .debug_selector(|| "scribe-overlay".into())
             .flex()
             .items_center()
             .justify_center()
-            .child(
-                div()
-                    .w(px(OVERLAY_WIDTH - 40.))
-                    .h(px(OVERLAY_HEIGHT - 32.))
-                    .debug_selector(|| "scribe-overlay-card".into())
-                    .px_4()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .rounded(px(14.))
-                    .bg(theme::popup())
-                    .border_1()
-                    .border_color(theme::line_strong())
-                    .shadow_lg()
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .child(about::glyph(
-                                AppId::Scribe,
-                                px(theme::icon_large()),
-                                glyph_color,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_size(px(theme::font_brand()))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme::text())
-                                            .child("Warp Scribe"),
-                                    )
-                                    .child(
-                                        div()
-                                            .debug_selector(|| "scribe-overlay-engine".into())
-                                            .flex_none()
-                                            .text_size(px(theme::font_meta()))
-                                            .text_color(theme::text_dim())
-                                            .child(engine),
-                                    )
-                                    .child(
-                                        div()
-                                            .debug_selector(|| "scribe-overlay-heading".into())
-                                            .flex_none()
-                                            .text_size(px(theme::font_meta()))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(theme::accent_ink())
-                                            .child(heading),
-                                    )
-                                    .child(div().flex_1())
-                                    .when(listening, |row| {
-                                        row.child(
-                                            div()
-                                                .debug_selector(|| "scribe-overlay-bands".into())
-                                                .flex()
-                                                .flex_shrink_0()
-                                                .items_end()
-                                                .gap_1()
-                                                .h(px(28.))
-                                                .children((0..BANDS).map(move |index| {
-                                                    let band = bands[index].clamp(0.0, 1.0);
-                                                    div()
-                                                        .debug_selector(move || {
-                                                            format!("scribe-overlay-band-{index}")
-                                                        })
-                                                        .w(px(6.))
-                                                        .h(px(4. + 24. * band))
-                                                        .rounded_full()
-                                                        .bg(if band > 0.03 {
-                                                            theme::accent()
-                                                        } else {
-                                                            theme::line_strong()
-                                                        })
-                                                })),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .debug_selector(move || detail_selector.into())
-                                    .min_w_0()
-                                    .text_size(px(detail_size))
-                                    .text_color(if error {
-                                        theme::text()
-                                    } else {
-                                        theme::text_muted()
-                                    })
-                                    .overflow_hidden()
-                                    .line_clamp(2)
-                                    .text_ellipsis()
-                                    .when(listening, |text| text.line_height(relative(1.2)))
-                                    .child(detail),
-                            ),
-                    ),
-            )
+            .child(card);
+        // Windows' opaque window clear is white; paint the surface itself with
+        // the card colour so no edge/sampling gap can show a white rim.
+        #[cfg(target_os = "windows")]
+        let surface = surface.bg(theme::popup());
+        surface
     }
 }
 
@@ -533,16 +531,22 @@ mod tests {
         let bounds = options.window_bounds.expect("bounded").get_bounds();
         assert_eq!(bounds.size.width, px(OVERLAY_WIDTH));
         assert_eq!(bounds.size.height, px(OVERLAY_HEIGHT));
+        assert_eq!(
+            (OVERLAY_CARD_WIDTH, OVERLAY_CARD_HEIGHT),
+            (OVERLAY_WIDTH - 40., OVERLAY_HEIGHT - 32.),
+            "Linux keeps the inset rounded card inside the transparent surround"
+        );
     }
 
     #[cfg(target_os = "windows")]
     #[test]
-    fn the_overlay_options_are_a_transparent_non_focusing_windows_tool_window() {
+    fn the_overlay_options_are_an_opaque_square_windows_tool_window() {
         let options = overlay_window_options().expect("the Windows overlay options are available");
         assert!(!options.focus, "the overlay must never ask for focus");
         assert_eq!(
             options.window_background,
-            WindowBackgroundAppearance::Transparent
+            WindowBackgroundAppearance::Opaque,
+            "Windows removes the overlay's visual transparency"
         );
         assert!(options.titlebar.is_none(), "the card has no titlebar");
         assert_eq!(
@@ -553,6 +557,11 @@ mod tests {
         let bounds = options.window_bounds.expect("bounded").get_bounds();
         assert_eq!(bounds.size.width, px(OVERLAY_WIDTH));
         assert_eq!(bounds.size.height, px(OVERLAY_HEIGHT));
+        assert_eq!(
+            (OVERLAY_CARD_WIDTH, OVERLAY_CARD_HEIGHT),
+            (OVERLAY_WIDTH, OVERLAY_HEIGHT),
+            "the Windows card fills the window with no transparent surround"
+        );
     }
 
     #[cfg(target_os = "windows")]
@@ -573,13 +582,6 @@ mod tests {
         assert_eq!(policy.reason(), Some("test reason"));
         assert_eq!(OverlayPolicy::WaylandLayerShell.reason(), None);
         assert_eq!(OverlayPolicy::WindowsTopmost.reason(), None);
-    }
-
-    #[test]
-    fn engine_label_names_local_and_cloud_models_compactly() {
-        assert_eq!(engine_label("whisper-medium"), "Whisper Medium");
-        assert_eq!(engine_label("scribe_v3_live"), "ElevenLabs Scribe");
-        assert_eq!(engine_label("scribe_v2_realtime"), "ElevenLabs Scribe");
     }
 
     #[test]
@@ -631,7 +633,11 @@ mod tests {
             "the error card shows the safe sentence"
         );
         assert_eq!(OverlayMode::Listening.detail(Some("…merhaba")), "…merhaba");
-        assert_eq!(OverlayMode::Listening.detail(None), "Speak now");
+        assert_eq!(
+            OverlayMode::Listening.detail(None),
+            "",
+            "before the first partial the listening card shows no placeholder text"
+        );
         assert_eq!(
             OverlayMode::Copied.detail(None),
             "Transcript copied to the clipboard"

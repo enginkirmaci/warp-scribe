@@ -26,8 +26,8 @@ use warp_scribe::host::{
     Host, HostConfig, HostEnvironment, HostEvent, Launch, MainSection, OVERLAY_WATCHDOG,
 };
 use warp_scribe::overlay::{
-    COPIED_MS, DONE_MS, ERROR_MS, NO_SPEECH_MS, OVERLAY_HEIGHT, OVERLAY_WIDTH, OverlayMode,
-    OverlayPolicy, OverlayView,
+    COPIED_MS, DONE_MS, ERROR_MS, NO_SPEECH_MS, OVERLAY_CARD_HEIGHT, OVERLAY_CARD_WIDTH,
+    OverlayMode, OverlayPolicy, OverlayView,
 };
 use warp_scribe::tray::TrayPhase;
 use warp_scribe::ui::window::MainWindow;
@@ -458,8 +458,8 @@ fn core_snapshot_and_updates_drive_tray_phase_and_overlay(cx: &mut TestAppContex
     view.update(|window, cx| drop(window.draw(cx)));
     assert!(view.debug_bounds("scribe-overlay").is_some());
     assert!(
-        view.debug_bounds("scribe-overlay-engine").is_some(),
-        "the compact overlay shows the active engine/model"
+        view.debug_bounds("scribe-overlay-engine").is_none(),
+        "the overlay no longer carries an engine/model label"
     );
     drop(view);
 
@@ -1470,8 +1470,8 @@ fn the_overlay_view_renders_listening_partial_and_thirteen_bands(cx: &mut TestAp
     let card = view
         .debug_bounds("scribe-overlay-card")
         .expect("the overlay card is drawn");
-    assert_eq!(card.size.width, px(OVERLAY_WIDTH - 40.));
-    assert_eq!(card.size.height, px(OVERLAY_HEIGHT - 32.));
+    assert_eq!(card.size.width, px(OVERLAY_CARD_WIDTH));
+    assert_eq!(card.size.height, px(OVERLAY_CARD_HEIGHT));
     let band_selectors = [
         "scribe-overlay-band-0",
         "scribe-overlay-band-1",
@@ -1525,8 +1525,11 @@ fn the_live_detail_uses_the_larger_title_size_and_bands_sit_in_the_header(cx: &m
         .debug_bounds("scribe-overlay-bands")
         .expect("the bands are drawn");
 
-    assert_eq!(card.size.width, px(OVERLAY_WIDTH - 40.));
-    assert_eq!(card.size.height, px(OVERLAY_HEIGHT - 32.));
+    assert_eq!(card.size.width, px(OVERLAY_CARD_WIDTH));
+    assert_eq!(card.size.height, px(OVERLAY_CARD_HEIGHT));
+    let heading = view
+        .debug_bounds("scribe-overlay-heading")
+        .expect("the Listening heading is drawn");
     assert!(
         detail.size.height > px(22.),
         "the live text uses the larger title step: {detail:?}"
@@ -1543,6 +1546,18 @@ fn the_live_detail_uses_the_larger_title_size_and_bands_sit_in_the_header(cx: &m
         bands.origin.y + bands.size.height <= detail.origin.y,
         "the bands sit in the heading row above the live text: bands={bands:?} detail={detail:?}"
     );
+    for (name, bounds) in [("heading", heading), ("bands", bands), ("detail", detail)] {
+        assert!(
+            bounds.origin.x >= card.origin.x
+                && bounds.origin.x + bounds.size.width <= card.origin.x + card.size.width,
+            "{name} stays inside the card horizontally: {name}={bounds:?} card={card:?}"
+        );
+        assert!(
+            bounds.origin.y >= card.origin.y
+                && bounds.origin.y + bounds.size.height <= card.origin.y + card.size.height,
+            "{name} stays inside the card vertically: {name}={bounds:?} card={card:?}"
+        );
+    }
 }
 
 #[gpui_kit::gpui::test]

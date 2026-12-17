@@ -1,9 +1,12 @@
 //! Windows non-activating click-through overlay support (T43.3).
 //!
-//! GPUI's Windows backend already renders transparent content per pixel through
-//! DirectComposition (`WS_EX_NOREDIRECTIONBITMAP` plus a premultiplied swap
-//! chain) and maps [`gpui::WindowKind::PopUp`] to a tool window that starts
-//! topmost. What it does not have is a Wayland-style empty input region:
+//! GPUI's Windows backend renders through DirectComposition
+//! (`WS_EX_NOREDIRECTIONBITMAP` plus a premultiplied swap chain) and maps
+//! [`gpui::WindowKind::PopUp`] to a tool window that starts topmost. The
+//! Windows overlay is an opaque, square, full-window card: the transparent
+//! surround and rounded corners are the Linux layer-shell look only, so the
+//! view fills the window with the opaque card colour and the window background
+//! is `Opaque`. What GPUI does not have is a Wayland-style empty input region:
 //! `set_input_region` is a no-op on Windows, and `focus: false` alone only
 //! chooses `SW_SHOWNOACTIVATE` for the first show while leaving an ordinary,
 //! activatable application window behind. After `cx.open_window` returns we
@@ -19,9 +22,8 @@
 //!   no Alt+Tab entry.
 //! * `WS_EX_TRANSPARENT | WS_EX_LAYERED`: the whole rectangle is click-through
 //!   to whatever is underneath. `WS_EX_NOREDIRECTIONBITMAP` is kept from GPUI
-//!   so DirectComposition's per-pixel alpha (the rounded card on a fully
-//!   transparent surround) still applies instead of an opaque layered
-//!   redirection surface.
+//!   for its DirectComposition surface; the card drawn into it is opaque, so
+//!   this is not a visual transparency path.
 //! * `HWND_TOPMOST` / `WS_EX_TOPMOST` through `SetWindowPos` with
 //!   `SWP_NOACTIVATE`: above normal windows, including borderless fullscreen
 //!   ones, without taking focus.
@@ -402,8 +404,8 @@ const fn required_overlay_styles() -> u32 {
 
 /// Compute the overlay's extended style from the one GPUI created the window
 /// with: keep its rendering bits (notably `WS_EX_NOREDIRECTIONBITMAP` for
-/// DirectComposition per-pixel alpha), drop the taskbar/Alt+Tab opt-in, and add
-/// the layered click-through, no-activate, tool-window and topmost bits.
+/// DirectComposition), drop the taskbar/Alt+Tab opt-in, and add the layered
+/// click-through, no-activate, tool-window and topmost bits.
 pub fn overlay_ex_style(current: u32) -> u32 {
     (current & !WS_EX_APPWINDOW.0) | required_overlay_styles()
 }
@@ -422,7 +424,7 @@ pub fn overlay_ex_style_problems(style: u32) -> Vec<&'static str> {
         (WS_EX_LAYERED.0, "WS_EX_LAYERED"),
         (
             WS_EX_NOREDIRECTIONBITMAP.0,
-            "WS_EX_NOREDIRECTIONBITMAP (DirectComposition transparency)",
+            "WS_EX_NOREDIRECTIONBITMAP (DirectComposition surface)",
         ),
     ] {
         if style & bit == 0 {
@@ -846,7 +848,7 @@ mod tests {
     #[test]
     fn overlay_style_adds_the_non_activating_click_through_topmost_bits() {
         // What GPUI's Windows backend starts a normal/PopUp window with,
-        // including the DirectComposition per-pixel alpha bit.
+        // including the DirectComposition bit.
         let gpui_normal = WS_EX_APPWINDOW.0 | WS_EX_NOREDIRECTIONBITMAP.0;
         let styled = overlay_ex_style(gpui_normal);
         assert_eq!(styled & WS_EX_APPWINDOW.0, 0, "no taskbar button");
@@ -885,7 +887,7 @@ mod tests {
             (WS_EX_LAYERED.0, "WS_EX_LAYERED"),
             (
                 WS_EX_NOREDIRECTIONBITMAP.0,
-                "WS_EX_NOREDIRECTIONBITMAP (DirectComposition transparency)",
+                "WS_EX_NOREDIRECTIONBITMAP (DirectComposition surface)",
             ),
         ] {
             let problems = overlay_ex_style_problems(complete & !bit);

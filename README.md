@@ -104,13 +104,16 @@ for it yet. See [Status and coverage](docs/parity.md) for the current state.
   marks onboarding complete.
 - **A non-focusing overlay.** A Wayland layer-shell card (`KeyboardInteractivity
   ::None`, pointer-transparent, never activated) shows preparing, listening
-  with larger live partial text (up to two lines) and 13-band levels,
+  with the Listening heading, 13-band levels and larger live partial text (up
+  to two lines, no brand or engine label),
   transcribing, done/copied,
   no-speech and error states. A five-second watchdog hides an overdue active
   card if the core stops reporting while the process stays alive, and a fresh
   report restores it. `show_popup = false` turns it off; `reduce_motion`
   disables animation. A compositor without layer-shell gets no overlay rather
-  than a focus-stealing fallback.
+  than a focus-stealing fallback. On Windows the overlay is an opaque, square
+  card with no transparency or rounded corners (same states, click-through and
+  topmost, never activated); the transparent rounded card is Linux-only.
 - **Recognizer controls for the selected engine.** For ElevenLabs: Scribe
   Realtime with model fallback, commit strategies, VAD threshold, keyterms,
   secondary languages, background filtering, multilingual mode, keepalive and

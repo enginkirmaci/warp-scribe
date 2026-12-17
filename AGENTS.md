@@ -138,7 +138,7 @@ the provenance rules that are easy to break.
   keeps its existing conditions. Skip never writes the completion marker but
   keeps the selected engine. Model status/download run through the
   `PanelServices` seam off the foreground thread, with fakes in headless
-  probes. Status/overlay show the active engine/model compactly.
+  probes. Status shows the active engine/model compactly.
 - Footprint: whisper.cpp is compiled into both binaries, so app size grows;
   the model is never bundled (~0.8 GB download, ~1.6 GB class RAM). Source
   builds need CMake and a C++ toolchain (plus libclang for bindgen).
@@ -194,10 +194,15 @@ the provenance rules that are easy to break.
   `gpui_kit::open_window`: the kit opener wraps the view in `base::Root`, whose
   component `WindowState` paints an opaque window background and border that
   show as a rectangular plate around the rounded card on a layer surface. Tray
-  (ksni) runs on its own thread; GPUI never touches D-Bus. Listening layout:
-  keep the 520×124 window / 480×92 card footprint; the live partial is the main
+  (ksni) runs on its own thread; GPUI never touches D-Bus. The overlay carries
+  no brand or engine text: while listening it is the Listening heading, the
+  13-band animation and the live partial only. Listening layout: keep the
+  520×124 window / 480×92 Linux card footprint; the live partial is the main
   read, using `font_list_title()` with a 1.2 line height and a 2-line clamp, and
-  the 13 bands sit in the heading row so two lines still fit. The 5-second
+  the 13 bands sit in the heading row so two lines still fit. On Windows the
+  same view is an opaque, square, full-window card (no transparency, rounding or
+  shadow); the transparent surround and rounded card are the Linux look only.
+  The 5-second
   overlay watchdog (`host::OVERLAY_WATCHDOG`) hides an active card after five
   seconds without a fresh core report (phase/status change, partial, level,
   outcome or session heartbeat) while keeping the phase; a fresh report

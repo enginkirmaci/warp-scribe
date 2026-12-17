@@ -7971,7 +7971,7 @@ dependencies = [
 
 [[package]]
 name = "warp-scribe"
-version = "0.1.46"
+version = "0.1.47"
 dependencies = [
  "anyhow",
  "chrono",
@@ -7997,7 +7997,7 @@ dependencies = [
 
 [[package]]
 name = "warp-scribe-core"
-version = "0.1.46"
+version = "0.1.47"
 dependencies = [
  "anyhow",
  "async-channel",
