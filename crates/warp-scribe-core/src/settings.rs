@@ -938,12 +938,6 @@ pub fn apply_changes(path: &Path, changes: &Changes) -> Result<Settings, Setting
     Ok(settings)
 }
 
-/// The old `settings::apply` spelling, kept for callers ported from the old
-/// app. See [`apply_changes`].
-pub fn apply(path: &Path, changes: &Changes) -> Result<Settings, SettingsError> {
-    apply_changes(path, changes)
-}
-
 #[cfg(all(test, windows))]
 mod windows_tests {
     use super::*;
