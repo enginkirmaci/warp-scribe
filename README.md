@@ -20,9 +20,13 @@ with its `onboarding.json` marker, generated Right Alt snippet and production
 overlay-watchdog fixes. The old-app importer was removed by owner direction on
 2026-12-16; no import/migration feature ships. The Windows slice (T41–T45) is
 implemented in this repository behind the same headless core, with a
-`windows-latest` CI gate and Windows release packaging. It is **not released
-yet**: v0.1.42 and earlier have no Windows asset, and the first Windows
-tag/release and suite pin are gated by T45 owner acceptance. See
+`windows-latest` CI gate and Windows release packaging. The owner accepted the
+Windows slice and its D1–D9 decisions on 2026-12-17; the implementation is
+committed as app **0.1.44** (suite version 0.2.198) with verified local
+portable ZIP and per-user installer artifacts. It is **not publicly released
+yet**: the Linux v0.1.42 release and earlier have no Windows asset, and the
+first Windows tag/GitHub release and suite pin remain an explicit publishing
+step. See
 [Status and coverage](docs/parity.md) and
 [ADR 0007](docs/adr/0007-windows-platform.md) for exactly what is verified and
 the documented deliberate differences.

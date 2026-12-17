@@ -1,8 +1,8 @@
-# ADR 0007 — Native Windows platform slice (T41–T45)
+# ADR 0007 â€” Native Windows platform slice (T41â€“T45)
 
-Status: **owner accepted — 2026-12-17.** The owner explicitly confirmed that
+Status: **owner accepted â€” 2026-12-17.** The owner explicitly confirmed that
 the validations and decisions are complete and authorized committing the
-implementation. D1–D9 below are therefore owner-accepted decisions, and the
+implementation. D1â€“D9 below are therefore owner-accepted decisions, and the
 owner-confirmed real-profile Right Alt takes are part of the evidence.
 This acceptance is not a public release: no tag, push, GitHub release,
 signing identity or suite pin has been published. Automated, live-API,
@@ -14,7 +14,7 @@ Owner checkout: `C:\Developments\warp-suite` / `C:\Developments\warp-scribe`.
 The implementation mirror used for builds is `C:\Repos\warp-suite`; verified
 sources and evidence were synced back to the owner checkout before commit.
 
-## T41.1 — Target, environment and toolchain
+## T41.1 â€” Target, environment and toolchain
 
 Observed on the build machine:
 
@@ -23,7 +23,7 @@ Observed on the build machine:
 | OS | Microsoft Windows 11 Pro, version 10.0.26300, 64-bit |
 | Architecture | x86_64 |
 | Session | Interactive console session, Explorer and the desktop shell present |
-| Display | One virtual display reported at 1792×1344 (no multi-monitor evidence yet) |
+| Display | One virtual display reported at 1792Ã—1344 (no multi-monitor evidence yet) |
 | Audio endpoints reported by Windows | One High Definition Audio device: `Speakers` and `Line In` endpoint present, OK. No physical microphone or Bluetooth headset is reported, so real speech capture/hot-plug evidence is not assumed. |
 | Process privilege | Current user is a standard (non-elevated) desktop user; suitable for refusing-elevated-target tests, not for testing an intentionally elevated Scribe process. |
 | Rust | rustc 1.99.1 (`58cf8f9c3`, 2026-10-13), default host `x86_64-pc-windows-msvc` |
@@ -42,7 +42,7 @@ Build feasibility was established first with `cargo check -p warp-scribe-core`
 on the Windows host. That is compile/proof-of-toolchain evidence only. The
 runtime proofs are recorded in the platform sections below as they are run.
 
-## Decisions D1–D9 (proposed defaults used for implementation)
+## Decisions D1â€“D9 (proposed defaults used for implementation)
 
 | ID | Working decision | State |
 |---|---|---|
@@ -50,7 +50,7 @@ runtime proofs are recorded in the platform sections below as they are run.
 | D2 | Development/testing uses this real interactive Windows desktop; automated tests use fakes and scratch data only. | **Owner accepted 2026-12-17** after real-desktop validation. Remote CI and a separate clean VM were not executed here and are not claimed as evidence. |
 | D3 | Partial hypotheses remain volatile overlay text. Final committed segments use guarded Unicode `SendInput`. No TSF/in-target preedit is promised; `live_preedit` is inert/overlay-only on Windows. | **Owner accepted 2026-12-17** after explanation. Implemented and covered by 32 Windows input unit tests plus live Notepad/Edge/Terminal engine proofs and owner-confirmed real-profile takes. |
 | D4 | Warp Scribe runs unelevated. Elevated/UIPI targets, UAC/secure desktop and its own windows are never injection targets. Refusal copies the uncommitted remainder once to the clipboard; no synthetic paste chord or retry. | **Owner accepted 2026-12-17.** Fail-closed policy/token/Router fake tests pass; this acceptance does not claim an independently executed real elevated/UAC/lock-screen injection matrix. |
-| D5 | Pause/resume best-effort only for Windows media sessions exposed reliably through SMTC. Unsupported/no-session players are left alone. Device/sink volume is never changed. | **Owner accepted 2026-12-17.** SMTC backend, fake-guard tests and an isolated real playing Edge session confirmed Playing→Paused→Playing; volume was unavailable and untouched. Other third-party players are not claimed individually tested. |
+| D5 | Pause/resume best-effort only for Windows media sessions exposed reliably through SMTC. Unsupported/no-session players are left alone. Device/sink volume is never changed. | **Owner accepted 2026-12-17.** SMTC backend, fake-guard tests and an isolated real playing Edge session confirmed Playingâ†’Pausedâ†’Playing; volume was unavailable and untouched. Other third-party players are not claimed individually tested. |
 | D6 | First slice uses a plain WinRT toast with no action, through the platform kit, plus tray/CLI Retry. Reliable toast-button activation is not claimed. | **Owner accepted 2026-12-17.** Fake-publisher tests pass, the real SystemNotifier advertised no action and the real WinRT publisher accepted one harmless plain notice; visual Action Center confirmation was not independently recorded. |
 | D7 | First Windows artifacts are unsigned unless the owner supplies a signing certificate. Documentation must disclose SmartScreen/unverified publisher; no signing claim is made. | **Owner accepted 2026-12-17** for unsigned local artifacts. No release or signing identity was created; Authenticode remains NotSigned. |
 | D8 | Portable ZIP always; optional per-user Inno Setup installer only when Inno Setup and a `.iss` are present. No admin requirement. | **Owner accepted 2026-12-17.** Real signed Inno Setup 6.7.3 compiled the per-user `.iss`; final installer silent install, installed GUI/CLI, quit and uninstall passed on this host (not a separate clean VM). Uninstall-only Inno Pascal cleanup removes the app-owned autostart value without creating it at install. Installer Authenticode remains unsigned (D7). |
@@ -131,8 +131,8 @@ Commands/results are appended as the implementation gates are executed.
 | SMTC/cues/toasts | `--lib tones` 6 passed, `--test tones` 6 passed; `--lib notify` 5 passed, `--test notify` 7 passed; `--lib media` 6 passed, `--test media` 21 passed. Covers mapping/privacy/fake seams; automated tests never show a toast or emit sound. | Opt-in real probes passed: SMTC enumerated a playing isolated Edge session and drove observed `Playing -> Paused -> Playing`; `PlaySoundW(SND_SYNC)` accepted all three real generated cues plus the quiet path; `SystemNotifier::new` advertised no action and its fixed plain notice returned `Dismissed` from the WinRT publisher. Human audibility, Action Center visual confirmation and other third-party players remain owner checks (details below). |
 | Tray/overlay/DPI/multi-monitor | App lib tests passed 62 total including Windows tray model/tooltip/icon-handle tests (targeted `--lib tray`: 13 passed) and overlay Windows style/placement/math options tests (targeted overlay run: 23 lib tests passed; surfaces overlay-named tests also passed on Windows test backend). Exact GPUI HWND via `raw-window-handle`; native `Shell_NotifyIconW`/topmost layered styles compile. | No automated test calls Shell_NotifyIconW or creates a real styled HWND. Real tray/left-right click/Explorer restart, transparent per-pixel card, click-through across full rect, non-activation, taskbar/multi-monitor/mixed-DPI remain owner-assisted. |
 | Windows UI/onboarding | App library unit tests: 62 passed; `windows_` subset 14 passed. Covers Finish requiring key + ready platform (no addon/snippet), honest TXT/captions, capture readiness mapping, addon not-applicable and Injection labels. App lib/bins clippy `-D warnings --no-deps` passed after root CLI cleanup. | Headless only; real first-run/autostart/microphone guidance on an installed exe pending. |
-| Lifecycle/autostart/CLI | Core control integration 23 passed including stale-endpoint mapping (Winsock connect `TimedOut` on a stale loopback port reports NotRunning); app `cli_client_probe` 7 passed including a Windows-only unsupported-addon binary test; `version_probe` 2 passed. Real release `warp-scribe-cli.exe --version` printed `Warp Scribe 0.1.42 (b34792f) · windows-port`; real `addon status --json` exited 1 with `{ok:false,supported:false,...}`; `addon --help` exited 0. | Release `--background` live launch kept one process, logged hook start + `Shell_NotifyIconW` icon registration, CLI `status --json` returned idle/live capability, second normal launch exited 0 and was forwarded to open the window, CLI `quit` exited cleanly and removed IPC files while retaining the lock diagnostic. Normal visible release launch opened the real Windows onboarding window (archived redacted screenshot). Installed GUI launched in background from its installed path, created exact `HKCU\...\Run\WarpScribe` quoted installed exe + `--background`, and installed CLI status/quit worked. This machine has only a fresh temp profile/no key, so real physical dictation/take, Explorer restart, sign-in reboot and multi-user matrix remain owner-assisted. |
-| Packaging/release | Windows `cargo build --release --locked --bins -p warp-scribe` linked both executables; after the live Notepad pacing fix it was rebuilt, and rebuilt again after the physical Right Alt quick-tap fix. Real `scripts/stage-release.ps1 -BinDir .build\target\release` (with the user's signed Inno Setup 6.7.3 directory first on PATH) produced `dist/warp-scribe-0.1.42-windows-x64.zip` (15,117,090 bytes) and `dist/warp-scribe-0.1.42-setup-x64.exe` (11,912,763 bytes); extraction verified exactly GUI+CLI exes, LICENSE, NOTICE, README.txt, icon and PE subsystem GUI=2/CLI=3; extracted CLI printed `Warp Scribe 0.1.42 (b34792f) · windows-port`. Final SHA256SUMS values match both artifacts: ZIP `93b96a7a492681027f60e00e2ff279f22ab41e83fe0d7218fc3ea6f884a4f327`; installer `5cc2fa4f8ac558f246d485a18ed538399b515604c6ba184f845dcf68ead580ad`. Fake-iscc/fake-binary negative paths also passed. Clean-process `powershell -File scripts/build/build.ps1 -DryRun -App warp-scribe` exited 0 and lists both bins plus `iscc`; Windows suite tests (2 WindowsBuildTest + 1 WindowsBundleInstallTest) pass after notice-required changes. New app `windows_packaging_probe` has two pure invariant tests. Linux workflows kept intact by static/deep-equality and dry-run checks. | Real installer per-user install/uninstall executed on this host, not a separate clean VM, and rerun on the final Right Alt-fixed artifact: see packaging follow-up below. Installer Authenticode is `NotSigned`/unsigned, matching D7 and SmartScreen notes; no tag/publish/suite pin performed. |
+| Lifecycle/autostart/CLI | Core control integration 23 passed including stale-endpoint mapping (Winsock connect `TimedOut` on a stale loopback port reports NotRunning); app `cli_client_probe` 7 passed including a Windows-only unsupported-addon binary test; `version_probe` 2 passed. Real release `warp-scribe-cli.exe --version` printed `Warp Scribe 0.1.42 (b34792f) Â· windows-port`; real `addon status --json` exited 1 with `{ok:false,supported:false,...}`; `addon --help` exited 0. | Release `--background` live launch kept one process, logged hook start + `Shell_NotifyIconW` icon registration, CLI `status --json` returned idle/live capability, second normal launch exited 0 and was forwarded to open the window, CLI `quit` exited cleanly and removed IPC files while retaining the lock diagnostic. Normal visible release launch opened the real Windows onboarding window (archived redacted screenshot). Installed GUI launched in background from its installed path, created exact `HKCU\...\Run\WarpScribe` quoted installed exe + `--background`, and installed CLI status/quit worked. This machine has only a fresh temp profile/no key, so real physical dictation/take, Explorer restart, sign-in reboot and multi-user matrix remain owner-assisted. |
+| Packaging/release | Implementation was developed and tested on Windows x64. Development snapshots were stamped 0.1.42. The normal feature-commit hook bumped the app to 0.1.43; a subsequent concurrent user commit `ab2d8df` added `docs/ideas` and its normal hook bumped the app to **0.1.44**. Final artifacts were built from HEAD `ab2d8df` at **0.1.44** (suite **0.2.198**): `dist/warp-scribe-0.1.44-windows-x64.zip` (15,117,240 bytes) and `dist/warp-scribe-0.1.44-setup-x64.exe` (11,918,635 bytes). ZIP entries are GUI+CLI exes, LICENSE, NOTICE, README.txt, icon; extracted CLI prints `Warp Scribe 0.1.44 (ab2d8df) · windows-port`; PE subsystem GUI=2/CLI=3 on the same binaries. SHA256SUMS matches both: ZIP `0c047ae76e4a6f07350caae5f576c74ea79c75c76c2b4a3b83c64e966eb52077`; installer `6a4a0e1ef2806698a15bde24b73b68eb14321e335341a4fa864f73fdbcfe3e3f`. Signed local Inno Setup 6.7.3 compiled the `.iss`; final installer ProductVersion is 0.1.44. Fake-iscc/fake-binary negative paths, clean-process suite dry-run and Windows suite regression tests passed; app `windows_packaging_probe` invariants pass. | Final 0.1.44 installer silently installed for the current user (Authenticode NotSigned per D7): installed GUI hash matched the final stage, ProductVersion was 0.1.44, installed GUI/CLI launched and quit cleanly, install created no autostart value, installed GUI created exact installed-exe `--background`, and real uninstaller removed files, shortcut, uninstall registration and that value. Current-host install/uninstall passed; a separate clean VM and public release were not performed. No tag, push, public asset, signing identity or suite pin. |
 
 ## Limits and non-claims
 
@@ -154,16 +154,16 @@ A read-only static audit reviewed the Windows source, manifests, packaging and
 docs. It found four actionable issues plus low-severity wording/packaging gaps;
 the source fixes below were made and the Rust gates re-run:
 
-- **High — predictable IPC bearer:** the former `random_token` fell back to a
+- **High â€” predictable IPC bearer:** the former `random_token` fell back to a
   clock/PID-seeded xorshift when `/dev/urandom` was absent (normal on Windows).
   Windows now calls the OS `BCryptGenRandom` system-preferred CSPRNG; Unix reads
   `/dev/urandom`; any failure returns an error and core startup refuses to
   publish the endpoint. There is no predictable fallback. The 32-byte hex token
   remains private ACL-protected and comparisons stay time-safe.
-- **Medium — elevation guard:** target policy now refuses elevated and UIAccess
+- **Medium â€” elevation guard:** target policy now refuses elevated and UIAccess
   targets unconditionally, even if the sender itself were elevated/UIAccess,
   matching D4's absolute wording instead of only protecting the normal run.
-- **Medium — cleanup failures:** retry now reports an empty take whose WAV
+- **Medium â€” cleanup failures:** retry now reports an empty take whose WAV
   cannot be removed as a failed cleanup while leaving it retryable/visible; a
   delivered retry whose WAV cannot be removed remains a delivery success with a
   non-secret warning that it is finished/non-retryable and left only for
@@ -171,7 +171,7 @@ the source fixes below were made and the Rust gates re-run:
   warning when deletion fails rather than hiding a surviving completed WAV.
   Two Windows tests hold a delete-denying handle to force real `remove_file`
   failures and assert both outcomes/messages.
-- **Low — untrusted remote text in logs/toasts:** handshake rejection bodies
+- **Low â€” untrusted remote text in logs/toasts:** handshake rejection bodies
   now have control characters flattened/collapsed before redaction/truncation;
   notification bodies strip control characters as well as newlines; the
   controller's stop log uses the same line flattening. The handshake test
@@ -180,11 +180,11 @@ the source fixes below were made and the Rust gates re-run:
   and BEL.
   Printable server text is still redacted/bounded (needed for the tested
   model-fallback phrase), not treated as a trusted local sentence.
-- **Low — inaccurate wording/help:** doctor says it never prints or logs the
+- **Low â€” inaccurate wording/help:** doctor says it never prints or logs the
   key and no longer claims it never decrypts it in memory. Windows CLI help
   now describes Win32 clipboard, guarded Unicode insertion, SMTC and the
   Linux-only addon boundary.
-- **Low — suite local staging:** `scripts/build/build.ps1` now copies root
+- **Low â€” suite local staging:** `scripts/build/build.ps1` now copies root
   LICENSE/NOTICE beside executables when present and requires Warp Scribe's
   LICENSE, NOTICE, icon and README; the Inno script requires the same four files
   instead of skipping missing notices.
@@ -220,7 +220,7 @@ sample text (no API key, real transcript, clipboard, or virtual-key chord).
   submitted immediately. Chunk planning and partial-acceptance handling remain
   unchanged. A unit test guards the measured minimum pacing.
 - **After the fix:** the public production path delivered the fixed sample
-  `Warp Scribe Windows Unicode: merhaba dünya — ğüşiöç — 日本語 — 🎙️` into
+  `Warp Scribe Windows Unicode: merhaba dÃ¼nya â€” ÄŸÃ¼ÅŸiÃ¶Ã§ â€” æ—¥æœ¬èªž â€” ðŸŽ™ï¸` into
   Notepad exactly (63 UTF-16 code units, including Turkish letters, CJK and
   the microphone surrogate/emoji variation sequence) in **5/5 consecutive
   runs**; the paced production path also still delivered `ASCII abc XYZ 12345`
@@ -390,7 +390,7 @@ Authenticode is `NotSigned`, as D7 requires us to disclose, not conceal.
   no desktop icon. HKCU Uninstall registered key
   `{38C4E2B5-E78B-47BE-8243-65CB710D75AA}_is1`, display name `Warp Scribe
   version 0.1.42`, publisher Engin Kirmaci, installed location, uninstaller and
-  NoModify/NoRepair. Installed CLI printed `Warp Scribe 0.1.42 (b34792f) ·
+  NoModify/NoRepair. Installed CLI printed `Warp Scribe 0.1.42 (b34792f) Â·
   windows-port`. Running the installed GUI with `--background` and a scratch
   profile created the exact per-user Run value
   `"C:\Users\engin\AppData\Local\Programs\Warp Scribe\warp-scribe.exe" --background`;
@@ -429,6 +429,24 @@ Authenticode is `NotSigned`, as D7 requires us to disclose, not conceal.
   `5cc2fa4f8ac558f246d485a18ed538399b515604c6ba184f845dcf68ead580ad`.
   All temporary install directories, shortcut/registration entries, logs,
   autostart values and probe profiles were cleaned up.
+
+After the owner accepted the work, the app feature commit `711f388` and suite
+commit `c7e3c583` were created through the normal version hooks, recording app
+0.1.43 and suite 0.2.198. A concurrent user commit `ab2d8df` added the separate
+local-engine idea document on top and its hook advanced the app to **0.1.44**;
+that commit is preserved. Final Windows artifacts were therefore rebuilt from
+HEAD `ab2d8df` at app 0.1.44 with implementation provenance including
+`711f388`: portable ZIP **15,117,240 bytes**
+(`0c047ae76e4a6f07350caae5f576c74ea79c75c76c2b4a3b83c64e966eb52077`), installer
+**11,918,635 bytes**
+(`6a4a0e1ef2806698a15bde24b73b68eb14321e335341a4fa864f73fdbcfe3e3f`).
+The final 0.1.44 installer was installed silently, installed GUI hash and
+ProductVersion 0.1.44 checked, installed GUI/CLI started and quit cleanly, and
+the real uninstaller removed installed files, shortcut, registration and the
+GUI-created autostart value. The final extracted release was launched in the
+owner's real profile and reported idle. Superseded generated 0.1.42/0.1.43
+dist artifacts were removed; earlier hashes above describe development
+snapshots actually exercised during diagnosis, not the final deliverables.
 
 ### Live autostart toggle through the running release host
 
