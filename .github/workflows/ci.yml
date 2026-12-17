@@ -23,14 +23,15 @@ env:
   CARGO_INCREMENTAL: '0'
   CARGO_PROFILE_DEV_DEBUG: '0'
   CARGO_PROFILE_TEST_DEBUG: '0'
-  # whisper-rs-sys compiles the bundled whisper.cpp with CMake; its checked-in
-  # bindings avoid needing libclang on the runners.
-  WHISPER_DONT_GENERATE_BINDINGS: '1'
 
 jobs:
   linux:
     name: Linux Rust gate
     runs-on: ubuntu-latest
+    env:
+      # whisper-rs-sys compiles the bundled whisper.cpp with CMake; the
+      # checked-in Linux bindings avoid needing libclang on this runner.
+      WHISPER_DONT_GENERATE_BINDINGS: '1'
     steps:
       - uses: actions/checkout@v6
 
@@ -121,6 +122,26 @@ jobs:
           components: clippy, rustfmt
 
       - uses: Swatinem/rust-cache@v2
+
+      - name: Locate libclang for bindgen
+        shell: pwsh
+        # The checked-in bindings are Linux/glibc; Windows generates its own.
+        run: |
+          $candidates = @(
+            "$env:ProgramFiles\LLVM\bin",
+            "${env:ProgramFiles(x86)}\LLVM\bin"
+          )
+          $dir = $candidates |
+            Where-Object { $_ -and (Test-Path (Join-Path $_ 'libclang.dll')) } |
+            Select-Object -First 1
+          if (-not $dir) {
+            $dll = Get-ChildItem 'C:\Program Files\LLVM' -Recurse -Filter libclang.dll -ErrorAction SilentlyContinue |
+              Select-Object -First 1
+            if (-not $dll) { throw 'libclang.dll not found; install LLVM for bindgen' }
+            $dir = $dll.DirectoryName
+          }
+          "LIBCLANG_PATH=$dir" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Write-Host "LIBCLANG_PATH=$dir"
 
       - name: Version consistency
         run: python scripts/version.py check

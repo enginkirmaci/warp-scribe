@@ -223,12 +223,13 @@ for it yet. See [Status and coverage](docs/parity.md) for the current state.
   Hyprland or CMake addon prerequisites apply; release staging needs Python
   3.11+ and Inno Setup 6 (`iscc`) only for the optional installer.
 - To build the Linux app from source: the Rust channel pinned in
-  `rust-toolchain.toml` (currently 1.99) and, for the addon, CMake plus fcitx5
+  `rust-toolchain.toml` (currently 1.100) and, for the addon, CMake plus fcitx5
   5.1.x development headers (for example `cmake g++ fcitx5-modules-dev
   libfcitx5core-dev libfcitx5utils-dev libfcitx5config-dev` on Ubuntu 24.04;
   fcitx5 5.1.24 is verified locally). The bundled whisper.cpp build needs
   CMake, a C++ toolchain and libclang (for bindgen) unless
-  `WHISPER_DONT_GENERATE_BINDINGS` is set. The GPUI Linux dependencies are
+  `WHISPER_DONT_GENERATE_BINDINGS` is set to use the checked-in Linux
+  bindings. The GPUI Linux dependencies are
   Wayland/xkbcommon/XCB, Vulkan and Fontconfig headers. To build the Windows
   slice from source, use the pinned Rust channel with its MSVC toolchain plus
   CMake, a C++ toolchain and libclang for the bundled whisper.cpp.
@@ -746,8 +747,9 @@ in [Troubleshooting](docs/troubleshooting.md). Application logs are under
 Requirements: the Rust channel in `rust-toolchain.toml`, GPUI Linux
 development packages, Python 3.11+ (for `scripts/version.py`), CMake and fcitx5
 5.1.x headers (for the addon/CTest), plus a C++ toolchain and libclang (for
-bindgen; set `WHISPER_DONT_GENERATE_BINDINGS=1` to use the checked-in bindings,
-as CI does) for the bundled whisper.cpp build. From the app root:
+bindgen; set `WHISPER_DONT_GENERATE_BINDINGS=1` to use the checked-in Linux
+bindings, as the Linux CI does; Windows generates bindings with libclang) for
+the bundled whisper.cpp build. From the app root:
 
 ```sh
 cargo build --locked --bins
