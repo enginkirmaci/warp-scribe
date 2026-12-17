@@ -13,6 +13,28 @@ fn temp_settings() -> (tempfile::TempDir, Paths) {
     (dir, paths)
 }
 
+fn write_private(paths: &Paths, text: &str) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&paths.config_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    #[cfg(windows)]
+    warp_scribe_core::windows_support::apply_owner_only_acl(&paths.config_dir, true).unwrap();
+    std::fs::write(&paths.settings_file, text).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            &paths.settings_file,
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+    }
+    #[cfg(windows)]
+    warp_scribe_core::windows_support::apply_owner_only_acl(&paths.settings_file, false).unwrap();
+}
+
 #[test]
 fn defaults_are_cloud_with_no_local_retry_fallback() {
     let settings = Settings::default();
@@ -71,17 +93,7 @@ fn settings_round_trip_engine_and_fallback_with_unknown_keys_preserved() {
 #[test]
 fn old_settings_without_engine_default_to_cloud() {
     let (_dir, paths) = temp_settings();
-    std::fs::write(
-        &paths.settings_file,
-        r#"{"schema_version":1,"model":"scribe_v3_live"}"#,
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&paths.settings_file, std::fs::Permissions::from_mode(0o600))
-            .unwrap();
-    }
+    write_private(&paths, r#"{"schema_version":1,"model":"scribe_v3_live"}"#);
     let (loaded, warnings) = Settings::load(&paths.settings_file).unwrap();
     assert!(warnings.is_empty(), "{warnings:?}");
     assert_eq!(loaded.engine, Engine::ElevenLabs);
