@@ -1,3 +1,5 @@
+#![cfg(target_os = "linux")]
+
 //! T15: payload lookup, user-local addon install/loader setup, status and
 //! reversal under a scratch HOME/XDG with a fake unit/process environment.
 //! No real fcitx5, systemd, root directory or old `/scribe` addon is touched.

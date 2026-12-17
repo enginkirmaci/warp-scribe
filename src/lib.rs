@@ -18,10 +18,14 @@ pub mod host;
 pub mod hud;
 pub mod logging;
 pub mod overlay;
+#[cfg(windows)]
+pub mod overlay_windows;
 pub mod panel;
 pub mod theme;
 pub mod tray;
 pub mod tray_icon;
+#[cfg(windows)]
+pub mod tray_windows;
 pub mod ui;
 
 /// The support line shared with `warp-scribe-cli --version`.

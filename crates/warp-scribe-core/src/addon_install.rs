@@ -626,12 +626,11 @@ pub fn derive_system_addon_dir(
             let Some(parent) = Path::new(path).parent() else {
                 continue;
             };
-            if parent.file_name().and_then(|name| name.to_str()) == Some("fcitx5")
-                || known_addon_lib
+            if (parent.file_name().and_then(|name| name.to_str()) == Some("fcitx5")
+                || known_addon_lib)
+                && parent != payload_dir
             {
-                if parent != payload_dir {
-                    return parent.to_path_buf();
-                }
+                return parent.to_path_buf();
             }
         }
     }

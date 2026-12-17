@@ -493,8 +493,14 @@ fn history_paste_falls_back_to_copy_message_and_errors_reopen(cx: &mut gpui::Tes
 // history re-paste must copy once and never ask the addon for a focus token or
 // commit a string, even though the fallback's `active()` returns a stable
 // external identity for ordinary dictation.
+//
+// Linux-only: this exercises `core_link`'s Wayland-less `AppWindowProbe`
+// fallback seam. On Windows the production router uses the native
+// `WindowsInput` target probe instead, so there is no such fallback to test.
+#[cfg(target_os = "linux")]
 struct NeverAddon(std::sync::Arc<std::sync::atomic::AtomicUsize>);
 
+#[cfg(target_os = "linux")]
 impl warp_scribe_core::fcitx::AddonClient for NeverAddon {
     fn focus_token(
         &self,
@@ -533,8 +539,10 @@ impl warp_scribe_core::fcitx::AddonClient for NeverAddon {
     }
 }
 
+#[cfg(target_os = "linux")]
 struct RecordingClipboard(Arc<std::sync::Mutex<Vec<String>>>);
 
+#[cfg(target_os = "linux")]
 impl warp_scribe_core::inject::PasteSink for RecordingClipboard {
     async fn copy(&self, text: &str) -> Result<(), warp_scribe_core::inject::InjectError> {
         self.0.lock().unwrap().push(text.to_string());
@@ -542,12 +550,15 @@ impl warp_scribe_core::inject::PasteSink for RecordingClipboard {
     }
 }
 
+#[cfg(target_os = "linux")]
 struct SilentNotifier;
 
+#[cfg(target_os = "linux")]
 impl warp_scribe_core::inject::Notifier for SilentNotifier {
     fn notify(&self, _message: &str) {}
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn production_fallback_window_probe_copies_history_instead_of_committing() {
     use warp_scribe_core::inject::{HistoryPasteOutcome, InjectSettings, Router, WindowProbe};

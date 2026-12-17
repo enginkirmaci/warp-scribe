@@ -5,15 +5,22 @@
 //! bus, fcitx5 or the old `/scribe` addon. The old object is served alongside
 //! the new one to prove the client never touches it.
 
+use std::sync::Arc;
+#[cfg(target_os = "linux")]
+use std::sync::Mutex;
+#[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+#[cfg(target_os = "linux")]
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
+use warp_scribe_core::fcitx::ZbusAddonClient;
 use warp_scribe_core::fcitx::{
     ADDON_INTERFACE, ADDON_OBJECT, AddonClient, AddonError, AddonFuture, OLD_ADDON_INTERFACE,
-    OLD_ADDON_OBJECT, ZbusAddonClient,
+    OLD_ADDON_OBJECT,
 };
 
+#[cfg(target_os = "linux")]
 #[derive(Clone, Default)]
 struct FakeAddon {
     calls: Arc<Mutex<Vec<String>>>,
@@ -23,6 +30,7 @@ struct FakeAddon {
     fail: Arc<AtomicBool>,
 }
 
+#[cfg(target_os = "linux")]
 impl FakeAddon {
     fn calls(&self) -> Vec<String> {
         self.calls.lock().unwrap().clone()
@@ -60,6 +68,7 @@ impl FakeAddon {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[zbus::interface(name = "io.github.enginkirmaci.WarpScribe1")]
 impl FakeAddon {
     #[zbus(name = "GetFocusToken")]
@@ -97,17 +106,20 @@ impl FakeAddon {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Clone, Default)]
 struct FakeOldAddon {
     calls: Arc<Mutex<Vec<String>>>,
 }
 
+#[cfg(target_os = "linux")]
 impl FakeOldAddon {
     fn calls(&self) -> Vec<String> {
         self.calls.lock().unwrap().clone()
     }
 }
 
+#[cfg(target_os = "linux")]
 #[zbus::interface(name = "io.github.omarchy.Scribe1")]
 impl FakeOldAddon {
     #[zbus(name = "CommitString")]
@@ -123,6 +135,7 @@ impl FakeOldAddon {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[zbus::proxy(
     interface = "io.github.omarchy.Scribe1",
     default_service = "org.fcitx.Fcitx5",
@@ -133,6 +146,7 @@ trait OldScribe {
     fn commit_string(&self, text: &str) -> zbus::Result<bool>;
 }
 
+#[cfg(target_os = "linux")]
 struct FakeBus {
     client: ZbusAddonClient,
     connection: zbus::Connection,
@@ -144,6 +158,7 @@ struct FakeBus {
 /// Build a connected pair. `object` is where the new fake exports its
 /// interface; `None` exports it elsewhere so `/warp_scribe` is missing. The
 /// old `/scribe` object is always served alongside.
+#[cfg(target_os = "linux")]
 async fn fake_bus(object: Option<&str>) -> FakeBus {
     let fake = FakeAddon::default();
     let old = FakeOldAddon::default();
@@ -174,11 +189,13 @@ async fn fake_bus(object: Option<&str>) -> FakeBus {
     }
 }
 
+#[cfg(target_os = "linux")]
 async fn old_object_responds(bus: &FakeBus) -> bool {
     let proxy = OldScribeProxy::new(&bus.connection).await.unwrap();
     proxy.commit_string("eski").await.unwrap()
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn focus_token_and_checked_calls_reach_only_the_new_object() {
     let bus = fake_bus(Some(ADDON_OBJECT)).await;
@@ -213,6 +230,7 @@ async fn focus_token_and_checked_calls_reach_only_the_new_object() {
     let _ = &bus.server;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn an_empty_token_is_healthy_but_checked_is_focus_lost() {
     let bus = fake_bus(Some(ADDON_OBJECT)).await;
@@ -239,6 +257,7 @@ async fn an_empty_token_is_healthy_but_checked_is_focus_lost() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_stale_token_is_focus_lost_and_never_retargets() {
     let bus = fake_bus(Some(ADDON_OBJECT)).await;
@@ -264,6 +283,7 @@ async fn a_stale_token_is_focus_lost_and_never_retargets() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_service_without_the_object_is_addon_missing() {
     let bus = fake_bus(Some("/other")).await;
@@ -285,6 +305,7 @@ async fn a_service_without_the_object_is_addon_missing() {
     let _ = &bus.server;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_closed_connection_is_fcitx_down() {
     let FakeBus { client, server, .. } = fake_bus(Some(ADDON_OBJECT)).await;
@@ -301,6 +322,7 @@ async fn a_closed_connection_is_fcitx_down() {
     assert_eq!(error.status_name(), "fcitx5_down");
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_failed_method_is_a_failed_error() {
     let bus = fake_bus(Some(ADDON_OBJECT)).await;
@@ -314,6 +336,7 @@ async fn a_failed_method_is_a_failed_error() {
     assert_eq!(error.status_name(), "failed");
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_slow_call_times_out_and_is_bounded() {
     let bus = fake_bus(Some(ADDON_OBJECT)).await;

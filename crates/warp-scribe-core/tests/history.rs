@@ -39,6 +39,18 @@ fn append_writes_one_private_file_and_reloads() {
         assert_eq!(mode(&path), 0o600);
         assert_eq!(mode(path.parent().unwrap()), 0o700);
     }
+    #[cfg(windows)]
+    {
+        assert!(
+            warp_scribe_core::windows_support::has_owner_only_acl(&path, false),
+            "history file ACL: {:?}",
+            warp_scribe_core::windows_support::acl_sddl(&path)
+        );
+        assert!(warp_scribe_core::windows_support::has_owner_only_acl(
+            path.parent().unwrap(),
+            true
+        ));
+    }
     assert!(!path.with_extension("json.tmp").exists());
 
     let (reloaded, warnings) = History::open(&path);

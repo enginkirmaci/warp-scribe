@@ -134,6 +134,19 @@ mod tests {
                 0o600
             );
         }
+        #[cfg(windows)]
+        {
+            assert!(
+                crate::windows_support::has_owner_only_acl(&path, false),
+                "onboarding marker ACL: {:?}",
+                crate::windows_support::acl_sddl(&path)
+            );
+            assert!(
+                crate::windows_support::has_owner_only_acl(path.parent().unwrap(), true),
+                "config dir ACL: {:?}",
+                crate::windows_support::acl_sddl(path.parent().unwrap())
+            );
+        }
         mark_complete(&paths).unwrap();
         assert!(is_complete(&paths));
         clear(&paths).unwrap();

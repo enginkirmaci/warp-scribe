@@ -20,11 +20,12 @@
 //! sink volume is ever touched: only a player's own `Volume` property is used
 //! when it cannot pause.
 
-use std::collections::{HashMap, HashSet};
+#[cfg(target_os = "linux")]
+use std::collections::HashMap;
+use std::collections::HashSet;
 use std::fs;
 use std::future::Future;
-use std::io::{self, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -33,7 +34,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as AsyncMutex;
 
-use crate::paths::Paths;
+use crate::paths::{Paths, write_private_atomic};
 use crate::settings::Settings;
 
 /// The ticket file name under the app folder.
@@ -54,9 +55,13 @@ pub const MPRIS_TIMEOUT: Duration = Duration::from_millis(500);
 pub const MEDIA_RESUME_DELAY: Duration = Duration::from_secs(2);
 /// Below this, a player's volume counts as silenced by us.
 pub const VOLUME_EPSILON: f64 = 0.01;
+#[cfg(target_os = "linux")]
 const MPRIS_PREFIX: &str = "org.mpris.MediaPlayer2.";
+#[cfg(target_os = "linux")]
 const MPRIS_PATH: &str = "/org/mpris/MediaPlayer2";
+#[cfg(target_os = "linux")]
 const PLAYER_INTERFACE: &str = "org.mpris.MediaPlayer2.Player";
+#[cfg(target_os = "linux")]
 const ROOT_INTERFACE: &str = "org.mpris.MediaPlayer2";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +75,7 @@ pub enum Playback {
     Stopped,
 }
 
+#[cfg(target_os = "linux")]
 impl Playback {
     fn parse(raw: &str) -> Self {
         match raw {
@@ -191,6 +197,7 @@ impl Mpris {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Backend for Mpris {
     fn players(&self) -> BackendFuture<'_, Vec<PlayerState>> {
         Box::pin(async move {
@@ -266,6 +273,7 @@ impl Backend for Mpris {
     }
 }
 
+#[cfg(target_os = "linux")]
 async fn connect(timeout: Duration) -> Option<zbus::Connection> {
     tokio::time::timeout(timeout, zbus::Connection::session())
         .await
@@ -273,10 +281,12 @@ async fn connect(timeout: Duration) -> Option<zbus::Connection> {
         .ok()
 }
 
+#[cfg(target_os = "linux")]
 async fn call<T, E>(timeout: Duration, future: impl Future<Output = Result<T, E>>) -> Option<T> {
     tokio::time::timeout(timeout, future).await.ok()?.ok()
 }
 
+#[cfg(target_os = "linux")]
 async fn collect(connection: &zbus::Connection, timeout: Duration) -> Vec<PlayerState> {
     let Ok(Ok(dbus)) = tokio::time::timeout(timeout, zbus::fdo::DBusProxy::new(connection)).await
     else {
@@ -298,6 +308,7 @@ async fn collect(connection: &zbus::Connection, timeout: Duration) -> Vec<Player
     players
 }
 
+#[cfg(target_os = "linux")]
 async fn read_state(
     connection: &zbus::Connection,
     bus: &str,
@@ -346,6 +357,7 @@ async fn read_state(
 }
 
 /// A readable name for a player whose `Identity` could not be read.
+#[cfg(target_os = "linux")]
 fn fallback_identity(bus: &str) -> String {
     let name = bus.strip_prefix(MPRIS_PREFIX).unwrap_or(bus);
     let name = name.split_once(".instance_").map_or(name, |(head, _)| head);
@@ -488,10 +500,10 @@ impl Media {
         let mut held: Vec<HeldPlayer> = Vec::new();
         if let Some(previous) = &previous {
             for entry in &previous.players {
-                if let Some(state) = players.iter().find(|player| player.bus == entry.bus) {
-                    if still_held(state, &entry.hold) {
-                        held.push(entry.clone());
-                    }
+                if let Some(state) = players.iter().find(|player| player.bus == entry.bus)
+                    && still_held(state, &entry.hold)
+                {
+                    held.push(entry.clone());
                 }
             }
         }
@@ -581,10 +593,10 @@ impl Media {
             self.clear_engaged(expect);
             return false;
         };
-        if let Some(expect) = expect {
-            if ticket.id != expect {
-                return false;
-            }
+        if let Some(expect) = expect
+            && ticket.id != expect
+        {
+            return false;
         }
         for entry in &ticket.players {
             self.release_one(entry).await;
@@ -663,10 +675,10 @@ impl Media {
                 if state.playback != Playback::Paused {
                     return;
                 }
-                if let (Some(held), Some(current)) = (&entry.title, &state.title) {
-                    if held != current {
-                        return;
-                    }
+                if let (Some(held), Some(current)) = (&entry.title, &state.title)
+                    && held != current
+                {
+                    return;
                 }
                 self.backend.play(&entry.bus).await;
             }
@@ -704,29 +716,8 @@ impl Media {
     }
 
     fn write_ticket(&self, ticket: &Ticket) -> io::Result<()> {
-        let parent = self
-            .path
-            .parent()
-            .ok_or_else(|| io::Error::other("ticket path has no parent"))?;
-        fs::create_dir_all(parent)?;
-        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
-
-        let temp = self.path.with_extension("json.tmp");
-        let _ = fs::remove_file(&temp);
-        {
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&temp)?;
-            let text = serde_json::to_string(ticket).map_err(io::Error::other)?;
-            file.write_all(text.as_bytes())?;
-            file.write_all(b"\n")?;
-            file.sync_all()?;
-        }
-        fs::rename(&temp, &self.path)?;
-        fs::set_permissions(&self.path, fs::Permissions::from_mode(0o600))?;
-        Ok(())
+        let text = serde_json::to_string(ticket).map_err(io::Error::other)?;
+        write_private_atomic(&self.path, format!("{text}\n").as_bytes())
     }
 
     fn remove_ticket(&self) {

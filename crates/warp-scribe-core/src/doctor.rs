@@ -19,13 +19,16 @@
 //! dependency.
 
 use std::fs;
+#[cfg(not(windows))]
 use std::path::Path;
 use std::time::Duration;
 
 use serde::Serialize;
 use thiserror::Error;
 
-use crate::addon_install::{self, AddonStatusReport, LoaderRoute, SystemProbe};
+use crate::addon_install::{self, SystemProbe};
+#[cfg(not(windows))]
+use crate::addon_install::{AddonStatusReport, LoaderRoute};
 use crate::autostart;
 use crate::door::{DoorClient, DoorError};
 use crate::fcitx::{AddonClient, AddonError, ZbusAddonClient};
@@ -34,7 +37,10 @@ use crate::media::{TICKET_VERSION, Ticket as MediaTicket};
 use crate::paths::{Env, Paths};
 use crate::provider::{self, KeyCheck, LiveOptions, ProviderError, TranscriptionProvider};
 use crate::recovery;
-use crate::settings::{InjectMode, Settings};
+#[cfg(not(windows))]
+use crate::settings::InjectMode;
+use crate::settings::Settings;
+#[cfg(not(windows))]
 use crate::snippet;
 
 /// The `warp-scribe-cli doctor` command line, for the CLI to print.
@@ -81,6 +87,12 @@ pub mod ids {
     pub const RECOVERY: &str = "recovery";
     pub const SPOOL: &str = "spool";
     pub const HISTORY: &str = "history";
+    /// Windows: native WASAPI capture availability/privacy note.
+    pub const WASAPI_CAPTURE: &str = "wasapi_capture";
+    /// Windows: foreground input hook and non-injectable target safety note.
+    pub const FOREGROUND_INPUT: &str = "foreground_input";
+    /// Windows: explicit statement that no old-app data is imported or read.
+    pub const NO_OLD_APP_IMPORT: &str = "no_old_app_import";
 }
 
 /// Above this the spool earns a warning: takes are kept until the user acts.
@@ -374,14 +386,21 @@ async fn check_paths(paths: &Paths, env: &Env, options: &Options, deps: &DoctorD
         key_online_check(options, &settings, &loaded, deps.provider).await,
     ];
 
-    checks.extend(binary_checks(env, &settings));
-    checks.push(keybinding_check(paths));
-    let wayland = match &deps.wayland {
-        Some(status) => status.clone(),
-        None => discover_wayland_status(),
-    };
-    checks.push(wayland_check(&wayland));
-    checks.extend(addon_checks(env, deps, &settings).await);
+    #[cfg(not(windows))]
+    {
+        checks.extend(binary_checks(env, &settings));
+        checks.push(keybinding_check(paths));
+        let wayland = match &deps.wayland {
+            Some(status) => status.clone(),
+            None => discover_wayland_status(),
+        };
+        checks.push(wayland_check(&wayland));
+        checks.extend(addon_checks(env, deps, &settings).await);
+    }
+    #[cfg(windows)]
+    {
+        checks.extend(windows_platform_checks());
+    }
 
     let app = match &deps.app {
         Some(status) => status.clone(),
@@ -406,10 +425,11 @@ async fn check_paths(paths: &Paths, env: &Env, options: &Options, deps: &DoctorD
 }
 
 fn paths_failure(error: &crate::paths::PathsError) -> Check {
+    let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
     Check::fail(
         ids::PATHS,
         format!("cannot resolve Warp Scribe's directories: {error}"),
-        "set HOME to your home directory and re-run `warp-scribe-cli doctor`",
+        format!("set {home} to your home directory and re-run `warp-scribe-cli doctor`"),
     )
 }
 
@@ -430,15 +450,7 @@ fn config_check(paths: &Paths, warnings: &[String], error: Option<&str>) -> Chec
             .map(|warning| clean(warning, MAX_DETAIL))
             .collect::<Vec<_>>()
             .join("; ");
-        let hint = if warnings.iter().any(|warning| warning.contains("0600")) {
-            format!(
-                "chmod 600 {} so it is not group/other readable",
-                paths.settings_file.display()
-            )
-        } else {
-            "fix the values named above; Warp Scribe clamps unsafe values to their limits"
-                .to_string()
-        };
+        let hint = config_warning_hint(paths, warnings);
         return Check::warn(
             ids::CONFIG,
             format!("config parsed with warnings: {joined}"),
@@ -453,6 +465,33 @@ fn config_check(paths: &Paths, warnings: &[String], error: Option<&str>) -> Chec
             paths.settings_file.display()
         ),
     )
+}
+
+#[cfg(not(windows))]
+fn config_warning_hint(paths: &Paths, warnings: &[String]) -> String {
+    if warnings.iter().any(|warning| warning.contains("0600")) {
+        format!(
+            "chmod 600 {} so it is not group/other readable",
+            paths.settings_file.display()
+        )
+    } else {
+        "fix the values named above; Warp Scribe clamps unsafe values to their limits".to_string()
+    }
+}
+
+#[cfg(windows)]
+fn config_warning_hint(paths: &Paths, warnings: &[String]) -> String {
+    if warnings
+        .iter()
+        .any(|warning| warning.contains("owner-only") || warning.contains("ACL"))
+    {
+        format!(
+            "re-save the settings in Warp Scribe so {} gets an owner-only ACL; doctor never rewrites the file",
+            paths.settings_file.display()
+        )
+    } else {
+        "fix the values named above; Warp Scribe clamps unsafe values to their limits".to_string()
+    }
 }
 
 fn language_check(settings: &Settings) -> Check {
@@ -480,14 +519,28 @@ fn key_present_check(paths: &Paths, loaded: &LoadedKey) -> Check {
         _ => Check::fail(
             ids::KEY_PRESENT,
             "no ElevenLabs API key found",
-            format!(
-                "set ELEVENLABS_API_KEY or save the key at {} with mode 600; the key value is never printed",
-                paths.key_file.display()
-            ),
+            missing_key_hint(paths),
         ),
     }
 }
 
+#[cfg(not(windows))]
+fn missing_key_hint(paths: &Paths) -> String {
+    format!(
+        "set ELEVENLABS_API_KEY or save the key at {} with mode 600; the key value is never printed",
+        paths.key_file.display()
+    )
+}
+
+#[cfg(windows)]
+fn missing_key_hint(paths: &Paths) -> String {
+    format!(
+        "set ELEVENLABS_API_KEY or save the key in Warp Scribe settings; on Windows it is stored as a DPAPI-protected current-user blob with an owner-only ACL at {}; the key value is never printed",
+        paths.key_file.display()
+    )
+}
+
+#[cfg(not(windows))]
 fn key_permissions_check(loaded: &LoadedKey) -> Check {
     if loaded.source == Some(KeySource::Env) {
         return Check::ok(
@@ -529,6 +582,52 @@ fn key_permissions_check(loaded: &LoadedKey) -> Check {
     Check::warn(
         ids::KEY_PERMISSIONS,
         format!("key file permission problem: {joined}"),
+        hint,
+    )
+}
+
+#[cfg(windows)]
+fn key_permissions_check(loaded: &LoadedKey) -> Check {
+    if loaded.source == Some(KeySource::Env) {
+        return Check::ok(
+            ids::KEY_PERMISSIONS,
+            "the key comes from ELEVENLABS_API_KEY; there is no key file to check",
+            "keep the variable out of shell history and out of inherited environments when possible",
+        );
+    }
+    if loaded.warnings.is_empty() {
+        return if loaded.key.is_some() {
+            Check::ok(
+                ids::KEY_PERMISSIONS,
+                "the key file is protected with Windows DPAPI for this user and an owner-only ACL",
+                "no action needed; doctor never prints or logs the key (it decrypts in memory only to report whether the key loads)",
+            )
+        } else {
+            Check::ok(
+                ids::KEY_PERMISSIONS,
+                "no key file to check",
+                "add a key to enable dictation",
+            )
+        };
+    }
+    let joined = loaded
+        .warnings
+        .iter()
+        .map(|warning| clean(warning, MAX_DETAIL))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let acl_problem = loaded
+        .warnings
+        .iter()
+        .any(|warning| warning.contains("owner-only") || warning.contains("ACL"));
+    let hint = if acl_problem {
+        "re-save the key in Warp Scribe settings so the key file gets an owner-only ACL; doctor never rewrites it".to_string()
+    } else {
+        "re-save the key in Warp Scribe settings; the key file must be a DPAPI-protected blob for this Windows user (a plaintext, corrupt or foreign-user file is refused); doctor never rewrites it".to_string()
+    };
+    Check::warn(
+        ids::KEY_PERMISSIONS,
+        format!("key file protection problem: {joined}"),
         hint,
     )
 }
@@ -625,6 +724,50 @@ fn online_failure_hint(error: &ProviderError) -> String {
 // Helpers and capture/clipboard/keybinding checks
 // ---------------------------------------------------------------------------
 
+#[cfg(windows)]
+fn windows_platform_checks() -> Vec<Check> {
+    vec![
+        wasapi_capture_check(),
+        foreground_input_check(),
+        no_old_app_import_check(),
+    ]
+}
+
+/// Windows audio: the build carries the native WASAPI capture path. Doctor is
+/// read-only and must not open the microphone or claim a live device proof.
+#[cfg(windows)]
+fn wasapi_capture_check() -> Check {
+    Check::ok(
+        ids::WASAPI_CAPTURE,
+        "Windows WASAPI capture is built in (16 kHz mono PCM); doctor does not open, record or otherwise test the microphone",
+        "allow microphone access for desktop apps in Windows Settings > Privacy & security > Microphone, then run a test take in Warp Scribe; real devices, device loss and Bluetooth remain owner-assisted live checks",
+    )
+}
+
+/// Windows input: low-level Right Alt hook plus guarded Unicode insertion,
+/// with the non-injectable target safety boundary. Doctor never installs a
+/// hook or sends input; live hook behavior remains an owner-assisted check.
+#[cfg(windows)]
+fn foreground_input_check() -> Check {
+    Check::ok(
+        ids::FOREGROUND_INPUT,
+        "Windows foreground input uses the native low-level Right Alt hook and guarded Unicode insertion; elevated/UIPI targets and Warp Scribe's own windows are never injection targets, and a refusal copies to the clipboard once without a synthetic paste chord",
+        "live hook behavior, AltGr chords and elevated/UIPI targets need an owner-assisted desktop check; doctor never installs a hook, injects input or touches the clipboard",
+    )
+}
+
+/// The no-import rule is a security property of the Windows port: only Warp
+/// Scribe's own data tree is consulted, never the old app's files.
+#[cfg(windows)]
+fn no_old_app_import_check() -> Check {
+    Check::ok(
+        ids::NO_OLD_APP_IMPORT,
+        "no old-app import: Warp Scribe reads only its own %USERPROFILE%\\.warp\\scribe settings, key and history",
+        "nothing to migrate; old omarchy-scribe or elevenlabs files are never read, copied or modified, and doctor never writes user state",
+    )
+}
+
+#[cfg(not(windows))]
 fn binary_checks(env: &Env, settings: &Settings) -> Vec<Check> {
     let mut checks = Vec::new();
     checks.push(binary_check(
@@ -676,6 +819,7 @@ fn binary_checks(env: &Env, settings: &Settings) -> Vec<Check> {
     checks
 }
 
+#[cfg(not(windows))]
 fn binary_check(
     env: &Env,
     program: &str,
@@ -696,6 +840,7 @@ fn binary_check(
     )
 }
 
+#[cfg(not(windows))]
 fn binary_check_with_level(
     env: &Env,
     program: &str,
@@ -720,6 +865,7 @@ fn binary_check_with_level(
     }
 }
 
+#[cfg(not(windows))]
 fn find_on_path(env: &Env, program: &str) -> Option<std::path::PathBuf> {
     let path = env.get("PATH")?;
     std::env::split_paths(path)
@@ -727,7 +873,7 @@ fn find_on_path(env: &Env, program: &str) -> Option<std::path::PathBuf> {
         .find(|candidate| is_executable(candidate))
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(windows)))]
 fn is_executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     fs::metadata(path)
@@ -735,11 +881,12 @@ fn is_executable(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(not(unix))]
+#[cfg(all(not(unix), not(windows)))]
 fn is_executable(path: &Path) -> bool {
     path.is_file()
 }
 
+#[cfg(not(windows))]
 fn keybinding_check(paths: &Paths) -> Check {
     let path = &paths.hyprland_snippet_file;
     match fs::read_to_string(path) {
@@ -784,6 +931,7 @@ fn keybinding_check(paths: &Paths) -> Check {
     }
 }
 
+#[cfg(not(windows))]
 fn discover_wayland_status() -> WaylandStatus {
     #[cfg(target_os = "linux")]
     {
@@ -805,6 +953,7 @@ fn discover_wayland_status() -> WaylandStatus {
     }
 }
 
+#[cfg(not(windows))]
 fn wayland_check(status: &WaylandStatus) -> Check {
     match status {
         WaylandStatus::Available { missing } if missing.is_empty() => Check::ok(
@@ -835,6 +984,7 @@ fn wayland_check(status: &WaylandStatus) -> Check {
 // fcitx5 / addon / token probe / T06 fallback
 // ---------------------------------------------------------------------------
 
+#[cfg(not(windows))]
 fn severity_for_live(inject: InjectMode) -> Level {
     if inject == InjectMode::Live {
         Level::Fail
@@ -843,6 +993,7 @@ fn severity_for_live(inject: InjectMode) -> Level {
     }
 }
 
+#[cfg(not(windows))]
 async fn addon_checks(env: &Env, deps: &DoctorDeps<'_>, settings: &Settings) -> Vec<Check> {
     match addon_install::addon_status(env, deps.system) {
         Err(error) => vec![
@@ -878,6 +1029,7 @@ async fn addon_checks(env: &Env, deps: &DoctorDeps<'_>, settings: &Settings) -> 
     }
 }
 
+#[cfg(not(windows))]
 fn fcitx5_check(report: &AddonStatusReport, settings: &Settings) -> Check {
     if report.fcitx5_running {
         let pid = report
@@ -899,6 +1051,7 @@ fn fcitx5_check(report: &AddonStatusReport, settings: &Settings) -> Check {
     }
 }
 
+#[cfg(not(windows))]
 fn addon_loader_check(report: &AddonStatusReport) -> Check {
     match &report.route {
         LoaderRoute::SystemdUser { unit, .. } => {
@@ -949,6 +1102,7 @@ fn addon_loader_check(report: &AddonStatusReport) -> Check {
     }
 }
 
+#[cfg(not(windows))]
 fn addon_loaded_check(report: &AddonStatusReport, settings: &Settings) -> Check {
     if report.loaded {
         return Check::ok(
@@ -1008,6 +1162,7 @@ fn addon_loaded_check(report: &AddonStatusReport, settings: &Settings) -> Check 
     )
 }
 
+#[cfg(not(windows))]
 async fn addon_probe_check(addon: &AddonProbe<'_>, settings: &Settings) -> Check {
     let client = match addon {
         AddonProbe::Client(client) => *client,
@@ -1033,6 +1188,7 @@ async fn addon_probe_check(addon: &AddonProbe<'_>, settings: &Settings) -> Check
     }
 }
 
+#[cfg(not(windows))]
 fn addon_error_check(error: &AddonError, inject: InjectMode) -> Check {
     match error {
         AddonError::FocusLost => Check::warn(
@@ -1073,6 +1229,7 @@ fn addon_error_check(error: &AddonError, inject: InjectMode) -> Check {
     }
 }
 
+#[cfg(not(windows))]
 fn inject_fallback_check(settings: &Settings, report: Option<&AddonStatusReport>) -> Check {
     let fallback =
         "no-input-context fallback: clipboard-only (owner-approved T06 gate; no synthetic paste)";
@@ -1147,12 +1304,19 @@ fn app_check(status: &AppStatus) -> Check {
 
 fn media_ticket_check(paths: &Paths, app_running: bool) -> Check {
     let path = &paths.media_pause_file;
+    let readonly_note = if cfg!(windows) {
+        "doctor never reads media sessions or resumes players"
+    } else {
+        "doctor never reads MPRIS or resumes players"
+    };
     let text = match fs::read_to_string(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Check::ok(
                 ids::MEDIA_TICKET,
                 format!("media ticket: no players held ({})", path.display()),
-                "when pause_media is on, a ticket records only players held during a take; doctor never reads MPRIS or resumes players",
+                format!(
+                    "when pause_media is on, a ticket records only players held during a take; {readonly_note}"
+                ),
             );
         }
         Err(error) => {
@@ -1259,6 +1423,11 @@ fn recovery_check(paths: &Paths) -> Check {
 
 fn autostart_check(env: &Env, settings: &Settings) -> Check {
     let status = autostart::status(env);
+    autostart_check_with_status(settings, &status)
+}
+
+#[cfg(not(windows))]
+fn autostart_check_with_status(settings: &Settings, status: &autostart::AutostartStatus) -> Check {
     let entry = status
         .path
         .as_ref()
@@ -1309,6 +1478,60 @@ fn autostart_check(env: &Env, settings: &Settings) -> Check {
     }
 }
 
+#[cfg(windows)]
+fn autostart_check_with_status(settings: &Settings, status: &autostart::AutostartStatus) -> Check {
+    let entry = status
+        .path
+        .as_ref()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| "the HKCU Run value location is unavailable".to_string());
+    if settings.start_at_login {
+        if status.enabled() {
+            Check::ok(
+                ids::AUTOSTART,
+                format!(
+                    "autostart is enabled: the per-user HKCU Run value launches Warp Scribe with --background ({entry})"
+                ),
+                "no action needed; the current-user Run value starts the tray app at sign-in without administrator rights",
+            )
+        } else if status.path.is_none() {
+            Check::warn(
+                ids::AUTOSTART,
+                "start_at_login is on but the per-user HKCU Run value location is unavailable",
+                "restart Warp Scribe and reopen settings; doctor never writes the registry",
+            )
+        } else if status.installed {
+            Check::warn(
+                ids::AUTOSTART,
+                format!(
+                    "the HKCU Run value at {entry} exists but does not launch Warp Scribe with --background"
+                ),
+                "turn start at login off and on in Warp Scribe settings to rewrite the value; doctor never writes the registry",
+            )
+        } else {
+            Check::warn(
+                ids::AUTOSTART,
+                format!(
+                    "start_at_login is on but the per-user HKCU Run value is missing ({entry})"
+                ),
+                "restart Warp Scribe or toggle start at login in Warp Scribe settings so the app writes the per-user Run value; doctor never writes the registry",
+            )
+        }
+    } else if status.installed {
+        Check::warn(
+            ids::AUTOSTART,
+            format!("an HKCU Run value exists at {entry} while start_at_login is off"),
+            "toggle start at login on and off in Warp Scribe settings to remove the value; doctor never writes the registry",
+        )
+    } else {
+        Check::ok(
+            ids::AUTOSTART,
+            "autostart is disabled (start_at_login=false; no HKCU Run value for Warp Scribe)",
+            "turn on start at login in Warp Scribe settings to enable the --background per-user Run value",
+        )
+    }
+}
+
 fn spool_check(paths: &Paths) -> Check {
     let dir = &paths.recordings_dir;
     match crate::spool::scan_recordings(dir) {
@@ -1331,6 +1554,14 @@ fn spool_check(paths: &Paths) -> Check {
                 human_bytes(bytes),
                 dir.display()
             );
+            #[cfg(windows)]
+            if !crate::windows_support::has_owner_only_acl(dir, true) {
+                return Check::warn(
+                    ids::SPOOL,
+                    format!("{detail}; the recordings folder ACL is not owner-only"),
+                    "the app tightens the folder on its next recording; keep recordings private to your Windows account and never share this folder",
+                );
+            }
             if bytes > SPOOL_WARN_BYTES {
                 Check::warn(
                     ids::SPOOL,
@@ -1351,7 +1582,11 @@ fn spool_check(paths: &Paths) -> Check {
         Err(error) => Check::warn(
             ids::SPOOL,
             format!("cannot read the spool directory {}: {error}", dir.display()),
-            "check permissions on the recordings folder; it should be private (0700)",
+            if cfg!(windows) {
+                "check permissions on the recordings folder; it should have an owner-only ACL"
+            } else {
+                "check permissions on the recordings folder; it should be private (0700)"
+            },
         ),
     }
 }
@@ -1370,11 +1605,17 @@ fn history_check(paths: &Paths) -> Check {
             return Check::warn(
                 ids::HISTORY,
                 format!("cannot read the history file {}: {error}", path.display()),
-                "check permissions on the data folder; it should be private (0700)",
+                if cfg!(windows) {
+                    "check permissions on the data folder; it should be private to your Windows account"
+                } else {
+                    "check permissions on the data folder; it should be private (0700)"
+                },
             );
         }
         Ok(metadata) => metadata,
     };
+    #[cfg(windows)]
+    let _ = metadata;
     match crate::history::inspect(path) {
         Ok(entries) => {
             let detail = format!(
@@ -1393,6 +1634,14 @@ fn history_check(paths: &Paths) -> Check {
                         format!("chmod 600 {}", path.display()),
                     );
                 }
+            }
+            #[cfg(windows)]
+            if !crate::windows_support::has_owner_only_acl(path, false) {
+                return Check::warn(
+                    ids::HISTORY,
+                    format!("{detail}; the ACL is not owner-only"),
+                    "make one dictation with history enabled so the app rewrites the file privately, or remove the file; doctor never changes permissions",
+                );
             }
             Check::ok(
                 ids::HISTORY,
@@ -1629,5 +1878,229 @@ async fn verify_with_provider(
         Err(error) => KeyCheck::Refused {
             reason: redact_secret(&error.to_string(), &secret),
         },
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    const FAKE_KEY: &str = "fake-doctor-key-not-real";
+
+    fn hkcu_status(installed: bool, background: bool) -> autostart::AutostartStatus {
+        let command = "\"C:\\Program Files\\Warp Scribe\\warp-scribe.exe\" --background";
+        autostart::AutostartStatus {
+            path: Some(PathBuf::from(
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run\WarpScribe",
+            )),
+            installed,
+            background,
+            exec: installed.then(|| {
+                if background {
+                    command.to_string()
+                } else {
+                    "\"C:\\Program Files\\Warp Scribe\\warp-scribe.exe\"".to_string()
+                }
+            }),
+        }
+    }
+
+    #[test]
+    fn autostart_check_uses_fake_hkcu_status_and_never_writes_the_registry() {
+        let mut settings = Settings::default();
+        assert!(settings.start_at_login);
+
+        let enabled = autostart_check_with_status(&settings, &hkcu_status(true, true));
+        assert_eq!(enabled.level, Level::Ok, "{}", enabled.message);
+        assert!(
+            enabled.message.contains("HKCU Run value"),
+            "{}",
+            enabled.message
+        );
+        assert!(
+            enabled.message.contains("--background"),
+            "{}",
+            enabled.message
+        );
+        assert!(enabled.hint.contains("current-user"), "{}", enabled.hint);
+
+        let stale = autostart_check_with_status(&settings, &hkcu_status(true, false));
+        assert_eq!(stale.level, Level::Warn);
+        assert!(
+            stale.message.contains("does not launch"),
+            "{}",
+            stale.message
+        );
+        assert!(stale.hint.contains("doctor never writes the registry"));
+
+        let missing = autostart_check_with_status(&settings, &hkcu_status(false, false));
+        assert_eq!(missing.level, Level::Warn);
+        assert!(missing.message.contains("missing"), "{}", missing.message);
+        assert!(missing.hint.contains("doctor never writes the registry"));
+
+        settings.start_at_login = false;
+        let leftover = autostart_check_with_status(&settings, &hkcu_status(true, true));
+        assert_eq!(leftover.level, Level::Warn);
+        assert!(
+            leftover.message.contains("while start_at_login is off"),
+            "{}",
+            leftover.message
+        );
+        assert!(leftover.hint.contains("doctor never writes the registry"));
+
+        let disabled = autostart_check_with_status(&settings, &hkcu_status(false, false));
+        assert_eq!(disabled.level, Level::Ok, "{}", disabled.message);
+        assert!(
+            disabled.message.contains("disabled"),
+            "{}",
+            disabled.message
+        );
+        assert!(disabled.message.contains("no HKCU Run value"));
+    }
+
+    #[test]
+    fn windows_key_permissions_report_dpapi_and_acl_without_leaking_the_key() {
+        let home = tempfile::tempdir().unwrap();
+        let env = Env::new([("HOME", home.path().to_string_lossy().into_owned())]);
+        let paths = Paths::discover(&env).unwrap();
+        crate::key::store(&paths, FAKE_KEY).unwrap();
+
+        let loaded = crate::key::load(&paths, &env);
+        let ok = key_permissions_check(&loaded);
+        assert_eq!(ok.level, Level::Ok, "{}", ok.message);
+        assert!(ok.message.contains("DPAPI"), "{}", ok.message);
+        assert!(ok.message.contains("owner-only ACL"), "{}", ok.message);
+        assert!(!format!("{ok:?}").contains(FAKE_KEY));
+
+        // Loosen only this scratch key file: doctor must warn and point to a
+        // re-save without echoing the secret.
+        crate::windows_support::set_acl_sddl_for_test(&paths.key_file, "D:P(A;;FA;;;WD)").unwrap();
+        let loaded = crate::key::load(&paths, &env);
+        assert!(loaded.key.is_some(), "DPAPI plaintext still decrypts");
+        let loose = key_permissions_check(&loaded);
+        assert_eq!(loose.level, Level::Warn);
+        assert!(loose.message.contains("owner-only"), "{}", loose.message);
+        assert!(loose.hint.contains("re-save"), "{}", loose.hint);
+        assert!(loose.hint.contains("ACL"), "{}", loose.hint);
+        assert!(!format!("{loose:?}").contains(FAKE_KEY));
+
+        // A plaintext file fails closed in key::load and doctor warns that it
+        // must be DPAPI-protected, again without echoing its contents.
+        fs::remove_file(&paths.key_file).unwrap();
+        fs::write(&paths.key_file, format!("{FAKE_KEY}\n")).unwrap();
+        let loaded = crate::key::load(&paths, &env);
+        assert!(loaded.key.is_none());
+        let plaintext = key_permissions_check(&loaded);
+        assert_eq!(plaintext.level, Level::Warn);
+        assert!(plaintext.hint.contains("DPAPI"), "{}", plaintext.hint);
+        assert!(!format!("{plaintext:?}").contains(FAKE_KEY));
+        assert!(!loaded.warnings.join(" ").contains(FAKE_KEY));
+    }
+
+    #[test]
+    fn config_and_history_acl_warnings_are_reported_without_modifying_files() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::for_home(home.path());
+
+        Settings::default().save(&paths.settings_file).unwrap();
+        let (_, warnings, error) = Settings::load_or_default(&paths.settings_file);
+        assert!(error.is_none(), "{error:?}");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        crate::windows_support::set_acl_sddl_for_test(&paths.settings_file, "D:P(A;;FA;;;WD)")
+            .unwrap();
+        let (_, warnings, error) = Settings::load_or_default(&paths.settings_file);
+        assert!(error.is_none(), "{error:?}");
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("owner-only")),
+            "{warnings:?}"
+        );
+        let config = config_check(&paths, &warnings, error.as_deref());
+        assert_eq!(config.level, Level::Warn, "{}", config.message);
+        assert!(config.hint.contains("re-save"), "{}", config.hint);
+        assert!(config.hint.contains("owner-only ACL"), "{}", config.hint);
+        // Doctor only reads: the file is still there unchanged.
+        assert!(paths.settings_file.exists());
+
+        let (mut history, warnings) = crate::history::History::open(&paths.history_file);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        history
+            .append(crate::history::Entry::finished(
+                "scribe_v3_live",
+                "en",
+                "sample history text",
+                Duration::from_secs(1),
+                crate::history::now_ms(),
+            ))
+            .unwrap();
+        let ok = history_check(&paths);
+        assert_eq!(ok.level, Level::Ok, "{}", ok.message);
+        crate::windows_support::set_acl_sddl_for_test(&paths.history_file, "D:P(A;;FA;;;WD)")
+            .unwrap();
+        let warn = history_check(&paths);
+        assert_eq!(warn.level, Level::Warn, "{}", warn.message);
+        assert!(warn.message.contains("owner-only"), "{}", warn.message);
+        assert!(warn.hint.contains("doctor never changes permissions"));
+        assert!(paths.history_file.exists());
+    }
+
+    #[test]
+    fn windows_platform_checks_are_informational_and_claim_no_live_hardware_proof() {
+        let checks = windows_platform_checks();
+        let wasapi = checks
+            .iter()
+            .find(|check| check.id == ids::WASAPI_CAPTURE)
+            .expect("WASAPI check");
+        assert_eq!(wasapi.level, Level::Ok);
+        assert!(wasapi.message.contains("WASAPI"));
+        assert!(
+            wasapi.message.contains("doctor does not open"),
+            "{}",
+            wasapi.message
+        );
+        assert!(wasapi.hint.contains("owner-assisted"), "{}", wasapi.hint);
+
+        let input = checks
+            .iter()
+            .find(|check| check.id == ids::FOREGROUND_INPUT)
+            .expect("foreground input check");
+        assert_eq!(input.level, Level::Ok);
+        assert!(input.message.contains("elevated/UIPI"), "{}", input.message);
+        assert!(input.message.contains("never injection targets"));
+        assert!(input.message.contains("without a synthetic paste chord"));
+        assert!(input.hint.contains("never installs a hook"));
+
+        let import = checks
+            .iter()
+            .find(|check| check.id == ids::NO_OLD_APP_IMPORT)
+            .expect("no-import check");
+        assert_eq!(import.level, Level::Ok);
+        assert!(import.message.contains("no old-app import"));
+        assert!(import.hint.contains("never read, copied or modified"));
+
+        // Linux-only ids must not appear in the Windows platform set.
+        for linux_only in [
+            ids::BIN_PW_RECORD,
+            ids::BIN_PW_PLAY,
+            ids::BIN_WL_COPY,
+            ids::BIN_WL_PASTE,
+            ids::KEYBINDING,
+            ids::WAYLAND_PROTOCOLS,
+            ids::FCITX5_SERVICE,
+            ids::ADDON_LOADER,
+            ids::ADDON_LOADED,
+            ids::ADDON_PROBE,
+            ids::INJECT_FALLBACK,
+        ] {
+            assert!(
+                checks.iter().all(|check| check.id != linux_only),
+                "{linux_only} must not be a Windows platform check"
+            );
+        }
+        assert!(checks.iter().all(|check| !check.is_fail()));
+        assert!(checks.iter().all(|check| !check.hint.is_empty()));
     }
 }

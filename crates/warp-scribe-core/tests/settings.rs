@@ -2,6 +2,7 @@
 //! store. Ported from omarchy-scribe's config/settings/key/paths tests (MIT).
 
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
@@ -15,6 +16,7 @@ fn temp_home() -> (tempfile::TempDir, Paths) {
     (dir, paths)
 }
 
+#[cfg(unix)]
 fn mode(path: &Path) -> u32 {
     fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
@@ -28,8 +30,15 @@ fn changes(pairs: &[(&str, &str)]) -> Changes {
 
 fn write_settings(paths: &Paths, text: &str) {
     fs::create_dir_all(&paths.config_dir).unwrap();
+    #[cfg(unix)]
+    fs::set_permissions(&paths.config_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    #[cfg(windows)]
+    warp_scribe_core::windows_support::apply_owner_only_acl(&paths.config_dir, true).unwrap();
     fs::write(&paths.settings_file, text).unwrap();
+    #[cfg(unix)]
     fs::set_permissions(&paths.settings_file, fs::Permissions::from_mode(0o600)).unwrap();
+    #[cfg(windows)]
+    warp_scribe_core::windows_support::apply_owner_only_acl(&paths.settings_file, false).unwrap();
 }
 
 // ---------------------------------------------------------------------------
@@ -222,6 +231,7 @@ fn timeouts_and_retention_are_clamped_like_the_old_config() {
 }
 
 #[test]
+#[cfg(unix)]
 fn readable_settings_warn_about_their_mode_without_reading_a_secret() {
     let (_dir, paths) = temp_home();
     write_settings(&paths, r#"{"schema_version":1,"inject":"deferred"}"#);
@@ -382,8 +392,22 @@ fn missing_file_is_defaults_and_writes_create_it_privately() {
     )
     .unwrap();
     assert_eq!(settings.model, "scribe_v2_realtime");
-    assert_eq!(mode(&paths.settings_file), 0o600);
-    assert_eq!(mode(&paths.config_dir), 0o700);
+    #[cfg(unix)]
+    {
+        assert_eq!(mode(&paths.settings_file), 0o600);
+        assert_eq!(mode(&paths.config_dir), 0o700);
+    }
+    #[cfg(windows)]
+    {
+        assert!(warp_scribe_core::windows_support::has_owner_only_acl(
+            &paths.settings_file,
+            false
+        ));
+        assert!(warp_scribe_core::windows_support::has_owner_only_acl(
+            &paths.config_dir,
+            true
+        ));
+    }
     let leftovers: Vec<_> = fs::read_dir(&paths.config_dir)
         .unwrap()
         .filter_map(Result::ok)
@@ -393,6 +417,7 @@ fn missing_file_is_defaults_and_writes_create_it_privately() {
 }
 
 #[test]
+#[cfg(unix)]
 fn an_existing_wider_mode_is_tightened_on_save() {
     let (_dir, paths) = temp_home();
     write_settings(&paths, r#"{"schema_version":1}"#);
@@ -602,13 +627,19 @@ fn paths_use_the_scribe_layout_under_a_scratch_home() {
         ),
     ]);
     let paths = Paths::discover(&env).unwrap();
-    assert_eq!(paths.config_dir, dir.path().join(".warp/scribe"));
-    assert_eq!(paths.logs_dir, dir.path().join(".warp/logs"));
+    assert_eq!(paths.config_dir, dir.path().join(".warp").join("scribe"));
+    assert_eq!(paths.logs_dir, dir.path().join(".warp").join("logs"));
     assert_eq!(
         paths.settings_file,
-        dir.path().join(".warp/scribe/settings.json")
+        dir.path()
+            .join(".warp")
+            .join("scribe")
+            .join("settings.json")
     );
-    assert_eq!(paths.key_file, dir.path().join(".warp/scribe/api-key"));
+    assert_eq!(
+        paths.key_file,
+        dir.path().join(".warp").join("scribe").join("api-key")
+    );
     assert!(
         !paths.config_dir.starts_with(dir.path().join("cfg")),
         "XDG overrides do not move Warp Scribe's own tree"
@@ -672,12 +703,41 @@ fn the_new_key_file_is_used_and_legacy_sources_are_not() {
 fn the_key_store_is_private_and_never_prints_the_key() {
     let (_dir, paths) = temp_home();
     key::store(&paths, "super-secret-key").unwrap();
-    assert_eq!(mode(&paths.key_file), 0o600);
-    assert_eq!(mode(&paths.config_dir), 0o700);
-    assert_eq!(
-        fs::read_to_string(&paths.key_file).unwrap(),
-        "super-secret-key\n"
-    );
+    #[cfg(unix)]
+    {
+        assert_eq!(mode(&paths.key_file), 0o600);
+        assert_eq!(mode(&paths.config_dir), 0o700);
+        assert_eq!(
+            fs::read_to_string(&paths.key_file).unwrap(),
+            "super-secret-key\n"
+        );
+    }
+    #[cfg(windows)]
+    {
+        assert!(warp_scribe_core::windows_support::has_owner_only_acl(
+            &paths.key_file,
+            false
+        ));
+        assert!(warp_scribe_core::windows_support::has_owner_only_acl(
+            &paths.config_dir,
+            true
+        ));
+        let stored = fs::read(&paths.key_file).unwrap();
+        assert!(stored.starts_with(warp_scribe_core::windows_support::SECRET_MAGIC));
+        assert!(
+            !stored
+                .windows("super-secret-key".len())
+                .any(|window| window == b"super-secret-key"),
+            "the key file must never contain the plaintext key on Windows"
+        );
+        let env = Env::new([("HOME", "_unused_")]);
+        let loaded = load_key(&paths, &env);
+        assert_eq!(
+            loaded.key.as_ref().unwrap().expose(),
+            "super-secret-key",
+            "the stored DPAPI blob must round-trip"
+        );
+    }
     assert_eq!(
         format!("{:?}", ApiKey::new("super-secret-key").unwrap()),
         "ApiKey(<redacted>)"
@@ -687,6 +747,7 @@ fn the_key_store_is_private_and_never_prints_the_key() {
 }
 
 #[test]
+#[cfg(unix)]
 fn readable_key_warns_without_leaking_the_value() {
     let (dir, paths) = temp_home();
     let _ = dir;
@@ -717,8 +778,10 @@ fn a_missing_key_is_not_an_error() {
 #[test]
 fn settings_never_contain_a_key() {
     let (_dir, paths) = temp_home();
-    let mut settings = Settings::default();
-    settings.model = "scribe_v3_live".into();
+    let settings = Settings {
+        model: "scribe_v3_live".into(),
+        ..Settings::default()
+    };
     settings.save(&paths.settings_file).unwrap();
     let text = fs::read_to_string(&paths.settings_file).unwrap();
     assert!(!text.contains("api-key"));

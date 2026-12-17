@@ -15,6 +15,8 @@ use warp_scribe::overlay::OverlayPolicy;
 use warp_scribe::{assets, core_link, logging, theme};
 use warp_scribe_core::control::{self, ControlError, LiveStatus};
 use warp_scribe_core::paths::{Env, Paths};
+#[cfg(windows)]
+use warp_scribe_core::windows_input::{RightAltHook, RightAltHookConfig, RightAltSignal};
 
 /// Whether one launch argument asks for the support line. It takes an
 /// `OsStr` so non-UTF-8 argv can never panic before the answer.
@@ -112,6 +114,32 @@ fn main() {
 
     let overlay_policy = OverlayPolicy::detect();
     let (events_tx, events_rx) = std::sync::mpsc::channel::<HostEvent>();
+    // The built-in Windows input engine owns the global Right Alt chord
+    // detection; callbacks only enqueue plain host events. The hook lives on
+    // this stack until GPUI's explicit quit exits `run`, then its Drop joins
+    // the hook thread and unhooks it. Linux keeps its owner-loaded Hyprland
+    // binding calling the CLI and starts no in-process hook.
+    #[cfg(windows)]
+    let _keyboard_hook = {
+        let events = events_tx.clone();
+        match RightAltHook::start(RightAltHookConfig::default(), move |signal| {
+            let event = match signal {
+                RightAltSignal::Start => HostEvent::Start,
+                RightAltSignal::Stop => HostEvent::Stop,
+                RightAltSignal::Toggle => HostEvent::Toggle,
+            };
+            let _ = events.send(event);
+        }) {
+            Ok(hook) => {
+                tracing::info!("global Right Alt input hook started");
+                Some(hook)
+            }
+            Err(error) => {
+                tracing::warn!("global Right Alt input hook unavailable: {error}");
+                None
+            }
+        }
+    };
     // Capture hooks, read once at launch (suite testing guide): select a page
     // and optionally open the About licence dialog. Unset is History.
     let initial_section =
@@ -146,6 +174,11 @@ fn main() {
             };
             let host = cx.new(|cx| Host::new(config, cx));
             host.update(cx, |host, cx| {
+                // Only the shipped GUI opts into the real per-user autostart
+                // side effect; headless probes keep their scratch state away
+                // from the owner's HKCU Run key.
+                #[cfg(windows)]
+                host.enable_system_autostart(true);
                 // The panel operations (key verification, doctor, addon setup)
                 // are production-only; headless probes inject their own fakes.
                 host.set_panel_services(std::sync::Arc::new(

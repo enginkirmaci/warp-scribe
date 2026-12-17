@@ -1,5 +1,6 @@
 //! The live overlay: a non-focusing Wayland layer-shell surface created per
-//! take/finished card and removed when done.
+//! take/finished card and removed when done, with a Windows topmost
+//! click-through window carrying the same view and state language.
 //!
 //! T07 proved the surface contract on this desktop: a `WindowKind::LayerShell`
 //! window on the overlay layer, anchored to the bottom edge only (horizontally
@@ -10,6 +11,15 @@
 //! one window, and "done"/"hidden" remove it so the next take creates a fresh
 //! one.
 //!
+//! On Windows the same [`OverlayView`] renders in a raw GPUI window whose
+//! exact native HWND is restyled and positioned by `overlay_windows`: a
+//! topmost, non-activating, click-through tool window at the bottom-centre of
+//! the appropriate monitor's work area. `set_input_region` is a no-op in
+//! GPUI's Windows backend, so the native extended styles are what makes the
+//! card pointer-transparent there. Layer-shell types and options stay
+//! Linux-only; the state language, timings, 13 bands, `show_popup` and
+//! `reduce_motion` handling are shared unchanged.
+//!
 //! T24 carries the old HUD state language and timing feel without the old
 //! QML: preparing, listening (throttled partial tail + thirteen real audio
 //! bands), transcribing, done/copied (800 ms), no speech (1,200 ms) and error
@@ -17,6 +27,7 @@
 //! and 250 ms partial cadences; this view draws what the host reports and has
 //! no focusable elements or input handlers.
 
+#[cfg(target_os = "linux")]
 use gpui::layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions};
 use gpui::prelude::*;
 use gpui::{
@@ -63,14 +74,20 @@ pub enum OverlayPolicy {
     /// advertise it, window creation fails and the host records the reason;
     /// no focusable window is substituted.
     WaylandLayerShell,
+    /// Windows: a native topmost, non-activating, click-through tool window.
+    /// The host applies and validates the Win32 styles after GPUI creates the
+    /// window; a failure removes the window and records the reason.
+    WindowsTopmost,
     /// No overlay: the reason is logged and shown in the main window.
     Disabled(String),
 }
 
 impl OverlayPolicy {
-    /// Decide from the process environment. GPUI's Linux backend selects
-    /// Wayland whenever `WAYLAND_DISPLAY` is non-empty and falls back to X11
-    /// only when it is not, so this matches the backend GPUI will connect to.
+    /// Decide from the platform and, on Linux, the process environment.
+    /// GPUI's Linux backend selects Wayland whenever `WAYLAND_DISPLAY` is
+    /// non-empty and falls back to X11 only when it is not, so this matches
+    /// the backend GPUI will connect to. Windows always has the native path;
+    /// a styling or positioning failure is reported when a window is opened.
     pub fn detect() -> Self {
         #[cfg(target_os = "linux")]
         {
@@ -84,10 +101,14 @@ impl OverlayPolicy {
                 )
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "windows")]
+        {
+            Self::WindowsTopmost
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         {
             Self::Disabled(
-                "the live overlay is a Wayland layer-shell surface; it is not available on this platform".into(),
+                "the live overlay is only available on Wayland and Windows; it is not available on this platform".into(),
             )
         }
     }
@@ -95,7 +116,7 @@ impl OverlayPolicy {
     /// The reason the overlay is disabled, if it is.
     pub fn reason(&self) -> Option<&str> {
         match self {
-            Self::WaylandLayerShell => None,
+            Self::WaylandLayerShell | Self::WindowsTopmost => None,
             Self::Disabled(reason) => Some(reason),
         }
     }
@@ -274,7 +295,31 @@ pub fn overlay_window_options() -> Option<WindowOptions> {
     })
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "windows")]
+pub fn overlay_window_options() -> Option<WindowOptions> {
+    Some(WindowOptions {
+        titlebar: None,
+        // GPUI's Windows backend maps `PopUp` to a tool window that is
+        // initially `WS_EX_TOPMOST`, and maps `focus: false` to
+        // `SW_SHOWNOACTIVATE`. `overlay_windows` then adds the remaining
+        // no-activate, click-through and per-pixel layered styles through the
+        // raw HWND and positions the window on the target monitor.
+        window_bounds: Some(WindowBounds::Windowed(gpui::Bounds {
+            origin: point(px(0.), px(0.)),
+            size: size(px(OVERLAY_WIDTH), px(OVERLAY_HEIGHT)),
+        })),
+        focus: false,
+        kind: WindowKind::PopUp,
+        window_background: WindowBackgroundAppearance::Transparent,
+        app_id: Some("warp-scribe".into()),
+        is_resizable: false,
+        is_minimizable: false,
+        is_movable: false,
+        ..Default::default()
+    })
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 pub fn overlay_window_options() -> Option<WindowOptions> {
     None
 }
@@ -438,6 +483,7 @@ impl Render for OverlayView {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_overlay_options_are_a_bottom_centred_non_focusing_layer_surface() {
         let options = overlay_window_options().expect("layer-shell kind is compiled on Linux");
@@ -468,11 +514,44 @@ mod tests {
         assert_eq!(bounds.size.height, px(OVERLAY_HEIGHT));
     }
 
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn the_overlay_options_are_a_transparent_non_focusing_windows_tool_window() {
+        let options = overlay_window_options().expect("the Windows overlay options are available");
+        assert!(!options.focus, "the overlay must never ask for focus");
+        assert_eq!(
+            options.window_background,
+            WindowBackgroundAppearance::Transparent
+        );
+        assert!(options.titlebar.is_none(), "the card has no titlebar");
+        assert_eq!(
+            options.kind,
+            WindowKind::PopUp,
+            "GPUI maps PopUp to an initially topmost tool window on Windows"
+        );
+        let bounds = options.window_bounds.expect("bounded").get_bounds();
+        assert_eq!(bounds.size.width, px(OVERLAY_WIDTH));
+        assert_eq!(bounds.size.height, px(OVERLAY_HEIGHT));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_detect_selects_the_native_topmost_overlay() {
+        let policy = OverlayPolicy::detect();
+        assert_eq!(policy, OverlayPolicy::WindowsTopmost);
+        assert_eq!(policy.reason(), None);
+        assert!(
+            overlay_window_options().is_some(),
+            "an available Windows policy always has overlay window options"
+        );
+    }
+
     #[test]
     fn a_disabled_policy_carries_its_reason() {
         let policy = OverlayPolicy::Disabled("test reason".into());
         assert_eq!(policy.reason(), Some("test reason"));
         assert_eq!(OverlayPolicy::WaylandLayerShell.reason(), None);
+        assert_eq!(OverlayPolicy::WindowsTopmost.reason(), None);
     }
 
     #[test]

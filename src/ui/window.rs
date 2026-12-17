@@ -35,6 +35,7 @@ pub struct MainWindow {
     /// sibling `--version` processes.
     scan_about: bool,
     titlebar_drag_pressed: bool,
+    #[cfg(not(windows))]
     zoom_retry: bool,
 }
 
@@ -87,6 +88,7 @@ impl MainWindow {
             about_scanned: false,
             scan_about,
             titlebar_drag_pressed: false,
+            #[cfg(not(windows))]
             zoom_retry: false,
         };
         window.subscribe_settings_fields(cx);
@@ -152,12 +154,21 @@ impl MainWindow {
         // keeps Hyprland IPC out of production. Hide the zoom control on
         // Wayland rather than calling the kit's hyprctl-based floating probe;
         // the owner does not want a maximize control in Hyprland.
+        #[cfg(not(windows))]
         let zoom_available =
             if shell::is_hyprland() || std::env::var_os("WAYLAND_DISPLAY").is_some() {
                 false
             } else {
                 shell::zoom_control_in_render(window, &mut self.zoom_retry)
             };
+        // Native Windows honors both controls; the kit's Linux compositor
+        // probe and Hyprland/Wayland environment checks are not needed here.
+        #[cfg(windows)]
+        let zoom_available = true;
+        #[cfg(windows)]
+        let minimize_available = true;
+        #[cfg(not(windows))]
+        let minimize_available = shell::minimize_control_visible();
         shell::title_bar()
             .debug_selector(|| "scribe-titlebar".into())
             // The whole bar drags; buttons occlude it and stop the press so a
@@ -211,7 +222,7 @@ impl MainWindow {
             .child(div().flex_1().min_w_0())
             .child(
                 shell::window_cluster()
-                    .when(shell::minimize_control_visible(), |row| {
+                    .when(minimize_available, |row| {
                         row.child(shell::window_button(
                             "scribe-minimize",
                             "Minimize",
@@ -377,7 +388,7 @@ impl MainWindow {
                     .whitespace_normal()
                     .text_size(px(theme::font_body()))
                     .text_color(theme::text_dim())
-                    .child("Setup is not finished. Continue setup to finish the API key, fcitx5 addon and Right Alt keybinding."),
+                    .child(onboarding_banner_copy()),
             )
             .child(button)
             .into_any_element()
@@ -413,6 +424,17 @@ impl MainWindow {
 fn launch_sibling(binary: &str) {
     if let Err(error) = warpui_kit_platform::sibling::open(binary) {
         tracing::warn!("could not launch {binary}: {error}");
+    }
+}
+
+fn onboarding_banner_copy() -> &'static str {
+    #[cfg(windows)]
+    {
+        "Setup is not finished. Continue setup to finish the API key and check Windows input and microphone readiness."
+    }
+    #[cfg(not(windows))]
+    {
+        "Setup is not finished. Continue setup to finish the API key, fcitx5 addon and Right Alt keybinding."
     }
 }
 
@@ -454,5 +476,30 @@ impl Render for MainWindow {
         }
         let _ = section;
         root
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_onboarding_banner_does_not_ask_for_linux_components() {
+        let copy = onboarding_banner_copy().to_ascii_lowercase();
+        assert!(copy.contains("api key"));
+        assert!(copy.contains("windows input and microphone readiness"));
+        for linux_only in [
+            "fcitx",
+            "hyprland",
+            "wayland",
+            "systemd",
+            "addon",
+            "keybinding",
+        ] {
+            assert!(
+                !copy.contains(linux_only),
+                "Windows banner still mentions {linux_only}"
+            );
+        }
     }
 }

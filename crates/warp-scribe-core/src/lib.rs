@@ -7,6 +7,8 @@
 
 pub mod addon_install;
 pub mod audio;
+#[cfg(windows)]
+pub mod audio_windows;
 pub mod autostart;
 pub mod control;
 pub mod doctor;
@@ -17,6 +19,8 @@ pub mod inject;
 pub mod instance;
 pub mod key;
 pub mod media;
+#[cfg(windows)]
+mod media_windows;
 pub mod notify;
 pub mod onboarding;
 pub mod paste_fallback;
@@ -30,6 +34,10 @@ pub mod spool;
 pub mod tones;
 pub mod transcribe;
 pub mod usage;
+#[cfg(windows)]
+pub mod windows_input;
+#[cfg(windows)]
+pub mod windows_support;
 
 /// The family support line:
 /// `Warp Scribe 0.1.0 (1b7d006) · dev`.

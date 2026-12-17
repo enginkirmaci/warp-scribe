@@ -7884,7 +7884,7 @@ dependencies = [
 
 [[package]]
 name = "warp-scribe"
-version = "0.1.42"
+version = "0.1.43"
 dependencies = [
  "anyhow",
  "chrono",
@@ -7892,6 +7892,7 @@ dependencies = [
  "gpui-pre",
  "gpui-pre-platform",
  "ksni",
+ "raw-window-handle",
  "rust-embed",
  "serde",
  "serde_json",
@@ -7904,11 +7905,12 @@ dependencies = [
  "warpui-kit-build",
  "warpui-kit-core",
  "warpui-kit-platform",
+ "windows 0.62.2",
 ]
 
 [[package]]
 name = "warp-scribe-core"
-version = "0.1.42"
+version = "0.1.43"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -7930,6 +7932,7 @@ dependencies = [
  "warpui-kit-platform",
  "wayland-client",
  "wayland-protocols-wlr",
+ "windows 0.62.2",
  "xkbcommon",
  "zbus 5.19.0",
 ]

@@ -124,6 +124,7 @@ async fn empty_and_long_errors_are_bounded_one_line_bodies() {
     assert!(requests[1].body.ends_with('…'));
 }
 
+#[cfg(unix)]
 fn script(dir: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
     let path = dir.join(name);
     std::fs::write(&path, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
@@ -132,10 +133,12 @@ fn script(dir: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
     path
 }
 
+#[cfg(unix)]
 fn quoted(path: &std::path::Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn system_notifier_action_success_returns_the_selected_action() {
     let dir = tempfile::tempdir().unwrap();
@@ -164,6 +167,7 @@ async fn system_notifier_action_success_returns_the_selected_action() {
     assert!(logged.contains("network failed"), "{logged}");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn system_notifier_falls_back_to_plain_when_action_mode_fails() {
     let dir = tempfile::tempdir().unwrap();
@@ -191,6 +195,7 @@ async fn system_notifier_falls_back_to_plain_when_action_mode_fails() {
     assert!(logged.lines().nth(1).unwrap().contains("network failed"));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn system_notifier_missing_program_is_unavailable_not_a_crash() {
     let notifier = SystemNotifier::with_program("/nonexistent/notify-send");
@@ -201,6 +206,14 @@ async fn system_notifier_missing_program_is_unavailable_not_a_crash() {
         error,
         warp_scribe_core::notify::NotifyError::Unavailable(_)
     ));
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_system_notifier_never_advertises_retry_actions() {
+    // Only the capability probe is exercised here; no toast is displayed.
+    let notifier = SystemNotifier::new();
+    assert!(!notifier.actions_supported().await);
 }
 
 #[derive(Clone)]

@@ -679,7 +679,15 @@ async fn core_thread_main<S: SessionControl>(
             return;
         }
     };
-    let token = door::random_token();
+    let token = match door::random_token() {
+        Ok(token) => token,
+        Err(error) => {
+            let _ = ready_tx.send(Err(ControlError::Door(format!(
+                "cannot generate the IPC bearer token: {error}"
+            ))));
+            return;
+        }
+    };
     if let Err(error) = door::publish_endpoint_in(&paths.config_dir, port, &token) {
         let _ = ready_tx.send(Err(ControlError::Publish(error.to_string())));
         return;
@@ -815,7 +823,22 @@ impl<S: SessionControl> Controller<S> {
                     let _ = self.refresh_status();
                 }
                 Event::Pump(Err(error)) => {
-                    tracing::warn!("dictation stopped: {error}");
+                    // Provider/OS error sentences are untrusted text for logging
+                    // purposes: flatten control characters so one failure cannot forge a
+                    // second log line. The UI/toast paths apply their own bounded
+                    // sanitization; no key or transcript is added here.
+                    let safe_error: String = error
+                        .to_string()
+                        .chars()
+                        .map(|character| {
+                            if character.is_control() {
+                                ' '
+                            } else {
+                                character
+                            }
+                        })
+                        .collect();
+                    tracing::warn!("dictation stopped: {safe_error}");
                     self.on_failure_feedback(&error.to_string()).await;
                 }
                 Event::MediaTick => {

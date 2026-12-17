@@ -412,7 +412,14 @@ pub fn scratch_environment_with(
     executable: &str,
     extra: &[(&str, &str)],
 ) -> HostEnvironment {
-    let mut pairs = vec![("HOME", home.to_string_lossy().into_owned())];
+    // Point every home resolution at the scratch directory: Unix reads HOME,
+    // Windows prefers USERPROFILE. Both refer to the same temp root here, so
+    // neither the host nor the panel fakes can reach the owner's real ~/.warp.
+    let scratch_home = home.to_string_lossy().into_owned();
+    let mut pairs = vec![
+        ("HOME", scratch_home.clone()),
+        ("USERPROFILE", scratch_home),
+    ];
     for (key, value) in extra {
         pairs.push((*key, (*value).to_string()));
     }
@@ -662,6 +669,54 @@ pub fn seed_history(paths: &Paths, texts: &[&str]) -> Arc<Mutex<History>> {
         history.append(entry).expect("seed history entry");
     }
     Arc::new(Mutex::new(history))
+}
+
+/// Assert the private key file really stores `expected` through the platform's
+/// production encoding: a plaintext `0600`-style file on Unix, or a DPAPI
+/// current-user envelope on Windows that is never plaintext on disk and
+/// decrypts through the supported `key::load` path. Fake keys only.
+pub fn assert_stored_key(paths: &Paths, expected: &str, context: &str) {
+    #[cfg(unix)]
+    {
+        assert_eq!(
+            std::fs::read_to_string(&paths.key_file).unwrap(),
+            format!("{expected}\n"),
+            "{context}"
+        );
+    }
+    #[cfg(windows)]
+    {
+        let raw = std::fs::read(&paths.key_file).expect("stored key file is readable");
+        assert!(!raw.is_empty(), "stored key file is empty");
+        assert!(
+            raw.starts_with(warp_scribe_core::windows_support::SECRET_MAGIC),
+            "stored key carries the DPAPI envelope"
+        );
+        assert!(
+            !raw.windows(expected.len())
+                .any(|window| window == expected.as_bytes()),
+            "stored key file must never contain the plaintext key"
+        );
+        assert!(
+            warp_scribe_core::windows_support::has_owner_only_acl(&paths.key_file, false),
+            "stored key file has an owner-only ACL"
+        );
+        // An empty environment isolates the file source from ELEVENLABS_API_KEY.
+        let loaded = warp_scribe_core::key::load(paths, &Env::default());
+        assert!(
+            loaded.warnings.is_empty(),
+            "stored key loads cleanly: {:?}",
+            loaded.warnings
+        );
+        let key = loaded
+            .key
+            .unwrap_or_else(|| panic!("{context}: stored key decrypts for the current test user"));
+        assert_eq!(key.expose(), expected, "{context}: stored key round-trips");
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (paths, expected, context);
+    }
 }
 
 pub fn get_field_value(

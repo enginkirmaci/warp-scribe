@@ -356,8 +356,10 @@ pub fn chord_steps(chord: PasteChord, ctrl_mask: u32, shift_mask: u32) -> [Injec
 /// and report whether the `activated` state (2) is set.
 pub fn state_has_activated(bytes: &[u8]) -> bool {
     bytes
-        .chunks_exact(4)
-        .any(|chunk| u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) == 2)
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|chunk| u32::from_ne_bytes(*chunk) == 2)
 }
 
 /// Names from `REQUIRED_PROTOCOLS` that are absent from an advertised global

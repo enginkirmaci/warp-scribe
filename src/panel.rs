@@ -1,5 +1,6 @@
 //! The small app-side seam for the T30–T32 panels: key verification,
-//! diagnostics, addon setup and the installed console-client path.
+//! diagnostics, addon setup, platform readiness and the installed
+//! console-client path.
 //!
 //! Everything here is called off the GPUI foreground thread: the panels spawn
 //! each request on the background executor and poll the result on a timer.
@@ -13,8 +14,10 @@
 
 use std::path::{Path, PathBuf};
 
+#[cfg(not(windows))]
+use warp_scribe_core::addon_install;
 use warp_scribe_core::addon_install::{
-    self, AddonInstallError, AddonStatusReport, InstallOutcome, LoaderRoute,
+    AddonInstallError, AddonStatusReport, InstallOutcome, LoaderRoute,
 };
 use warp_scribe_core::doctor::{self, Check, Options, Report};
 use warp_scribe_core::key;
@@ -110,6 +113,47 @@ impl AddonInstallView {
     }
 }
 
+/// Best-effort platform readiness for the Windows setup page.
+///
+/// `ready` covers the native input and capture backends, not the presence of a
+/// physical microphone. Missing capture hardware is guidance in `summary` and
+/// `notes`; it never blocks finishing first-run setup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlatformReadinessView {
+    pub ready: bool,
+    pub summary: String,
+    pub notes: Vec<String>,
+}
+
+impl PlatformReadinessView {
+    pub fn ready(summary: impl Into<String>) -> Self {
+        Self {
+            ready: true,
+            summary: summary.into(),
+            notes: Vec::new(),
+        }
+    }
+
+    pub fn not_ready(summary: impl Into<String>) -> Self {
+        Self {
+            ready: false,
+            summary: summary.into(),
+            notes: Vec::new(),
+        }
+    }
+
+    pub fn with_note(mut self, note: impl Into<String>) -> Self {
+        self.notes.push(note.into());
+        self
+    }
+}
+
+impl Default for PlatformReadinessView {
+    fn default() -> Self {
+        Self::ready("Platform readiness was not checked by this host.")
+    }
+}
+
 /// The panel operations the UI needs. Implementations must be safe to call
 /// from a background thread and must never log or return the API key value.
 pub trait PanelServices: Send + Sync + 'static {
@@ -129,6 +173,17 @@ pub trait PanelServices: Send + Sync + 'static {
     /// The installed console-client path the generated Hyprland snippet calls.
     fn cli_path(&self, executable: &Path) -> PathBuf {
         default_cli_path(executable)
+    }
+
+    /// Best-effort readiness of the native input/capture platform.
+    ///
+    /// The default is deliberately hardware-free so headless fakes and custom
+    /// hosts do not need a microphone: it reports ready with an honest "not
+    /// checked" sentence. `ProductionServices` overrides it on Windows with
+    /// compiled native support plus the read-only capture endpoint probe;
+    /// absent hardware stays guidance and does not clear `ready`.
+    fn platform_readiness(&self, _env: &Env) -> PlatformReadinessView {
+        PlatformReadinessView::default()
     }
 }
 
@@ -153,20 +208,98 @@ impl PanelServices for ProductionServices {
         }
     }
 
+    #[cfg(not(windows))]
     fn doctor(&self, env: &Env) -> Report {
         doctor::run(env, &Options::default())
     }
 
+    #[cfg(windows)]
+    fn doctor(&self, env: &Env) -> Report {
+        let mut report = doctor::run(env, &Options::default());
+        // The shared doctor keeps its stable Linux check ids. Drop any that
+        // still reach the UI while the Windows diagnostic checks are being
+        // ported, so Settings never presents Linux-only remediation on Windows.
+        report
+            .checks
+            .retain(|check| !is_linux_only_doctor_check(check.id));
+        report
+    }
+
+    #[cfg(not(windows))]
     fn addon_status(&self, env: &Env) -> Result<AddonStatusView, String> {
         addon_install::status(env)
             .map(|report| AddonStatusView::from_report(&report))
             .map_err(|error| error.to_string())
     }
 
+    #[cfg(windows)]
+    fn addon_status(&self, _env: &Env) -> Result<AddonStatusView, String> {
+        Err("The fcitx5 addon is not applicable on Windows; Warp Scribe uses native Windows input instead.".to_string())
+    }
+
+    #[cfg(not(windows))]
     fn addon_install(&self, env: &Env) -> Result<AddonInstallView, String> {
         addon_install::install(env)
             .map(|outcome| AddonInstallView::from_outcome(&outcome))
             .map_err(|error| error.to_string())
+    }
+
+    #[cfg(windows)]
+    fn addon_install(&self, _env: &Env) -> Result<AddonInstallView, String> {
+        Err("The fcitx5 addon is not applicable on Windows and cannot be installed; Warp Scribe uses native Windows input instead.".to_string())
+    }
+
+    #[cfg(windows)]
+    fn platform_readiness(&self, _env: &Env) -> PlatformReadinessView {
+        windows_platform_readiness(warp_scribe_core::audio_windows::capture_readiness())
+    }
+}
+
+#[cfg(windows)]
+fn is_linux_only_doctor_check(id: &str) -> bool {
+    matches!(
+        id,
+        "bin_pw_record"
+            | "bin_pw_play"
+            | "bin_wl_copy"
+            | "bin_wl_paste"
+            | "keybinding"
+            | "wayland_protocols"
+            | "fcitx5_service"
+            | "addon_loader"
+            | "addon_loaded"
+            | "addon_probe"
+    )
+}
+
+/// Map the read-only WASAPI endpoint probe into user-facing Windows readiness.
+/// Native input/capture support is compiled in, so every variant is `ready`;
+/// no default endpoint or an enumeration failure is guidance only.
+#[cfg(windows)]
+fn windows_platform_readiness(
+    capture: warp_scribe_core::audio_windows::CaptureReadiness,
+) -> PlatformReadinessView {
+    use warp_scribe_core::audio_windows::CaptureReadiness;
+
+    match capture {
+        CaptureReadiness::Ready => PlatformReadinessView::ready(
+            "Native Windows input and capture support is ready. Windows reports a default capture input.",
+        )
+        .with_note(
+            "This is a read-only endpoint check: it did not record or test sound. A reported input does not prove the microphone is unmuted, allowed by Windows privacy settings, or producing speech.",
+        ),
+        CaptureReadiness::NoDevice => PlatformReadinessView::ready(
+            "Native Windows input and capture support is ready. Windows reports no active default microphone input.",
+        )
+        .with_note(
+            "This read-only check did not record or test sound. You can finish setup without a microphone. Connect or enable one and choose it as the input device in Windows Sound settings before dictating.",
+        ),
+        CaptureReadiness::Unavailable => PlatformReadinessView::ready(
+            "Native Windows input and capture support is ready. The read-only microphone check could not query Windows audio devices.",
+        )
+        .with_note(
+            "This read-only check did not record or test sound. You can finish setup now. Retry this check, and check Windows Sound settings if dictation hears nothing.",
+        ),
     }
 }
 
@@ -289,5 +422,110 @@ mod tests {
             default_cli_path(Path::new("C:/warp-scribe.exe")),
             PathBuf::from("C:/warp-scribe-cli.exe")
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_readiness_guides_capture_without_blocking_finish() {
+        use warp_scribe_core::audio_windows::CaptureReadiness;
+
+        for capture in [
+            CaptureReadiness::Ready,
+            CaptureReadiness::NoDevice,
+            CaptureReadiness::Unavailable,
+        ] {
+            let view = windows_platform_readiness(capture);
+            assert!(view.ready, "native platform support is ready: {capture:?}");
+            assert!(!view.summary.is_empty());
+            assert!(!view.notes.is_empty());
+            let copy = format!("{} {}", view.summary, view.notes.join(" ")).to_ascii_lowercase();
+            for linux_only in [
+                "fcitx", "hyprland", "wayland", "systemd", "d-bus", "dbus", "addon", "mpris",
+                "pw-", "wl-",
+            ] {
+                assert!(
+                    !copy.contains(linux_only),
+                    "readiness copy mentions {linux_only}: {copy}"
+                );
+            }
+            for phrase in ["read-only", "did not record", "windows"] {
+                assert!(copy.contains(phrase), "missing {phrase}: {copy}");
+            }
+        }
+
+        let ready = windows_platform_readiness(CaptureReadiness::Ready);
+        assert!(ready.summary.contains("reports a default capture input"));
+        let none = windows_platform_readiness(CaptureReadiness::NoDevice);
+        assert!(
+            none.summary
+                .contains("reports no active default microphone input")
+        );
+        assert!(
+            none.notes
+                .join(" ")
+                .contains("finish setup without a microphone")
+        );
+        let unavailable = windows_platform_readiness(CaptureReadiness::Unavailable);
+        assert!(
+            unavailable
+                .summary
+                .contains("could not query Windows audio devices")
+        );
+        assert!(unavailable.notes.join(" ").contains("Retry this check"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn headless_default_readiness_is_ready_and_says_it_was_not_checked() {
+        let view = NoopServices.platform_readiness(&Env::default());
+        assert!(view.ready);
+        assert!(view.summary.contains("not checked by this host"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_production_addon_surfaces_are_not_applicable() {
+        let services = ProductionServices;
+        let env = Env::default();
+        let status = services
+            .addon_status(&env)
+            .expect_err("Windows has no fcitx5 addon status");
+        assert!(status.contains("not applicable on Windows"));
+        assert!(status.contains("native Windows input"));
+        let install = services
+            .addon_install(&env)
+            .expect_err("Windows never installs the fcitx5 addon");
+        assert!(install.contains("not applicable on Windows"));
+        assert!(install.contains("cannot be installed"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_doctor_filter_drops_only_known_linux_only_check_ids() {
+        for id in [
+            "bin_pw_record",
+            "bin_pw_play",
+            "bin_wl_copy",
+            "bin_wl_paste",
+            "keybinding",
+            "wayland_protocols",
+            "fcitx5_service",
+            "addon_loader",
+            "addon_loaded",
+            "addon_probe",
+        ] {
+            assert!(is_linux_only_doctor_check(id), "{id}");
+        }
+        for id in [
+            "paths",
+            "config",
+            "key_present",
+            "key_permissions",
+            "inject_fallback",
+            "autostart",
+            "recovery",
+        ] {
+            assert!(!is_linux_only_doctor_check(id), "{id}");
+        }
     }
 }

@@ -14,6 +14,7 @@
 //! NOTICE).
 
 use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::fs;
 use std::path::Path;
 
@@ -377,6 +378,14 @@ impl Settings {
                     use std::os::unix::fs::PermissionsExt;
                     let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
                 }
+                // The suite store may write a replacement via its own temp
+                // file and rename; tighten the final file's Windows DACL even
+                // if that replacement only inherited the private parent's ACE.
+                #[cfg(windows)]
+                crate::paths::tighten_private_file(path).map_err(|error| SettingsError::Write {
+                    path: path.display().to_string(),
+                    message: error.to_string(),
+                })?;
                 Ok(())
             }
             Err(StoreError::Newer { found, supported }) => Err(SettingsError::Newer {
@@ -509,7 +518,14 @@ fn warn_if_readable(path: &Path, warnings: &mut Vec<String>) {
             }
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    if path.exists() && !crate::windows_support::has_owner_only_acl(path, false) {
+        warnings.push(format!(
+            "{}: the ACL is not owner-only; re-save the settings in Warp Scribe",
+            path.display()
+        ));
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = (path, warnings);
 }
 
@@ -926,4 +942,42 @@ pub fn apply_changes(path: &Path, changes: &Changes) -> Result<Settings, Setting
 /// app. See [`apply_changes`].
 pub fn apply(path: &Path, changes: &Changes) -> Result<Settings, SettingsError> {
     apply_changes(path, changes)
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use crate::paths::Paths;
+    use crate::windows_support::{has_owner_only_acl, set_acl_sddl_for_test};
+
+    #[test]
+    fn settings_acl_is_warned_about_and_retightened_by_save() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::for_home(home.path());
+        Settings::default().save(&paths.settings_file).unwrap();
+        assert!(has_owner_only_acl(&paths.config_dir, true));
+        assert!(has_owner_only_acl(&paths.settings_file, false));
+        let (_, warnings) = Settings::load(&paths.settings_file).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        set_acl_sddl_for_test(&paths.settings_file, "D:P(A;;FA;;;WD)").unwrap();
+        assert!(!has_owner_only_acl(&paths.settings_file, false));
+        let (_, warnings) = Settings::load(&paths.settings_file).unwrap();
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("owner-only")),
+            "{warnings:?}"
+        );
+
+        let settings = Settings {
+            start_at_login: false,
+            ..Settings::default()
+        };
+        settings.save(&paths.settings_file).unwrap();
+        assert!(has_owner_only_acl(&paths.settings_file, false));
+        let (loaded, warnings) = Settings::load(&paths.settings_file).unwrap();
+        assert!(!loaded.start_at_login);
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
 }

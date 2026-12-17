@@ -2,15 +2,19 @@ name: release
 
 # Push the app tag v<version> whose commit says the same version in version.toml.
 # The Linux job runs the same Rust gate as ci.yml, builds the addon through the
-# app's own hook and scripts/stage-release, verifies the bundle and publishes
-# the tarball plus SHA256SUMS. The first release has no Windows asset: the
-# Windows slice is a follow-on task (T41-T45).
+# app's own hook and scripts/stage-release, verifies the bundle and uploads the
+# tarball + SHA256SUMS. The Windows job runs the Rust gate on windows-latest,
+# then scripts/stage-release.ps1 builds both exes with --locked and writes the
+# portable ZIP, an optional per-user Inno Setup installer (only when iscc is
+# available on the runner) and SHA256SUMS. The release job needs both builds
+# and attaches the Linux tarball, the Windows ZIP (plus the installer when it
+# was built) and one SHA256SUMS covering exactly those attached files.
 #
-# Safe dry run: workflow_dispatch defaults to `dry_run: true`. It runs the same
-# gate/build/stage/checksum steps and uploads the tarball + SHA256SUMS as a
-# workflow artifact, but never creates a GitHub release. A dispatch with
-# `dry_run: false` must use a v<version> tag ref and publishes the release like
-# a tag push (T40 owner approval still applies to a real release).
+# Safe dry run: workflow_dispatch defaults to `dry_run: true`. Both platform
+# jobs run the same gate/build/stage/checksum steps and upload their artifacts,
+# but the release job is skipped so no GitHub release is created. A dispatch
+# with `dry_run: false` must use a v<version> tag ref and publishes the release
+# like a tag push (owner approval still applies to a real release).
 on:
   push:
     tags:
@@ -137,8 +141,142 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
+  windows:
+    name: Windows release
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Read the pinned channel from rust-toolchain.toml
+        id: toolchain
+        run: |
+          $match = Select-String -Path rust-toolchain.toml -Pattern '^channel\s*=\s*"([^"]+)"' | Select-Object -First 1
+          if (-not $match) { throw 'rust-toolchain.toml has no channel' }
+          $channel = $match.Matches[0].Groups[1].Value
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "channel=$channel" -Encoding utf8
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Version consistency
+        run: python scripts/version.py check
+
+      - name: Format check (app)
+        run: cargo fmt --all --check
+
+      - name: Format check (core)
+        run: cargo fmt --all --manifest-path crates/warp-scribe-core/Cargo.toml --check
+
+      - name: Clippy (app)
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Clippy (core)
+        run: cargo clippy --locked --all-targets -p warp-scribe-core -- -D warnings
+
+      - name: Tests (app)
+        run: cargo test --locked
+
+      - name: Tests (core)
+        run: cargo test --locked -p warp-scribe-core
+
+      - name: Locked build of both binaries
+        run: cargo build --locked --bins
+
+      # scripts/stage-release.ps1 stamps WARP_SUITE_VERSION/COMMIT/CHANNEL/
+      # RELEASED from scripts/version.py, then runs
+      # `cargo build --release --locked --bins` so both exes carry the facts.
+      - name: Build and stage the Windows release
+        run: ./scripts/stage-release.ps1
+
+      - name: Verify the portable ZIP and checksums
+        run: |
+          $sums = @(Get-Content -Path dist\SHA256SUMS)
+          if ($sums.Count -lt 1) { throw 'dist\SHA256SUMS is empty' }
+          foreach ($line in $sums) {
+            if ($line -notmatch '^([0-9a-f]{64})  (.+)$') { throw "malformed SHA256SUMS line: $line" }
+            $file = Join-Path 'dist' $Matches[2]
+            if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "SHA256SUMS names a missing file: $($Matches[2])" }
+            $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash.ToLowerInvariant()
+            if ($actual -ne $Matches[1]) { throw "checksum mismatch: $($Matches[2])" }
+          }
+          $zips = @(Get-ChildItem -Path dist -Filter '*-windows-x64.zip' -File)
+          if ($zips.Count -ne 1) { throw 'expected exactly one portable ZIP in dist' }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [System.IO.Compression.ZipFile]::OpenRead($zips[0].FullName)
+          try {
+            $names = @($archive.Entries | ForEach-Object { $_.FullName -replace '\\', '/' })
+          } finally {
+            $archive.Dispose()
+          }
+          foreach ($required in @('warp-scribe.exe', 'warp-scribe-cli.exe', 'LICENSE', 'NOTICE', 'warp-scribe.ico', 'README.txt')) {
+            if ($names -notcontains $required) { throw "portable ZIP is missing $required" }
+          }
+          $names
+          $sums
+
+      - name: Upload the release artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: warp-scribe-release-windows
+          path: |
+            dist/*.zip
+            dist/*-setup-x64.exe
+            dist/SHA256SUMS
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    name: Publish release
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    # Dry-run dispatches never reach the publish job; a tag push or a
+    # dry_run=false dispatch on a v<version> tag ref does.
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false && github.ref_type == 'tag')
+    steps:
+      - name: Download the Linux release artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: warp-scribe-release-linux
+          path: artifacts/linux
+
+      - name: Download the Windows release artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: warp-scribe-release-windows
+          path: artifacts/windows
+
+      - name: Write one SHA256SUMS for the attached files
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd artifacts
+          mkdir -p assets
+          shopt -s nullglob
+          linux_tarballs=(linux/*.tar.gz)
+          windows_zips=(windows/*.zip)
+          installers=(windows/*-setup-x64.exe)
+          test "${#linux_tarballs[@]}" -gt 0 || { echo "::error::missing the Linux tarball artifact"; exit 1; }
+          test "${#windows_zips[@]}" -gt 0 || { echo "::error::missing the Windows portable ZIP artifact"; exit 1; }
+          files=("${linux_tarballs[@]}" "${windows_zips[@]}" "${installers[@]}")
+          for file in "${files[@]}"; do
+            mv "$file" assets/
+          done
+          # Run from assets/ so the checksum lines, like every app release's
+          # SHA256SUMS, name bare basenames rather than artifact folders.
+          cd assets
+          sha256sum --text * > ../SHA256SUMS
+          sha256sum -c ../SHA256SUMS
+          cd ..
+          cat SHA256SUMS
+
       - uses: softprops/action-gh-release@v3
-        if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false && github.ref_type == 'tag')
         with:
           tag_name: ${{ github.ref_name }}
           name: warp-scribe ${{ github.ref_name }}
@@ -146,8 +284,19 @@ jobs:
             Linux release: both binaries (`warp-scribe` and
             `warp-scribe-cli`), the desktop entry, hicolor icons, the fcitx5
             addon payload under `share/warp-scribe/`, and the MIT `LICENSE` and
-            `NOTICE`. `SHA256SUMS` covers the tarball. There is no Windows asset
-            in this release.
+            `NOTICE`.
+
+            Windows release: the portable ZIP with `warp-scribe.exe` (GUI) and
+            `warp-scribe-cli.exe` (console), the MIT `LICENSE` and `NOTICE`,
+            the app icon and `README.txt`. When Inno Setup is available on the
+            Windows runner the release also carries the per-user installer
+            `warp-scribe-<version>-setup-x64.exe`, which needs no administrator
+            rights. Windows builds are unsigned unless a signing certificate is
+            supplied.
+
+            `SHA256SUMS` covers every attached file. The fcitx5 addon and the
+            Hyprland snippet are Linux-only and are not part of the Windows
+            build.
           files: |
-            dist/*.tar.gz
-            dist/SHA256SUMS
+            artifacts/assets/*
+            artifacts/SHA256SUMS

@@ -4,16 +4,18 @@
 
 mod panel_support;
 
+#[cfg(target_os = "linux")]
 use std::path::Path;
 
 use panel_support::{
-    FakeCore, FakeServices, ProbeOptions, click, focus_and_type, main_window,
+    FakeCore, FakeServices, ProbeOptions, assert_stored_key, click, focus_and_type, main_window,
     onboarding_field_focus, onboarding_field_value, press_action, pump, pump_until, redraw,
     root_entity, scratch_environment, scratch_environment_with, start_probe, visual,
 };
 use warp_scribe::host::MainSection;
 use warp_scribe_core::onboarding;
 use warp_scribe_core::provider::KeyCheck;
+#[cfg(target_os = "linux")]
 use warp_scribe_core::snippet::{self, HYPRLAND_LOAD_LINE};
 
 const FAKE_GOOD_KEY: &str = "probe_fake_onboarding_key_12345";
@@ -38,6 +40,11 @@ fn fresh_probe(
     )
 }
 
+// Linux onboarding generates the Hyprland Right Alt snippet and checks the
+// fcitx5 addon. Windows has neither: it uses the built-in Right Alt engine and
+// shows native capture/input readiness instead, covered by the Windows probe
+// immediately below.
+#[cfg(target_os = "linux")]
 #[gpui_kit::gpui::test]
 fn fresh_home_opens_onboarding_with_disclosure_snippet_and_skip_route(
     cx: &mut gpui::TestAppContext,
@@ -103,6 +110,141 @@ fn fresh_home_opens_onboarding_with_disclosure_snippet_and_skip_route(
 
     // Finishing is refused while the required steps are missing and leaves the
     // completion marker absent.
+    let finish_focus = view
+        .update(|_, cx| root.read(cx).onboarding_action_focus("finish"))
+        .expect("finish focus");
+    press_action(view, finish_focus);
+    assert!(
+        view.read(|cx| root.read(cx).onboarding_action_error_text())
+            .is_some()
+    );
+    assert!(!onboarding::is_complete(&environment.paths));
+    assert_eq!(
+        probe.host.read_with(cx, |host, _| host.section()),
+        MainSection::Onboarding
+    );
+
+    // Skipping is honest: not complete, History opens, and a route back stays
+    // visible.
+    let skip_focus = view
+        .update(|_, cx| root.read(cx).onboarding_action_focus("skip"))
+        .expect("skip focus");
+    press_action(view, skip_focus);
+    assert!(!onboarding::is_complete(&environment.paths));
+    assert_eq!(
+        probe.host.read_with(cx, |host, _| host.section()),
+        MainSection::History
+    );
+    assert!(view.debug_bounds("scribe-history-page").is_some());
+    assert!(view.debug_bounds("onboarding-not-ready-banner").is_some());
+    assert!(view.debug_bounds("not-ready-continue-setup").is_some());
+    click(view, "not-ready-continue-setup");
+    assert_eq!(
+        probe.host.read_with(cx, |host, _| host.section()),
+        MainSection::Onboarding
+    );
+    assert!(view.debug_bounds("scribe-onboarding-page").is_some());
+}
+
+#[cfg(windows)]
+#[gpui_kit::gpui::test]
+fn windows_fresh_home_opens_onboarding_with_native_steps_and_skip_route(
+    cx: &mut gpui::TestAppContext,
+) {
+    let home = tempfile::tempdir().unwrap();
+    let environment =
+        scratch_environment(home.path(), r"C:\Program Files\Warp Scribe\warp-scribe.exe");
+    let services = FakeServices::default();
+    let probe = fresh_probe(cx, services, environment.clone());
+    assert_eq!(
+        probe.host.read_with(cx, |host, _| host.section()),
+        MainSection::Onboarding
+    );
+    let main = main_window(&probe, cx).expect("main window opens on onboarding");
+    let view = visual(main, cx);
+    let root = root_entity(view, main);
+    pump_until(cx, view, |view| {
+        view.read(|cx| root.read(cx).onboarding_loaded())
+    });
+    redraw(view);
+
+    // The page is the real Windows onboarding route: disclosure, key with
+    // DPAPI storage note, native capture readiness, Right Alt guidance and
+    // actions. No Linux snippet or fcitx5 addon work is asked for or queued.
+    assert!(view.debug_bounds("scribe-onboarding-page").is_some());
+    assert!(view.debug_bounds("onboarding-welcome").is_some());
+    assert!(view.debug_bounds("onboarding-privacy-disclosure").is_some());
+    assert!(
+        view.debug_bounds("onboarding-windows-platform-note")
+            .is_some()
+    );
+    assert!(view.debug_bounds("onboarding-key-status").is_some());
+    assert!(view.debug_bounds("onboarding-key-storage-note").is_some());
+    assert!(view.debug_bounds("onboarding-key-verify-current").is_some());
+    assert!(view.debug_bounds("onboarding-capture-guidance").is_some());
+    assert!(view.debug_bounds("onboarding-platform-readiness").is_some());
+    assert!(view.debug_bounds("onboarding-right-alt").is_some());
+    assert!(view.debug_bounds("onboarding-right-alt-guidance").is_some());
+    assert!(view.debug_bounds("onboarding-altgr-guidance").is_some());
+    assert!(view.debug_bounds("onboarding-insertion-guidance").is_some());
+    assert!(view.debug_bounds("onboarding-preedit-guidance").is_some());
+    assert!(view.debug_bounds("onboarding-focus-guidance").is_some());
+    assert!(view.debug_bounds("onboarding-diagnostics").is_some());
+    assert!(view.debug_bounds("onboarding-actions").is_some());
+    for linux_only in [
+        "onboarding-snippet-line",
+        "onboarding-snippet-path",
+        "onboarding-snippet-layout",
+        "onboarding-snippet-manual-check",
+        "onboarding-snippet-cli",
+        "onboarding-snippet-generate",
+        "onboarding-snippet-error",
+        "onboarding-addon-status",
+        "onboarding-addon-restart-needed",
+        "onboarding-addon-notice",
+        "onboarding-addon-error",
+        "onboarding-import",
+    ] {
+        assert!(
+            view.debug_bounds(linux_only).is_none(),
+            "Windows onboarding must not render Linux-only surface {linux_only}"
+        );
+    }
+    let (generated, snippet_error, snippet_path, cli_path) =
+        view.read(|cx| root.read(cx).onboarding_snippet_state());
+    assert!(!generated && snippet_error.is_none());
+    assert!(snippet_path.is_none() && cli_path.is_none());
+    assert!(
+        !environment.paths.hyprland_snippet_file.exists(),
+        "Windows onboarding never generates the Hyprland snippet"
+    );
+    assert!(
+        !home.path().join(".config/hypr").exists(),
+        "onboarding never creates or edits a compositor config"
+    );
+    assert_eq!(probe.services.addon_status_calls(), 0);
+    assert_eq!(probe.services.addon_install_calls(), 0);
+    assert!(probe.services.verify_calls().is_empty());
+    let readiness = view
+        .read(|cx| root.read(cx).onboarding_platform_readiness())
+        .expect("Windows onboarding loaded platform readiness through the seam");
+    assert!(readiness.ready);
+    assert!(
+        readiness.summary.contains("not checked by this host"),
+        "the fake readiness never probes real audio hardware: {}",
+        readiness.summary
+    );
+    assert!(!view.read(|cx| root.read(cx).onboarding_is_ready()));
+    assert_eq!(
+        view.read(|cx| root.read(cx).onboarding_missing()),
+        vec!["an API key"]
+    );
+    assert!(view.debug_bounds("onboarding-not-ready").is_some());
+    assert!(view.debug_bounds("onboarding-ready").is_none());
+    assert!(view.debug_bounds("onboarding-ready-next-step").is_none());
+
+    // Finishing is refused while the key is missing and leaves the completion
+    // marker absent.
     let finish_focus = view
         .update(|_, cx| root.read(cx).onboarding_action_focus("finish"))
         .expect("finish focus");
@@ -261,9 +403,13 @@ fn onboarding_ready_flow_completes_once_and_completed_users_are_not_nagged(
         view.read(|cx| root.read(cx).onboarding_is_ready())
     });
     redraw(view);
-    assert_eq!(
-        std::fs::read_to_string(&environment.paths.key_file).unwrap(),
-        format!("{FAKE_GOOD_KEY}\n")
+    // Unix stores the key as private plaintext; Windows stores a DPAPI
+    // current-user blob that must never contain the plaintext and must decrypt
+    // through key::load. Both round-trip the verified fake key.
+    assert_stored_key(
+        &environment.paths,
+        FAKE_GOOD_KEY,
+        "the verified onboarding key is stored",
     );
     #[cfg(unix)]
     {
@@ -302,7 +448,22 @@ fn onboarding_ready_flow_completes_once_and_completed_users_are_not_nagged(
     assert!(view.debug_bounds("onboarding-ready").is_some());
     assert!(view.debug_bounds("onboarding-not-ready").is_none());
     assert!(view.debug_bounds("onboarding-missing").is_none());
+    // Linux's ready state points at the remaining owner steps (restart fcitx5,
+    // add the Hyprland load line). Windows has neither: native input is already
+    // built in, so readiness is the green banner plus the native guidance.
+    #[cfg(not(windows))]
     assert!(view.debug_bounds("onboarding-ready-next-step").is_some());
+    #[cfg(windows)]
+    {
+        assert!(view.debug_bounds("onboarding-ready-next-step").is_none());
+        assert!(view.debug_bounds("onboarding-right-alt").is_some());
+        assert!(view.debug_bounds("onboarding-right-alt-guidance").is_some());
+        let readiness = view
+            .read(|cx| root.read(cx).onboarding_platform_readiness())
+            .expect("platform readiness from the fake seam");
+        assert!(readiness.ready);
+        assert!(readiness.summary.contains("not checked by this host"));
+    }
     assert!(view.debug_bounds("onboarding-addon-notes").is_none());
 
     let finish_focus = view
@@ -358,6 +519,7 @@ fn onboarding_ready_flow_completes_once_and_completed_users_are_not_nagged(
     assert!(view2.debug_bounds("scribe-onboarding-page").is_some());
 }
 
+#[cfg(target_os = "linux")]
 #[gpui_kit::gpui::test]
 fn onboarding_addon_install_shows_restart_needed_and_never_restarts_fcitx(
     cx: &mut gpui::TestAppContext,

@@ -199,6 +199,42 @@ impl SourceFactory for PwRecordFactory {
     }
 }
 
+/// The production Windows WASAPI source factory. The concrete source owns
+/// device setup on its capture worker; a missing/unplugged endpoint surfaces
+/// as a normal take error on first read and keeps the failed-take recovery
+/// semantics. Configuration uses the same `max_session_secs` setting as Linux.
+#[cfg(windows)]
+#[derive(Debug, Clone)]
+pub struct WasapiFactory {
+    pub max_session: Option<Duration>,
+}
+
+#[cfg(windows)]
+impl WasapiFactory {
+    pub fn new(max_session: Option<Duration>) -> Self {
+        Self { max_session }
+    }
+
+    pub fn from_settings(settings: &Settings) -> Self {
+        Self {
+            max_session: Some(Duration::from_secs(settings.max_session_secs.max(1))),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl SourceFactory for WasapiFactory {
+    type Source = crate::audio_windows::WasapiSource;
+
+    fn open(&mut self) -> Result<Self::Source, AudioError> {
+        crate::audio_windows::WasapiSource::open(self.max_session)
+    }
+
+    fn apply_settings(&mut self, settings: &Settings) {
+        self.max_session = Some(Duration::from_secs(settings.max_session_secs.max(1)));
+    }
+}
+
 #[allow(async_fn_in_trait)]
 pub trait Transcriber {
     async fn send_audio(&mut self, samples: &[i16]) -> Result<(), ProviderError>;
@@ -1037,12 +1073,23 @@ where
         self.injector.cancel().await;
         if discard_audio {
             if let Some(spool) = self.spool.take() {
-                let _ = spool.settle(TakeOutcome::Empty);
+                let path = spool.path().to_path_buf();
+                if let Err(error) = spool.settle(TakeOutcome::Empty) {
+                    tracing::warn!("could not delete a cancelled recording: {error}");
+                    // The audio survived cleanup: keep it visible as the
+                    // failed-take retry candidate instead of hiding it.
+                    self.spool_path = Some(path);
+                } else {
+                    self.spool_path = None;
+                }
+            } else if let Some(path) = self.spool_path.clone() {
+                if let Err(error) = settle_path(&path, TakeOutcome::Empty) {
+                    tracing::warn!("could not delete a cancelled recording: {error}");
+                    self.spool_path = Some(path);
+                } else {
+                    self.spool_path = None;
+                }
             }
-            if let Some(path) = self.spool_path.clone() {
-                let _ = settle_path(&path, TakeOutcome::Empty);
-            }
-            self.spool_path = None;
         }
         self.last_outcome = None;
         self.set_phase(Phase::Idle);

@@ -373,7 +373,11 @@ pub fn open_capture(max_session: Option<Duration>) -> Result<Box<dyn SoundSource
     {
         PwRecordBackend.open(max_session)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        crate::audio_windows::WasapiBackend.open(max_session)
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = max_session;
         Err(AudioError::UnsupportedPlatform)
@@ -382,8 +386,10 @@ pub fn open_capture(max_session: Option<Duration>) -> Result<Box<dyn SoundSource
 
 fn samples(bytes: &[u8]) -> Vec<i16> {
     bytes
-        .chunks_exact(2)
-        .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| i16::from_le_bytes(*pair))
         .collect()
 }
 
@@ -512,13 +518,15 @@ pub fn parse_wav(bytes: &[u8]) -> Result<WavAudio, WavError> {
                 validate_format(&format)?;
                 let available = bytes.len() - body_start;
                 let length = size.min(available);
-                if length % 2 != 0 {
+                if !length.is_multiple_of(2) {
                     return Err(WavError::Truncated);
                 }
                 let data = &bytes[body_start..body_start + length];
                 let samples = data
-                    .chunks_exact(2)
-                    .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|pair| i16::from_le_bytes(*pair))
                     .collect();
                 return Ok(WavAudio {
                     sample_rate: format.sample_rate,

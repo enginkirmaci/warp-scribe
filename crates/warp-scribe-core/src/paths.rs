@@ -83,8 +83,17 @@ impl Paths {
     /// Resolve the layout from `env`. Every file lives under `$HOME/.warp`;
     /// XDG overrides and the old app's tree are deliberately not consulted.
     pub fn discover(env: &Env) -> Result<Self, PathsError> {
-        let home = env
-            .non_empty("HOME")
+        // Windows prefers USERPROFILE: a POSIX-style HOME leaked from a Git
+        // Bash parent is not a valid Win32 path. Other platforms keep HOME
+        // first and may still fall back to USERPROFILE when only that exists.
+        let home_keys: [&str; 2] = if cfg!(windows) {
+            ["USERPROFILE", "HOME"]
+        } else {
+            ["HOME", "USERPROFILE"]
+        };
+        let home = home_keys
+            .into_iter()
+            .find_map(|key| env.non_empty(key))
             .map(PathBuf::from)
             .ok_or(PathsError::NoHome)?;
 
@@ -140,6 +149,8 @@ pub(crate) fn ensure_private_dir(dir: &Path) -> io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
     }
+    #[cfg(windows)]
+    crate::windows_support::apply_owner_only_acl(dir, true)?;
     Ok(())
 }
 
@@ -168,6 +179,8 @@ pub(crate) fn prepare_private_file(path: &Path) -> io::Result<()> {
                 use std::os::unix::fs::PermissionsExt;
                 fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
             }
+            #[cfg(windows)]
+            crate::windows_support::apply_owner_only_acl(path, false)?;
             Ok(())
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -178,11 +191,26 @@ pub(crate) fn prepare_private_file(path: &Path) -> io::Result<()> {
                 use std::os::unix::fs::OpenOptionsExt;
                 options.mode(0o600);
             }
-            options.open(path)?;
+            let _file = options.open(path)?;
+            #[cfg(windows)]
+            crate::windows_support::apply_owner_only_acl(path, false)?;
             Ok(())
         }
         Err(error) => Err(error),
     }
+}
+
+/// Tighten an existing regular file to the platform's private-file policy:
+/// mode `0600` on Unix, an owner-only protected DACL on Windows.
+pub(crate) fn tighten_private_file(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(windows)]
+    crate::windows_support::apply_owner_only_acl(path, false)?;
+    Ok(())
 }
 
 /// Atomically replace `path` with `bytes`, mode `0600`, in a `0700` parent
@@ -223,6 +251,8 @@ pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> 
         options.mode(0o600);
     }
     let mut file = options.open(&temp)?;
+    #[cfg(windows)]
+    crate::windows_support::apply_owner_only_acl(&temp, false)?;
     let write_result = (|| -> io::Result<()> {
         file.write_all(bytes)?;
         file.sync_all()
@@ -241,6 +271,8 @@ pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> 
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     }
+    #[cfg(windows)]
+    crate::windows_support::apply_owner_only_acl(path, false)?;
     if let Ok(dir) = fs::File::open(parent) {
         let _ = dir.sync_all();
     }
@@ -253,6 +285,7 @@ mod tests {
 
     #[test]
     fn xdg_overrides_do_not_move_warp_scribe_paths() {
+        let home = Path::new("/home/u");
         let env = Env::new([
             ("HOME", "/home/u"),
             ("XDG_CONFIG_HOME", "/cfg"),
@@ -261,39 +294,63 @@ mod tests {
             ("XDG_RUNTIME_DIR", "/run/u"),
         ]);
         let paths = Paths::discover(&env).unwrap();
-        assert_eq!(paths.config_dir, PathBuf::from("/home/u/.warp/scribe"));
-        assert_eq!(paths.logs_dir, PathBuf::from("/home/u/.warp/logs"));
+        assert_eq!(paths.config_dir, home.join(".warp").join("scribe"));
+        assert_eq!(paths.logs_dir, home.join(".warp").join("logs"));
         assert_eq!(
             paths.settings_file,
-            PathBuf::from("/home/u/.warp/scribe/settings.json")
+            home.join(".warp").join("scribe").join("settings.json")
         );
     }
 
     #[test]
     fn home_fallback_is_used() {
+        let home = Path::new("/home/u");
         let env = Env::new([("HOME", "/home/u")]);
         let paths = Paths::discover(&env).unwrap();
         assert_eq!(
             paths.settings_file,
-            PathBuf::from("/home/u/.warp/scribe/settings.json")
+            home.join(".warp").join("scribe").join("settings.json")
         );
         assert_eq!(
             paths.key_file,
-            PathBuf::from("/home/u/.warp/scribe/api-key")
+            home.join(".warp").join("scribe").join("api-key")
         );
         assert_eq!(
             paths.recordings_dir,
-            PathBuf::from("/home/u/.warp/scribe/recordings")
+            home.join(".warp").join("scribe").join("recordings")
         );
         assert_eq!(
             paths.ipc_port_file,
-            PathBuf::from("/home/u/.warp/scribe/ipc.port")
+            home.join(".warp").join("scribe").join("ipc.port")
         );
         assert_eq!(
             paths.hyprland_snippet_file,
-            PathBuf::from("/home/u/.warp/scribe/hyprland/warp-scribe.lua")
+            home.join(".warp")
+                .join("scribe")
+                .join("hyprland")
+                .join("warp-scribe.lua")
         );
-        assert_eq!(paths.logs_dir, PathBuf::from("/home/u/.warp/logs"));
+        assert_eq!(paths.logs_dir, home.join(".warp").join("logs"));
+    }
+
+    #[test]
+    fn the_platform_home_variable_is_preferred_but_the_other_is_a_fallback() {
+        let env = Env::new([("HOME", "/posix/home"), ("USERPROFILE", r"C:\Users\u")]);
+        let paths = Paths::discover(&env).unwrap();
+        let expected = if cfg!(windows) {
+            PathBuf::from(r"C:\Users\u")
+        } else {
+            PathBuf::from("/posix/home")
+        };
+        assert_eq!(paths.home, expected);
+        assert_eq!(
+            paths.key_file,
+            expected.join(".warp").join("scribe").join("api-key")
+        );
+        // An empty preferred variable falls back to the other one.
+        let fallback = Env::new([("HOME", "/posix/home"), ("USERPROFILE", "")]);
+        let paths = Paths::discover(&fallback).unwrap();
+        assert_eq!(paths.home, PathBuf::from("/posix/home"));
     }
 
     #[test]
@@ -304,6 +361,7 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
     #[test]
     fn private_atomic_write_creates_private_parent_and_file() {
         use std::os::unix::fs::PermissionsExt;
@@ -331,5 +389,62 @@ mod tests {
             .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty(), "temp files left: {leftovers:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn private_writes_and_tightening_use_owner_only_acls_on_windows() {
+        use crate::windows_support::{has_owner_only_acl, set_acl_sddl_for_test};
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("nested");
+        let path = nested.join("secret.txt");
+        write_private_atomic(&path, b"first\n").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "first\n");
+        assert!(
+            has_owner_only_acl(&nested, true),
+            "directory ACL: {:?}",
+            crate::windows_support::acl_sddl(&nested)
+        );
+        assert!(
+            has_owner_only_acl(&path, false),
+            "file ACL: {:?}",
+            crate::windows_support::acl_sddl(&path)
+        );
+        write_private_atomic(&path, b"second\n").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "second\n");
+        assert!(has_owner_only_acl(&path, false));
+        let leftovers: Vec<_> = fs::read_dir(&nested)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files left: {leftovers:?}");
+
+        // An existing directory is tightened in place.
+        let existing = dir.path().join("existing");
+        fs::create_dir(&existing).unwrap();
+        assert!(!has_owner_only_acl(&existing, true));
+        ensure_private_dir(&existing).unwrap();
+        assert!(has_owner_only_acl(&existing, true));
+
+        // A pre-existing permissive file is repaired without changing it.
+        let loose = nested.join("loose.txt");
+        fs::write(&loose, b"keep me").unwrap();
+        set_acl_sddl_for_test(&loose, "D:P(A;;FA;;;WD)").unwrap();
+        assert!(!has_owner_only_acl(&loose, false));
+        prepare_private_file(&loose).unwrap();
+        assert!(has_owner_only_acl(&loose, false));
+        assert_eq!(fs::read(&loose).unwrap(), b"keep me");
+        set_acl_sddl_for_test(&loose, "D:P(A;;FA;;;WD)").unwrap();
+        tighten_private_file(&loose).unwrap();
+        assert!(has_owner_only_acl(&loose, false));
+        assert_eq!(fs::read(&loose).unwrap(), b"keep me");
+
+        // Preparing a missing file creates an empty private placeholder.
+        let placeholder = nested.join("placeholder.txt");
+        prepare_private_file(&placeholder).unwrap();
+        assert!(placeholder.exists());
+        assert_eq!(fs::read(&placeholder).unwrap(), b"");
+        assert!(has_owner_only_acl(&placeholder, false));
     }
 }

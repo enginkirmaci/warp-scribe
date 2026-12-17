@@ -25,7 +25,9 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
+#[cfg(test)]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -132,29 +134,37 @@ pub fn unpublish_endpoint_in(dir: &Path, port: u16, token: &str) {
     }
 }
 
-/// A fresh 32-byte random hex token for one core run. A token left in a stale
-/// file by a crashed run grants nothing. Reads `/dev/urandom`; the fallback is
-/// only for unusual environments where that is unavailable.
-pub fn random_token() -> String {
-    let mut bytes = [0u8; 32];
-    let random = fs::File::open("/dev/urandom")
-        .and_then(|mut file| file.read_exact(&mut bytes))
-        .is_ok();
-    if !random {
-        let mut state = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_nanos() as u64)
-            .unwrap_or(0x9e37_79b9_7f4a_7c15)
-            ^ (u64::from(std::process::id()) << 32)
-            ^ 0xd1b5_4a32_d192_ed03;
-        for byte in &mut bytes {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            *byte = state as u8;
-        }
-    }
+fn hex_token(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// A fresh 32-byte cryptographically random hex token for one core run. A
+/// token left in a stale file by a crashed run grants nothing. There is no
+/// timestamp/xorshift fallback: if the operating system CSPRNG cannot answer,
+/// the caller must fail startup instead of publishing a predictable bearer.
+#[cfg(unix)]
+pub fn random_token() -> io::Result<String> {
+    let mut bytes = [0u8; 32];
+    fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(hex_token(&bytes))
+}
+
+/// Windows uses the OS-provided BCrypt system-preferred CSPRNG. Failure is
+/// returned to the startup path, which refuses to publish the bearer endpoint.
+#[cfg(windows)]
+pub fn random_token() -> io::Result<String> {
+    use windows::Win32::Security::Cryptography::{
+        BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
+    };
+
+    let mut bytes = [0u8; 32];
+    let status = unsafe { BCryptGenRandom(None, &mut bytes, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
+    if !status.is_ok() {
+        return Err(io::Error::other(format!(
+            "BCryptGenRandom failed: {status:?}"
+        )));
+    }
+    Ok(hex_token(&bytes))
 }
 
 /// Length-checked, byte-folded comparison: no early exit on content, so the
@@ -358,21 +368,11 @@ impl Request {
 
 /// The door's live capability/fallback state. It is injected by the host (or
 /// left at the safe default) and never contains a key or transcript.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LiveStatus {
     pub addon_loaded: bool,
     pub probe_ok: bool,
     pub fallback_reason: Option<String>,
-}
-
-impl Default for LiveStatus {
-    fn default() -> Self {
-        Self {
-            addon_loaded: false,
-            probe_ok: false,
-            fallback_reason: None,
-        }
-    }
 }
 
 /// The status shape the CLI/UI read: old contract fields plus the live state.
@@ -876,6 +876,11 @@ impl DoorClient {
 fn map_connect_error(error: io::Error) -> DoorError {
     match error.kind() {
         io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound => DoorError::NotRunning,
+        // Winsock reports a refused/stale loopback endpoint as WSAETIMEDOUT
+        // from connect_timeout; it means no door is listening, not a slow
+        // running app. Read timeouts stay protocol errors in map_read_error.
+        #[cfg(windows)]
+        io::ErrorKind::TimedOut => DoorError::NotRunning,
         _ => DoorError::Connect(error.to_string()),
     }
 }
@@ -1373,8 +1378,8 @@ mod tests {
 
     #[test]
     fn tokens_are_long_random_hex() {
-        let first = random_token();
-        let second = random_token();
+        let first = random_token().expect("the OS CSPRNG must answer");
+        let second = random_token().expect("the OS CSPRNG must answer");
         assert_eq!(first.len(), 64);
         assert!(first.chars().all(|ch| ch.is_ascii_hexdigit()));
         assert_ne!(first, second);

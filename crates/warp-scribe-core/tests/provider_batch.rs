@@ -421,9 +421,11 @@ async fn transcribe_batch_posts_the_expected_multipart_and_reads_the_text() {
 async fn batch_options_from_settings_send_no_verbatim_digits_and_keyterms() {
     let server = serve(vec![(200, r#"{"text":"ok"}"#)]).await;
     let wav = mono_wav(&[1, -2]);
-    let mut settings = Settings::default();
-    settings.language = "tr".to_string();
-    settings.keyterms = vec!["Warp".to_string(), "Scribe".to_string()];
+    let settings = Settings {
+        language: "tr".to_string(),
+        keyterms: vec!["Warp".to_string(), "Scribe".to_string()],
+        ..Settings::default()
+    };
     let options = BatchOptions::from_settings(&settings);
     assert!(options.no_verbatim);
     assert_eq!(options.numbers_format, Some("digits"));

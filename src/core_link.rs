@@ -24,17 +24,23 @@ use warp_scribe_core::control::{
     PreparedCore,
 };
 use warp_scribe_core::door::HostEvent as DoorHostEvent;
+#[cfg(target_os = "linux")]
 use warp_scribe_core::fcitx::{AddonClient, AddonError, AddonFuture, ZbusAddonClient};
 use warp_scribe_core::history::{self, Entry, History};
+#[cfg(target_os = "linux")]
 use warp_scribe_core::inject::WaylandClipboard;
-use warp_scribe_core::inject::{InjectError, InjectSettings, Router, Window, WindowProbe};
+#[cfg(target_os = "linux")]
+use warp_scribe_core::inject::{InjectError, Window, WindowProbe};
+use warp_scribe_core::inject::{InjectSettings, Router};
 use warp_scribe_core::key;
 use warp_scribe_core::notify;
 use warp_scribe_core::paths::{Env, Paths};
-use warp_scribe_core::session::{
-    PwRecordFactory, RealtimeConnector, Session, SessionConfig, SessionEffects,
-};
+#[cfg(target_os = "linux")]
+use warp_scribe_core::session::PwRecordFactory;
+use warp_scribe_core::session::{RealtimeConnector, Session, SessionConfig, SessionEffects};
 use warp_scribe_core::settings::{Settings, SettingsSnapshot, WindowBox};
+#[cfg(windows)]
+use warp_scribe_core::windows_input::{WindowsClipboard, WindowsInput};
 
 use crate::core_host::{
     CoreBackend, CoreCommand, CoreSnapshot, CoreUpdate, FinishOutcome, HeldPlayer,
@@ -44,199 +50,209 @@ use crate::hud::{self, LevelMeter};
 
 /// The startup live-capability probe timeout. The per-take addon timeout is
 /// `settings.commit_timeout_ms`, shared live with the session effects.
+#[cfg(target_os = "linux")]
 const LIVE_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// A lazily connected production fcitx5 addon client. The core session owns it
-/// on the core thread; it connects on the first take and reconnects after a
-/// lost fcitx5 service (the D-Bus connection is dropped on `fcitx_down`).
-#[derive(Clone)]
-struct AppAddon {
-    /// `settings.commit_timeout_ms`, shared with `AppEffects`: a live
-    /// settings change on idle invalidates the cached D-Bus client on the
-    /// next addon call so the new timeout takes effect without a restart.
-    timeout_ms: Arc<AtomicU64>,
-    client: Arc<tokio::sync::Mutex<Option<ZbusAddonClient>>>,
-}
+#[cfg(target_os = "linux")]
+mod linux_input {
+    use super::*;
 
-impl AppAddon {
-    fn new(timeout_ms: Arc<AtomicU64>) -> Self {
-        Self {
-            timeout_ms,
-            client: Arc::new(tokio::sync::Mutex::new(None)),
+    /// A lazily connected production fcitx5 addon client. The core session owns it
+    /// on the core thread; it connects on the first take and reconnects after a
+    /// lost fcitx5 service (the D-Bus connection is dropped on `fcitx_down`).
+    #[derive(Clone)]
+    struct AppAddon {
+        /// `settings.commit_timeout_ms`, shared with `AppEffects`: a live
+        /// settings change on idle invalidates the cached D-Bus client on the
+        /// next addon call so the new timeout takes effect without a restart.
+        timeout_ms: Arc<AtomicU64>,
+        client: Arc<tokio::sync::Mutex<Option<ZbusAddonClient>>>,
+    }
+
+    impl AppAddon {
+        fn new(timeout_ms: Arc<AtomicU64>) -> Self {
+            Self {
+                timeout_ms,
+                client: Arc::new(tokio::sync::Mutex::new(None)),
+            }
+        }
+
+        fn timeout(&self) -> Duration {
+            Duration::from_millis(self.timeout_ms.load(Ordering::SeqCst).max(1))
+        }
+
+        async fn client(&self) -> Result<ZbusAddonClient, AddonError> {
+            let timeout = self.timeout();
+            let mut guard = self.client.lock().await;
+            if let Some(client) = guard.as_ref() {
+                // `ZbusAddonClient` owns the timeout it was connected with; a
+                // changed `commit_timeout_ms` reconnects on the next call.
+                if client.timeout() == timeout {
+                    return Ok(client.clone());
+                }
+                *guard = None;
+            }
+            let client = ZbusAddonClient::connect(timeout).await?;
+            *guard = Some(client.clone());
+            Ok(client)
+        }
+
+        async fn invalidate(&self) {
+            *self.client.lock().await = None;
         }
     }
 
-    fn timeout(&self) -> Duration {
-        Duration::from_millis(self.timeout_ms.load(Ordering::SeqCst).max(1))
-    }
-
-    async fn client(&self) -> Result<ZbusAddonClient, AddonError> {
-        let timeout = self.timeout();
-        let mut guard = self.client.lock().await;
-        if let Some(client) = guard.as_ref() {
-            // `ZbusAddonClient` owns the timeout it was connected with; a
-            // changed `commit_timeout_ms` reconnects on the next call.
-            if client.timeout() == timeout {
-                return Ok(client.clone());
-            }
-            *guard = None;
+    impl AddonClient for AppAddon {
+        fn focus_token(&self) -> AddonFuture<'_, Result<String, AddonError>> {
+            Box::pin(async move {
+                let client = self.client().await?;
+                let result = client.focus_token().await;
+                if matches!(result, Err(AddonError::FcitxDown(_))) {
+                    self.invalidate().await;
+                }
+                result
+            })
         }
-        let client = ZbusAddonClient::connect(timeout).await?;
-        *guard = Some(client.clone());
-        Ok(client)
+
+        fn set_preedit_for<'a>(
+            &'a self,
+            token: &'a str,
+            text: &'a str,
+        ) -> AddonFuture<'a, Result<(), AddonError>> {
+            Box::pin(async move {
+                let client = self.client().await?;
+                let result = client.set_preedit_for(token, text).await;
+                if matches!(result, Err(AddonError::FcitxDown(_))) {
+                    self.invalidate().await;
+                }
+                result
+            })
+        }
+
+        fn commit_string_for<'a>(
+            &'a self,
+            token: &'a str,
+            text: &'a str,
+        ) -> AddonFuture<'a, Result<(), AddonError>> {
+            Box::pin(async move {
+                let client = self.client().await?;
+                let result = client.commit_string_for(token, text).await;
+                if matches!(result, Err(AddonError::FcitxDown(_))) {
+                    self.invalidate().await;
+                }
+                result
+            })
+        }
+
+        fn probe(&self) -> AddonFuture<'_, Result<(), AddonError>> {
+            Box::pin(async move {
+                let client = self.client().await?;
+                let result = client.probe().await;
+                if matches!(result, Err(AddonError::FcitxDown(_))) {
+                    self.invalidate().await;
+                }
+                result
+            })
+        }
     }
 
-    async fn invalidate(&self) {
-        *self.client.lock().await = None;
-    }
-}
-
-impl AddonClient for AppAddon {
-    fn focus_token(&self) -> AddonFuture<'_, Result<String, AddonError>> {
-        Box::pin(async move {
-            let client = self.client().await?;
-            let result = client.focus_token().await;
-            if matches!(result, Err(AddonError::FcitxDown(_))) {
-                self.invalidate().await;
-            }
-            result
-        })
+    /// The production active-window probe for the input router. It reads the
+    /// wlroots foreign-toplevel protocol through the T06 backend (never Hyprland
+    /// IPC / hyprctl). If that protocol is unavailable on the compositor, it
+    /// falls back to an addon-token-only guard: the fcitx5 focus token remains the
+    /// primary safety check and no synthetic paste is ever sent (clipboard-only
+    /// gate), so recording and token-checked insertion still work.
+    struct AppWindowProbe {
+        inner: Mutex<ProbeBackend>,
     }
 
-    fn set_preedit_for<'a>(
-        &'a self,
-        token: &'a str,
-        text: &'a str,
-    ) -> AddonFuture<'a, Result<(), AddonError>> {
-        Box::pin(async move {
-            let client = self.client().await?;
-            let result = client.set_preedit_for(token, text).await;
-            if matches!(result, Err(AddonError::FcitxDown(_))) {
-                self.invalidate().await;
-            }
-            result
-        })
-    }
-
-    fn commit_string_for<'a>(
-        &'a self,
-        token: &'a str,
-        text: &'a str,
-    ) -> AddonFuture<'a, Result<(), AddonError>> {
-        Box::pin(async move {
-            let client = self.client().await?;
-            let result = client.commit_string_for(token, text).await;
-            if matches!(result, Err(AddonError::FcitxDown(_))) {
-                self.invalidate().await;
-            }
-            result
-        })
-    }
-
-    fn probe(&self) -> AddonFuture<'_, Result<(), AddonError>> {
-        Box::pin(async move {
-            let client = self.client().await?;
-            let result = client.probe().await;
-            if matches!(result, Err(AddonError::FcitxDown(_))) {
-                self.invalidate().await;
-            }
-            result
-        })
-    }
-}
-
-/// The production active-window probe for the input router. It reads the
-/// wlroots foreign-toplevel protocol through the T06 backend (never Hyprland
-/// IPC / hyprctl). If that protocol is unavailable on the compositor, it
-/// falls back to an addon-token-only guard: the fcitx5 focus token remains the
-/// primary safety check and no synthetic paste is ever sent (clipboard-only
-/// gate), so recording and token-checked insertion still work.
-struct AppWindowProbe {
-    inner: Mutex<ProbeBackend>,
-}
-
-enum ProbeBackend {
-    #[cfg(target_os = "linux")]
-    Wayland(Box<warp_scribe_core::paste_fallback::WaylandPaste>),
-    Fallback,
-}
-
-impl AppWindowProbe {
-    fn connect() -> Self {
+    enum ProbeBackend {
         #[cfg(target_os = "linux")]
-        {
-            match warp_scribe_core::paste_fallback::WaylandPaste::connect() {
-                Ok(paste) => Self {
-                    inner: Mutex::new(ProbeBackend::Wayland(Box::new(paste))),
-                },
-                Err(error) => {
-                    tracing::warn!(
-                        "wayland target probe unavailable ({error}); using the addon-token-only guard"
-                    );
-                    Self {
-                        inner: Mutex::new(ProbeBackend::Fallback),
+        Wayland(Box<warp_scribe_core::paste_fallback::WaylandPaste>),
+        Fallback,
+    }
+
+    impl AppWindowProbe {
+        fn connect() -> Self {
+            #[cfg(target_os = "linux")]
+            {
+                match warp_scribe_core::paste_fallback::WaylandPaste::connect() {
+                    Ok(paste) => Self {
+                        inner: Mutex::new(ProbeBackend::Wayland(Box::new(paste))),
+                    },
+                    Err(error) => {
+                        tracing::warn!(
+                            "wayland target probe unavailable ({error}); using the addon-token-only guard"
+                        );
+                        Self {
+                            inner: Mutex::new(ProbeBackend::Fallback),
+                        }
                     }
                 }
             }
+            #[cfg(not(target_os = "linux"))]
+            {
+                Self {
+                    inner: Mutex::new(ProbeBackend::Fallback),
+                }
+            }
         }
-        #[cfg(not(target_os = "linux"))]
-        {
-            Self {
-                inner: Mutex::new(ProbeBackend::Fallback),
+    }
+
+    impl WindowProbe for AppWindowProbe {
+        fn can_verify_target(&self) -> bool {
+            let guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // The token-only fallback has no real window tracker: a history
+            // re-paste must copy to the clipboard instead of trusting a focus
+            // token alone. The Wayland foreign-toplevel probe can verify a real
+            // external target.
+            !matches!(&*guard, ProbeBackend::Fallback)
+        }
+
+        async fn active(&self) -> Result<Window, InjectError> {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match &mut *guard {
+                #[cfg(target_os = "linux")]
+                ProbeBackend::Wayland(paste) => match paste.capture_target() {
+                    Ok(target) => Ok(Window::new(target.handle.to_string(), target.app_id)),
+                    // Report our own window as ours so the router refuses injection
+                    // into Warp Scribe; `is_own_window` matches on the app id.
+                    Err(warp_scribe_core::paste_fallback::PasteError::OwnWindowActive) => {
+                        Ok(Window::new("warp-scribe-own", "warp-scribe"))
+                    }
+                    Err(warp_scribe_core::paste_fallback::PasteError::NoActiveTarget)
+                    | Err(warp_scribe_core::paste_fallback::PasteError::AmbiguousActiveWindow) => {
+                        Err(InjectError::NoWindow)
+                    }
+                    Err(error) => {
+                        tracing::warn!("wayland target probe failed: {error}");
+                        Err(InjectError::NoWindow)
+                    }
+                },
+                ProbeBackend::Fallback => {
+                    // No compositor probe: the addon token is the primary focus
+                    // guard and the synthetic paste route is disabled. A stable
+                    // external identity lets the router capture the token path.
+                    Ok(Window::new("addon-token-only", "external"))
+                }
             }
         }
     }
 }
 
-impl WindowProbe for AppWindowProbe {
-    fn can_verify_target(&self) -> bool {
-        let guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // The token-only fallback has no real window tracker: a history
-        // re-paste must copy to the clipboard instead of trusting a focus
-        // token alone. The Wayland foreign-toplevel probe can verify a real
-        // external target.
-        !matches!(&*guard, ProbeBackend::Fallback)
-    }
-
-    async fn active(&self) -> Result<Window, InjectError> {
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match &mut *guard {
-            #[cfg(target_os = "linux")]
-            ProbeBackend::Wayland(paste) => match paste.capture_target() {
-                Ok(target) => Ok(Window::new(target.handle.to_string(), target.app_id)),
-                // Report our own window as ours so the router refuses injection
-                // into Warp Scribe; `is_own_window` matches on the app id.
-                Err(warp_scribe_core::paste_fallback::PasteError::OwnWindowActive) => {
-                    Ok(Window::new("warp-scribe-own", "warp-scribe"))
-                }
-                Err(warp_scribe_core::paste_fallback::PasteError::NoActiveTarget)
-                | Err(warp_scribe_core::paste_fallback::PasteError::AmbiguousActiveWindow) => {
-                    Err(InjectError::NoWindow)
-                }
-                Err(error) => {
-                    tracing::warn!("wayland target probe failed: {error}");
-                    Err(InjectError::NoWindow)
-                }
-            },
-            ProbeBackend::Fallback => {
-                // No compositor probe: the addon token is the primary focus
-                // guard and the synthetic paste route is disabled. A stable
-                // external identity lets the router capture the token path.
-                Ok(Window::new("addon-token-only", "external"))
-            }
-        }
-    }
-}
+#[cfg(target_os = "linux")]
+use linux_input::{AppAddon, AppWindowProbe};
 
 /// Headless-probe seam: a production `AppWindowProbe` in its token-only
 /// fallback state (no compositor tracker), so an integration probe can prove
 /// the fallback history re-paste copies instead of committing.
+#[cfg(target_os = "linux")]
 #[doc(hidden)]
 pub fn fallback_app_window_probe_for_probe() -> impl WindowProbe {
     AppWindowProbe {
@@ -373,10 +389,23 @@ impl SessionEffects for AppEffects {
     }
 }
 
+#[cfg(target_os = "linux")]
 type ProductionSession = Session<
     PwRecordFactory,
     RealtimeConnector,
     Router<AppAddon, AppWindowProbe, WaylandClipboard, notify::InjectionNotifier>,
+    AppEffects,
+>;
+
+#[cfg(windows)]
+type ProductionRouter =
+    Router<Arc<WindowsInput>, Arc<WindowsInput>, WindowsClipboard, notify::InjectionNotifier>;
+
+#[cfg(windows)]
+type ProductionSession = Session<
+    warp_scribe_core::session::WasapiFactory,
+    RealtimeConnector,
+    ProductionRouter,
     AppEffects,
 >;
 
@@ -391,9 +420,13 @@ fn build_session(
 ) -> ProductionSession {
     let inject_settings = InjectSettings::from(settings);
     let commit_timeout_ms = Arc::new(AtomicU64::new(settings.commit_timeout_ms.max(1)));
+    #[cfg(target_os = "linux")]
     let addon = AppAddon::new(Arc::clone(&commit_timeout_ms));
+    #[cfg(target_os = "linux")]
     let window = AppWindowProbe::connect();
+    #[cfg(target_os = "linux")]
     let clipboard = WaylandClipboard::from_settings(&inject_settings);
+    #[cfg(target_os = "linux")]
     let router = Router::new(
         addon,
         window,
@@ -401,13 +434,28 @@ fn build_session(
         notify::InjectionNotifier::system(),
         inject_settings,
     );
+    #[cfg(windows)]
+    let router = {
+        let input = Arc::new(WindowsInput::system());
+        let clipboard = WindowsClipboard::from_settings(&inject_settings);
+        Router::new(
+            Arc::clone(&input),
+            Arc::clone(&input),
+            clipboard,
+            notify::InjectionNotifier::system(),
+            inject_settings,
+        )
+    };
 
     let loaded_key = key::load(paths, env);
     for warning in &loaded_key.warnings {
         tracing::warn!("{warning}");
     }
     let connector = RealtimeConnector::scribe(settings, loaded_key.key);
+    #[cfg(target_os = "linux")]
     let factory = PwRecordFactory::from_settings(settings);
+    #[cfg(windows)]
+    let factory = warp_scribe_core::session::WasapiFactory::from_settings(settings);
     let effects = AppEffects {
         history,
         updates,
@@ -787,7 +835,10 @@ pub fn start_prepared(
     config = config.with_production_backends();
     let handle = control::start_prepared_with_config(session, prepared, config)?;
     let handle = Arc::new(handle);
+    #[cfg(target_os = "linux")]
     spawn_live_probe(Arc::clone(&handle));
+    #[cfg(windows)]
+    handle.set_live(probe_live());
     Ok(CoreLink::with_state(handle, updates, settings_cache))
 }
 
@@ -801,6 +852,7 @@ pub fn start_prepared(
 /// refresh) performs its own live check. The status cache also extrapolates
 /// elapsed time only during Connecting/Recording/Finalising, so Error keeps
 /// the elapsed values captured at failure.
+#[cfg(target_os = "linux")]
 fn spawn_live_probe(handle: Arc<CoreHandle>) {
     let _ = std::thread::Builder::new()
         .name("warp-scribe-live-probe".into())
@@ -810,6 +862,7 @@ fn spawn_live_probe(handle: Arc<CoreHandle>) {
         });
 }
 
+#[cfg(target_os = "linux")]
 fn probe_live() -> LiveStatus {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -845,6 +898,20 @@ fn probe_live() -> LiveStatus {
             },
         }
     })
+}
+
+/// The Windows input engine is compiled into the app, so live final-segment
+/// insertion is a built-in capability rather than an installable addon. The
+/// status wire fields keep their shared names (`addon_loaded`/`probe_ok`) for
+/// CLI/JSON compatibility; no D-Bus probe is run on Windows. Whether a
+/// particular foreground target is injectable is checked per take.
+#[cfg(windows)]
+fn probe_live() -> LiveStatus {
+    LiveStatus {
+        addon_loaded: true,
+        probe_ok: true,
+        fallback_reason: None,
+    }
 }
 
 #[cfg(test)]
@@ -900,14 +967,17 @@ mod tests {
         };
         SessionEffects::apply_settings(&mut effects, &faster);
         assert_eq!(commit_timeout_ms.load(Ordering::SeqCst), 1_200);
-        let addon = AppAddon::new(Arc::clone(&commit_timeout_ms));
-        assert_eq!(addon.timeout(), Duration::from_millis(1_200));
-        let faster_again = Settings {
-            commit_timeout_ms: 250,
-            ..settings.clone()
-        };
-        SessionEffects::apply_settings(&mut effects, &faster_again);
-        assert_eq!(addon.timeout(), Duration::from_millis(250));
+        #[cfg(target_os = "linux")]
+        {
+            let addon = AppAddon::new(Arc::clone(&commit_timeout_ms));
+            assert_eq!(addon.timeout(), Duration::from_millis(1_200));
+            let faster_again = Settings {
+                commit_timeout_ms: 250,
+                ..settings.clone()
+            };
+            SessionEffects::apply_settings(&mut effects, &faster_again);
+            assert_eq!(addon.timeout(), Duration::from_millis(250));
+        }
 
         SessionEffects::history(&mut effects, "bir", Duration::from_secs(1)).await;
         tokio::time::sleep(Duration::from_millis(2)).await;

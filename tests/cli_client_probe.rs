@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 use warp_scribe_core::addon_install::{
     AddonStatusReport, LoaderRoute, PAYLOAD_CONF, PAYLOAD_LIBRARY,
 };
@@ -25,18 +26,37 @@ fn scratch() -> tempfile::TempDir {
     tempfile::tempdir().expect("scratch dir")
 }
 
-fn cli(home: &Path, args: &[&str]) -> Output {
-    Command::new(CLI)
-        .args(args)
-        .env_clear()
-        .env("HOME", home)
-        .output()
-        .expect("spawn warp-scribe-cli")
+/// Scratch-only environment for a CLI child. On Windows the data root comes
+/// from USERPROFILE first, and Winsock's service-provider catalogue needs the
+/// system root: a fully cleared environment without it makes even a loopback
+/// connect fail with `os error 10106`.
+fn cli_command(home: &Path) -> Command {
+    let mut command = Command::new(CLI);
+    command.env_clear().env("HOME", home);
+    #[cfg(windows)]
+    {
+        command.env("USERPROFILE", home);
+        command.env("TEMP", home).env("TMP", home);
+        if let Some(system_root) = std::env::var_os("SystemRoot") {
+            command.env("SystemRoot", &system_root);
+            command.env("windir", &system_root);
+        }
+        if let Some(system_drive) = std::env::var_os("SystemDrive") {
+            command.env("SystemDrive", system_drive);
+        }
+    }
+    command
 }
 
+fn cli(home: &Path, args: &[&str]) -> Output {
+    let mut command = cli_command(home);
+    command.args(args).output().expect("spawn warp-scribe-cli")
+}
+
+#[cfg(unix)]
 fn cli_env(home: &Path, args: &[&str], extra: &[(&str, &str)]) -> Output {
-    let mut command = Command::new(CLI);
-    command.args(args).env_clear().env("HOME", home);
+    let mut command = cli_command(home);
+    command.args(args);
     for (key, value) in extra {
         command.env(key, value);
     }
@@ -518,6 +538,17 @@ fn help_version_and_usage_exit_codes() {
         &["status", "--bogus"][..],
         &["start", "extra"][..],
         &["status", "--json", "--json"][..],
+    ] {
+        let output = cli(home, args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        assert!(!stderr(&output).is_empty(), "{args:?}");
+    }
+
+    // The fcitx5 addon parser exists only on Unix. On Windows the addon
+    // command is answered by its own platform-honest refusal (exit 1, or
+    // `--help` exit 0), covered in `addon_cli_windows` below.
+    #[cfg(unix)]
+    for args in [
         &["addon"][..],
         &["addon", "bogus"][..],
         &["addon", "status", "--bogus"][..],
@@ -844,5 +875,83 @@ mod addon_cli {
             stderr(&output)
         );
         assert!(!home.exists());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Windows: the fcitx5 addon CLI surface is absent and says so without writing
+// anything or probing a service manager / registry.
+// ---------------------------------------------------------------------------
+
+#[cfg(windows)]
+mod addon_cli_windows {
+    use super::*;
+
+    #[test]
+    fn addon_commands_refuse_honestly_on_windows_without_touching_scratch_state() {
+        let dir = scratch();
+        let home = dir.path().join("profile");
+        fs::create_dir_all(&home).unwrap();
+        let expected = "the fcitx5 addon commands are Linux-only; Windows uses the built-in Right Alt input engine";
+
+        for args in [
+            &["addon"][..],
+            &["addon", "status"][..],
+            &["addon", "install", "--dry-run"][..],
+            &["addon", "uninstall"][..],
+            &["addon", "bogus"][..],
+        ] {
+            let output = cli(&home, args);
+            assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+            assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
+            assert_eq!(
+                stderr(&output).trim(),
+                format!("warp-scribe-cli: {expected}")
+            );
+        }
+
+        // `--json` stays machine-readable and carries the same unsupported
+        // answer; it is not a Linux addon report.
+        for args in [
+            &["addon", "status", "--json"][..],
+            &["addon", "install", "--json"][..],
+        ] {
+            let output = cli(&home, args);
+            assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+            assert!(output.stderr.is_empty(), "{args:?}: {output:?}");
+            let value: serde_json::Value =
+                serde_json::from_str(stdout(&output).trim()).expect("one JSON object");
+            assert_eq!(value["ok"], false);
+            assert_eq!(value["supported"], false);
+            assert_eq!(value["error"], expected);
+        }
+
+        // Help is available and states the platform route.
+        let help = cli(&home, &["addon", "--help"]);
+        assert!(help.status.success(), "{help:?}");
+        let text = stdout(&help);
+        assert!(text.contains("Usage: warp-scribe-cli addon"), "{text}");
+        assert!(text.contains(expected), "{text}");
+        assert!(help.stderr.is_empty(), "{help:?}");
+
+        // None of the refusals resolved or wrote app state, and no home was
+        // needed for them: they answer before the door or addon paths.
+        let entries: Vec<_> = fs::read_dir(&home)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert!(entries.is_empty(), "scratch profile changed: {entries:?}");
+        let output = Command::new(CLI)
+            .args(["addon", "status", "--json"])
+            .env_clear()
+            .env(
+                "SystemRoot",
+                std::env::var_os("SystemRoot").unwrap_or_default(),
+            )
+            .output()
+            .expect("spawn CLI without a home");
+        assert_eq!(output.status.code(), Some(1));
+        let value: serde_json::Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+        assert_eq!(value["supported"], false);
     }
 }

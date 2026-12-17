@@ -1,8 +1,10 @@
 name: ci
 
-# The app's Linux gate. The kit line comes from the tag pinned in Cargo.toml,
-# so the runner only needs the public warp-suite repository. The addon job
-# compiles and tests the fcitx5 module against the distro's 5.1.x headers.
+# The app's gates. The kit line comes from the tag pinned in Cargo.toml, so the
+# runners only need the public warp-suite repository. The Linux job is the
+# original Linux Rust gate, the addon job compiles and tests the fcitx5 module
+# against the distro's 5.1.x headers, and the Windows job runs the Rust gate
+# on windows-latest. The fcitx5 addon is Linux-only and stays out of Windows.
 on:
   push:
     branches: [main]
@@ -92,3 +94,51 @@ jobs:
           cmake -S addon -B build/addon -DCMAKE_BUILD_TYPE=Release
           cmake --build build/addon
           ctest --test-dir build/addon --output-on-failure
+
+  windows:
+    name: Windows Rust gate
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Read the pinned channel from rust-toolchain.toml
+        id: toolchain
+        run: |
+          $match = Select-String -Path rust-toolchain.toml -Pattern '^channel\s*=\s*"([^"]+)"' | Select-Object -First 1
+          if (-not $match) { throw 'rust-toolchain.toml has no channel' }
+          $channel = $match.Matches[0].Groups[1].Value
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "channel=$channel" -Encoding utf8
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Version consistency
+        run: python scripts/version.py check
+
+      - name: Format check (app)
+        run: cargo fmt --all --check
+
+      - name: Format check (core)
+        run: cargo fmt --all --manifest-path crates/warp-scribe-core/Cargo.toml --check
+
+      - name: Clippy (app)
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Clippy (core)
+        run: cargo clippy --locked --all-targets -p warp-scribe-core -- -D warnings
+
+      - name: Tests (app)
+        run: cargo test --locked
+
+      - name: Tests (core)
+        run: cargo test --locked -p warp-scribe-core
+
+      - name: Locked build of both binaries
+        run: cargo build --locked --bins

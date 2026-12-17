@@ -12,7 +12,10 @@
 //! Key replacement runs the free realtime handshake off the foreground thread
 //! and calls `key::store` only after a valid result; the key value is never
 //! shown, logged or stored in panel state. Diagnostics and addon checks run
-//! through the `PanelServices` seam off the UI thread.
+//! through the `PanelServices` seam off the UI thread. On Windows the
+//! Injection and Feedback panes describe the native SendInput/clipboard and
+//! system-media routes instead of Linux-only behavior; the settings schema and
+//! field set stay unchanged.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -39,10 +42,35 @@ use crate::host::{Host, MainSection};
 use crate::panel::{KeyJobOutcome, run_key_job};
 use crate::theme;
 
-/// The T06 Option A clipboard-only disclosure shown on the Injection pane.
+/// The clipboard disclosure shown on the Injection pane.
+#[cfg(not(windows))]
 pub const CLIPBOARD_NOTE: &str = "T06 Option A (owner-approved for v0.1): no-input-context and focus-loss cases are clipboard-only. No synthetic key chord is sent, so `clipboard = restore` and `paste_settle_ms` are guarded-paste-only and currently inert; the transcript stays on the clipboard.";
+#[cfg(windows)]
+pub const CLIPBOARD_NOTE: &str = "Windows insertion: when target-guarded Unicode SendInput cannot finish, the uncommitted remainder is copied to the clipboard once for you to paste yourself. Warp Scribe never sends a synthetic paste chord. `clipboard = restore` and `paste_settle_ms` are inert and never restore or paste; the copied transcript stays on the clipboard.";
 /// The guarded-paste-only / inert wording for `paste_settle_ms`.
+#[cfg(not(windows))]
 pub const PASTE_SETTLE_DESC: &str = "Guarded-paste-only and currently inert: under the v0.1 clipboard-only route no synthetic paste is sent, so this delay is not used.";
+#[cfg(windows)]
+pub const PASTE_SETTLE_DESC: &str = "Inert on Windows: no synthetic paste is sent and no clipboard settle delay is used; the fallback only copies the uncommitted remainder once.";
+
+#[cfg(windows)]
+const WINDOWS_START_AT_LOGIN_DESC: &str = "Start Warp Scribe in the background when you sign in to Windows by launching the current executable with --background. Off removes the per-user startup entry. Takes effect live.";
+#[cfg(windows)]
+const WINDOWS_KEY_HELP: &str = "A new key is verified in memory with the free realtime handshake (no audio upload) before it is stored in Warp Scribe's private key file, protected for your Windows user account with DPAPI. It is never displayed again.";
+#[cfg(windows)]
+const WINDOWS_INJECT_MODE_DESC: &str = "How committed text reaches the focused app on Windows. Auto types final committed segments with Unicode SendInput while the original target window still has focus and falls back to one clipboard copy when it cannot. Live uses that target-guarded insertion while speaking; deferred holds the text until stop and inserts it once only if the original target is still focused. A refused or failed insertion copies the uncommitted remainder once; no mode pastes or restores the clipboard.";
+#[cfg(windows)]
+const WINDOWS_LIVE_PREEDIT_DESC: &str = "Unsupported and inert on Windows: volatile partial transcripts appear in the Warp Scribe overlay only, never as in-target preedit. Committed final segments still type live; the switch value is retained without effect on insertion.";
+#[cfg(windows)]
+const WINDOWS_COMMIT_TIMEOUT_DESC: &str = "100–5000. Reserved commit timeout in milliseconds for compatibility with the shared settings schema. Native Windows insertion uses the target guard and SendInput, so this value does not change insertion timing.";
+#[cfg(windows)]
+const WINDOWS_CLIPBOARD_DESC: &str = "keep leaves the copied transcript on the clipboard after a fallback copy. restore is inert on Windows: no paste or restore is attempted, so the copied transcript stays on the clipboard.";
+#[cfg(windows)]
+const WINDOWS_TONES_DESC: &str = "Play the generated start/stop/error cues through Windows audio output. An unavailable output device is non-fatal.";
+#[cfg(windows)]
+const WINDOWS_PAUSE_MEDIA_DESC: &str = "Best-effort: pause playing Windows media sessions that expose reliable system media controls while a dictation runs, and resume them afterwards when possible. Unsupported or unavailable players are left alone and device volume is never changed. Off disables pausing; a leftover crash ticket is still recovered on start.";
+#[cfg(windows)]
+const WINDOWS_HELD_PLAYERS_DESC: &str = "Media sessions currently held by the pause ticket (identity and mode only; device volume is never exposed). Unsupported or unavailable players are left alone. State updates after a take and after Resume.";
 
 /// The Settings page's sections, in list order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1369,10 +1397,15 @@ impl MainWindow {
                 first = false;
             }};
         }
+        #[cfg(windows)]
+        let start_at_login_desc = WINDOWS_START_AT_LOGIN_DESC;
+        #[cfg(not(windows))]
+        let start_at_login_desc =
+            "Write the FreeDesktop autostart entry (--background). Takes effect live.";
         push!(self.settings_switch_row(
             "start_at_login",
             "Start at login",
-            "Write the FreeDesktop autostart entry (--background). Takes effect live.",
+            start_at_login_desc,
             first,
             cx,
         ));
@@ -1455,6 +1488,10 @@ impl MainWindow {
             cx,
             |this, cx| this.settings_start_verify_save_key(cx),
         );
+        #[cfg(windows)]
+        let key_help = WINDOWS_KEY_HELP;
+        #[cfg(not(windows))]
+        let key_help = "A new key is verified in memory with the free realtime handshake (no audio upload) before it is stored in the private key file. It is never displayed again.";
         let mut key_control = div()
             .flex()
             .flex_col()
@@ -1467,7 +1504,7 @@ impl MainWindow {
                     .whitespace_normal()
                     .text_size(px(theme::font_meta()))
                     .text_color(theme::text_dim())
-                    .child("A new key is verified in memory with the free realtime handshake (no audio upload) before it is stored in the private key file. It is never displayed again."),
+                    .child(key_help),
             )
             .child(
                 div()
@@ -1476,12 +1513,12 @@ impl MainWindow {
                     .items_center()
                     .gap_2()
                     .min_w_0()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(field::text("settings-field-api_key", &key_input, window, cx)),
-                    )
+                    .child(div().flex_1().min_w_0().child(field::text(
+                        "settings-field-api_key",
+                        &key_input,
+                        window,
+                        cx,
+                    )))
                     .child(verify_save),
             );
         if let Some(error) = key_error {
@@ -1666,10 +1703,26 @@ impl MainWindow {
                 first = false;
             }};
         }
+        #[cfg(windows)]
+        let inject_mode_desc = WINDOWS_INJECT_MODE_DESC;
+        #[cfg(not(windows))]
+        let inject_mode_desc = "How text reaches the focused app. Auto inserts live through the token-checked fcitx5 addon and copies when no context is available; live never pastes; deferred inserts once at stop when the target token is still current.";
+        #[cfg(windows)]
+        let live_preedit_desc = WINDOWS_LIVE_PREEDIT_DESC;
+        #[cfg(not(windows))]
+        let live_preedit_desc = "Show the volatile partial transcript as underlined fcitx5 preedit while speaking. Off still commits final segments live.";
+        #[cfg(windows)]
+        let commit_timeout_desc = WINDOWS_COMMIT_TIMEOUT_DESC;
+        #[cfg(not(windows))]
+        let commit_timeout_desc = "100–5000. How long one fcitx5 addon D-Bus call may take before it is reported as commit_failed.";
+        #[cfg(windows)]
+        let clipboard_desc = WINDOWS_CLIPBOARD_DESC;
+        #[cfg(not(windows))]
+        let clipboard_desc = "keep leaves the transcript on the clipboard. restore is inert under the approved T06 Option A clipboard-only route: no paste or restore is attempted.";
         push!(self.settings_segmented_row(
             "inject",
             "Injection mode",
-            "How text reaches the focused app. Auto inserts live through the token-checked fcitx5 addon and copies when no context is available; live never pastes; deferred inserts once at stop when the target token is still current.",
+            inject_mode_desc,
             "settings-inject",
             "segment:inject",
             &[("auto", "Auto"), ("live", "Live"), ("deferred", "Deferred")],
@@ -1679,7 +1732,7 @@ impl MainWindow {
         push!(self.settings_switch_row(
             "live_preedit",
             "Live preedit",
-            "Show the volatile partial transcript as underlined fcitx5 preedit while speaking. Off still commits final segments live.",
+            live_preedit_desc,
             first,
             cx,
         ));
@@ -1693,7 +1746,7 @@ impl MainWindow {
         push!(self.settings_text_row(
             "commit_timeout_ms",
             "Commit timeout (ms)",
-            "100–5000. How long one fcitx5 addon D-Bus call may take before it is reported as commit_failed.",
+            commit_timeout_desc,
             first,
             window,
             cx,
@@ -1712,7 +1765,7 @@ impl MainWindow {
         push!(self.settings_segmented_row(
             "clipboard",
             "Clipboard policy",
-            "keep leaves the transcript on the clipboard. restore is inert under the approved T06 Option A clipboard-only route: no paste or restore is attempted.",
+            clipboard_desc,
             "settings-clipboard",
             "segment:clipboard",
             &[("keep", "Keep"), ("restore", "Restore")],
@@ -1799,20 +1852,21 @@ impl MainWindow {
                 first = false;
             }};
         }
-        push!(self.settings_switch_row(
-            "tones",
-            "Tones",
-            "Play the generated start/stop/error cues. A missing pw-play is non-fatal.",
-            first,
-            cx,
-        ));
-        push!(self.settings_switch_row(
-            "pause_media",
-            "Pause media",
-            "Pause playing MPRIS media while a dictation runs and give it back afterwards; players that cannot pause are muted. Off disables pausing; a leftover crash ticket is still recovered on start.",
-            first,
-            cx,
-        ));
+        #[cfg(windows)]
+        let tones_desc = WINDOWS_TONES_DESC;
+        #[cfg(not(windows))]
+        let tones_desc =
+            "Play the generated start/stop/error cues. A missing pw-play is non-fatal.";
+        #[cfg(windows)]
+        let pause_media_desc = WINDOWS_PAUSE_MEDIA_DESC;
+        #[cfg(not(windows))]
+        let pause_media_desc = "Pause playing MPRIS media while a dictation runs and give it back afterwards; players that cannot pause are muted. Off disables pausing; a leftover crash ticket is still recovered on start.";
+        #[cfg(windows)]
+        let held_players_desc = WINDOWS_HELD_PLAYERS_DESC;
+        #[cfg(not(windows))]
+        let held_players_desc = "Players currently held by the media pause ticket (identity and mode only; device volume is never exposed). State updates after a take and after Resume.";
+        push!(self.settings_switch_row("tones", "Tones", tones_desc, first, cx,));
+        push!(self.settings_switch_row("pause_media", "Pause media", pause_media_desc, first, cx,));
 
         let held = self.host.read(cx).held_players().to_vec();
         let has_held = !held.is_empty();
@@ -1889,7 +1943,7 @@ impl MainWindow {
                     .whitespace_normal()
                     .text_size(px(theme::font_meta()))
                     .text_color(theme::text_dim())
-                    .child("Players currently held by the media pause ticket (identity and mode only; device volume is never exposed). State updates after a take and after Resume."),
+                    .child(held_players_desc),
             )
             .child(list)
             .child(div().flex().child(resume));
@@ -2042,5 +2096,95 @@ impl MainWindow {
     #[doc(hidden)]
     pub fn settings_doctor_report(&self) -> Option<Report> {
         self.settings_ui.doctor.report.clone()
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_injection_labels_are_honest_and_inert_where_required() {
+        assert!(CLIPBOARD_NOTE.contains("Unicode SendInput"));
+        assert!(CLIPBOARD_NOTE.contains("uncommitted remainder"));
+        assert!(CLIPBOARD_NOTE.contains("clipboard once"));
+        assert!(CLIPBOARD_NOTE.contains("never sends a synthetic paste chord"));
+        assert!(CLIPBOARD_NOTE.contains("clipboard = restore"));
+        assert!(CLIPBOARD_NOTE.contains("inert"));
+        assert!(CLIPBOARD_NOTE.contains("never restore or paste"));
+        assert!(PASTE_SETTLE_DESC.contains("Inert on Windows"));
+        assert!(PASTE_SETTLE_DESC.contains("no synthetic paste"));
+        assert!(PASTE_SETTLE_DESC.contains("remainder once"));
+
+        assert!(WINDOWS_INJECT_MODE_DESC.contains("Unicode SendInput"));
+        assert!(WINDOWS_INJECT_MODE_DESC.contains("original target window"));
+        assert!(WINDOWS_INJECT_MODE_DESC.contains("uncommitted remainder once"));
+        assert!(WINDOWS_INJECT_MODE_DESC.contains("no mode pastes or restores"));
+        assert!(WINDOWS_LIVE_PREEDIT_DESC.contains("Unsupported and inert"));
+        assert!(WINDOWS_LIVE_PREEDIT_DESC.contains("overlay only"));
+        assert!(WINDOWS_LIVE_PREEDIT_DESC.contains("never as in-target preedit"));
+        assert!(WINDOWS_LIVE_PREEDIT_DESC.contains("still type live"));
+        assert!(WINDOWS_CLIPBOARD_DESC.contains("restore is inert on Windows"));
+        assert!(WINDOWS_CLIPBOARD_DESC.contains("no paste or restore is attempted"));
+        assert!(WINDOWS_CLIPBOARD_DESC.contains("stays on the clipboard"));
+        assert!(WINDOWS_COMMIT_TIMEOUT_DESC.contains("does not change insertion timing"));
+    }
+
+    #[test]
+    fn windows_settings_copy_has_no_linux_remediation_or_routes() {
+        let copy = [
+            CLIPBOARD_NOTE,
+            PASTE_SETTLE_DESC,
+            WINDOWS_START_AT_LOGIN_DESC,
+            WINDOWS_KEY_HELP,
+            WINDOWS_INJECT_MODE_DESC,
+            WINDOWS_LIVE_PREEDIT_DESC,
+            WINDOWS_COMMIT_TIMEOUT_DESC,
+            WINDOWS_CLIPBOARD_DESC,
+            WINDOWS_TONES_DESC,
+            WINDOWS_PAUSE_MEDIA_DESC,
+            WINDOWS_HELD_PLAYERS_DESC,
+        ]
+        .join("\n")
+        .to_ascii_lowercase();
+        for linux_only in [
+            "fcitx",
+            "hyprland",
+            "hypr",
+            "wayland",
+            "systemd",
+            "d-bus",
+            "dbus",
+            "mpris",
+            "pw-play",
+            "wl-copy",
+            "freedesktop",
+            "xdg",
+            "token-checked",
+            "underlined fcitx",
+        ] {
+            assert!(
+                !copy.contains(linux_only),
+                "Windows settings copy still mentions {linux_only}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_general_and_feedback_copy_matches_the_platform() {
+        assert!(WINDOWS_START_AT_LOGIN_DESC.contains("Windows"));
+        assert!(WINDOWS_START_AT_LOGIN_DESC.contains("--background"));
+        assert!(WINDOWS_START_AT_LOGIN_DESC.contains("current executable"));
+        assert!(WINDOWS_START_AT_LOGIN_DESC.contains("removes the per-user startup entry"));
+        assert!(WINDOWS_KEY_HELP.contains("DPAPI"));
+        assert!(WINDOWS_KEY_HELP.contains("no audio upload"));
+        assert!(WINDOWS_TONES_DESC.contains("Windows audio output"));
+        assert!(WINDOWS_TONES_DESC.contains("non-fatal"));
+        assert!(WINDOWS_PAUSE_MEDIA_DESC.contains("Best-effort"));
+        assert!(
+            WINDOWS_PAUSE_MEDIA_DESC.contains("Unsupported or unavailable players are left alone")
+        );
+        assert!(WINDOWS_PAUSE_MEDIA_DESC.contains("device volume is never changed"));
+        assert!(WINDOWS_HELD_PLAYERS_DESC.contains("device volume is never exposed"));
     }
 }

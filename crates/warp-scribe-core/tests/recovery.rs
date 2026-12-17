@@ -3,6 +3,7 @@
 
 use std::collections::VecDeque;
 use std::fs::{self, FileTimes, OpenOptions};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -168,6 +169,7 @@ fn make_take(dir: &Path, samples: &[i16], modified: SystemTime) -> PathBuf {
     path
 }
 
+#[cfg(unix)]
 fn mode(path: &Path) -> u32 {
     fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
@@ -258,7 +260,20 @@ async fn retry_success_batches_delivers_once_saves_marker_and_deletes_wav() {
         b"",
         "the finished marker must be metadata-only (no transcript text)"
     );
+    #[cfg(unix)]
     assert_eq!(mode(&transcript), 0o600);
+    #[cfg(windows)]
+    {
+        assert!(
+            warp_scribe_core::windows_support::has_owner_only_acl(&transcript, false),
+            "marker ACL: {:?}",
+            warp_scribe_core::windows_support::acl_sddl(&transcript)
+        );
+        assert!(warp_scribe_core::windows_support::has_owner_only_acl(
+            &paths.recordings_dir,
+            true
+        ));
+    }
     assert!(!take.exists(), "a retried success deletes the WAV");
     assert_eq!(paste.calls(), vec!["paste:merhaba dünya"]);
     assert!(!retry_available(&paths.recordings_dir));
@@ -390,6 +405,65 @@ async fn empty_transcript_deletes_the_take_without_pasting_or_a_marker() {
     assert!(!take.with_extension(TRANSCRIPT_EXTENSION).exists());
 }
 
+#[cfg(windows)]
+fn hold_delete_lock(path: &Path) -> fs::File {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    // Share read/write so the retry can still read the WAV, but not DELETE so
+    // the Windows filesystem refuses remove_file while this test handle lives.
+    fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0x1 | 0x2)
+        .open(path)
+        .unwrap()
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn a_locked_empty_take_is_reported_and_stays_retryable() {
+    let (_dir, paths) = setup();
+    let take = make_take(&paths.recordings_dir, &speech(), SystemTime::now());
+    let delete_lock = hold_delete_lock(&take);
+    let provider = FakeProvider::text("   ");
+    let paste = FakePaste::ok();
+    let result = retry_last(&options(&paths), &provider, Some(&key()), &paste).await;
+    assert_eq!(result.action, RetryAction::Failed);
+    assert!(result.failed());
+    assert!(result.transcript.is_none());
+    assert!(take.exists(), "the undeletable audio must not be hidden");
+    assert!(retry_available(&paths.recordings_dir));
+    let message = result.error.as_deref().unwrap();
+    assert!(message.contains("could not be removed"), "{message}");
+    assert!(result.line().contains("could not be removed"));
+    assert!(paste.calls().is_empty());
+    drop(delete_lock);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn delivered_text_with_undeletable_audio_warns_and_is_not_retried_again() {
+    let (_dir, paths) = setup();
+    let take = make_take(&paths.recordings_dir, &speech(), SystemTime::now());
+    let delete_lock = hold_delete_lock(&take);
+    let provider = FakeProvider::text("bir kez");
+    let paste = FakePaste::ok();
+    let result = retry_last(&options(&paths), &provider, Some(&key()), &paste).await;
+    assert_eq!(result.action, RetryAction::Pasted);
+    assert!(!result.failed(), "delivery itself succeeded");
+    assert!(take.exists());
+    assert!(take.with_extension(TRANSCRIPT_EXTENSION).exists());
+    assert!(!retry_available(&paths.recordings_dir));
+    let warning = result.error.as_deref().unwrap();
+    assert!(warning.contains("could not be removed"), "{warning}");
+    let line = result.line();
+    assert!(line.contains("Warning:"), "{line}");
+    assert!(line.contains("could not be removed"), "{line}");
+    assert!(
+        !line.contains("bir kez"),
+        "the transcript is never in the note"
+    );
+    drop(delete_lock);
+}
+
 #[tokio::test]
 async fn paste_failure_falls_back_to_one_clipboard_copy() {
     let (_dir, paths) = setup();
@@ -440,7 +514,14 @@ async fn failed_insertion_keeps_wav_and_marker_and_never_pastes_twice() {
         "the marker must not store the transcript when insertion fails"
     );
     assert!(take.exists(), "both delivery paths failed, so keep the WAV");
+    #[cfg(unix)]
     assert_eq!(mode(&transcript), 0o600);
+    #[cfg(windows)]
+    assert!(
+        warp_scribe_core::windows_support::has_owner_only_acl(&transcript, false),
+        "marker ACL: {:?}",
+        warp_scribe_core::windows_support::acl_sddl(&transcript)
+    );
     assert_eq!(
         paste.calls(),
         vec![format!("paste:{SENTINEL}"), format!("copy:{SENTINEL}")]

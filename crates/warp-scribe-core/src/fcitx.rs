@@ -139,29 +139,210 @@ impl<T: AddonClient + ?Sized> AddonClient for std::sync::Arc<T> {
     }
 }
 
-#[zbus::proxy(
-    interface = "io.github.enginkirmaci.WarpScribe1",
-    default_service = "org.fcitx.Fcitx5",
-    default_path = "/warp_scribe"
-)]
-trait WarpScribe {
-    #[zbus(name = "GetFocusToken")]
-    fn get_focus_token(&self) -> zbus::Result<String>;
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::*;
 
-    #[zbus(name = "SetPreeditFor")]
-    fn set_preedit_for(&self, token: &str, text: &str) -> zbus::Result<bool>;
+    #[zbus::proxy(
+        interface = "io.github.enginkirmaci.WarpScribe1",
+        default_service = "org.fcitx.Fcitx5",
+        default_path = "/warp_scribe"
+    )]
+    trait WarpScribe {
+        #[zbus(name = "GetFocusToken")]
+        fn get_focus_token(&self) -> zbus::Result<String>;
 
-    #[zbus(name = "CommitStringFor")]
-    fn commit_string_for(&self, token: &str, text: &str) -> zbus::Result<bool>;
+        #[zbus(name = "SetPreeditFor")]
+        fn set_preedit_for(&self, token: &str, text: &str) -> zbus::Result<bool>;
+
+        #[zbus(name = "CommitStringFor")]
+        fn commit_string_for(&self, token: &str, text: &str) -> zbus::Result<bool>;
+    }
+
+    /// The production zbus client for Warp Scribe's addon.
+    #[derive(Clone)]
+    pub struct ZbusAddonClient {
+        connection: zbus::Connection,
+        timeout: Duration,
+    }
+
+    impl std::fmt::Debug for ZbusAddonClient {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter
+                .debug_struct("ZbusAddonClient")
+                .field("timeout", &self.timeout)
+                .finish_non_exhaustive()
+        }
+    }
+
+    impl ZbusAddonClient {
+        /// Open the user's session bus. A failed connection is `FcitxDown`; a
+        /// connect that exceeds `timeout` is `Timeout`.
+        pub async fn connect(timeout: Duration) -> Result<Self, AddonError> {
+            let connection = tokio::time::timeout(timeout, zbus::Connection::session())
+                .await
+                .map_err(|_| AddonError::Timeout(timeout))?
+                .map_err(|error| AddonError::FcitxDown(error.to_string()))?;
+            Ok(Self {
+                connection,
+                timeout,
+            })
+        }
+
+        /// Build a client over an already-open connection. Tests use this with a
+        /// peer-to-peer fake service; production uses [`ZbusAddonClient::connect`].
+        pub fn with_connection(connection: zbus::Connection, timeout: Duration) -> Self {
+            Self {
+                connection,
+                timeout,
+            }
+        }
+
+        pub fn timeout(&self) -> Duration {
+            self.timeout
+        }
+
+        async fn proxy(&self) -> Result<WarpScribeProxy<'_>, AddonError> {
+            tokio::time::timeout(self.timeout, WarpScribeProxy::new(&self.connection))
+                .await
+                .map_err(|_| AddonError::Timeout(self.timeout))?
+                .map_err(|error| map_call_error(error, self.timeout))
+        }
+
+        async fn call<T>(
+            &self,
+            future: impl Future<Output = zbus::Result<T>>,
+        ) -> Result<T, AddonError> {
+            tokio::time::timeout(self.timeout, future)
+                .await
+                .map_err(|_| AddonError::Timeout(self.timeout))?
+                .map_err(|error| map_call_error(error, self.timeout))
+        }
+
+        /// Raw `GetFocusToken`; an empty string means there is no focused input
+        /// context (still a healthy addon).
+        pub async fn focus_token(&self) -> Result<String, AddonError> {
+            let proxy = self.proxy().await?;
+            self.call(proxy.get_focus_token()).await
+        }
+
+        /// `GetFocusToken` where an empty token is [`AddonError::FocusLost`].
+        pub async fn checked_focus_token(&self) -> Result<String, AddonError> {
+            let token = self.focus_token().await?;
+            if token.is_empty() {
+                Err(AddonError::FocusLost)
+            } else {
+                Ok(token)
+            }
+        }
+
+        /// Token-checked preedit. A `false` reply is [`AddonError::FocusLost`].
+        pub async fn set_preedit_for(&self, token: &str, text: &str) -> Result<(), AddonError> {
+            let proxy = self.proxy().await?;
+            if self.call(proxy.set_preedit_for(token, text)).await? {
+                Ok(())
+            } else {
+                Err(AddonError::FocusLost)
+            }
+        }
+
+        /// Token-checked commit. A `false` reply is [`AddonError::FocusLost`].
+        pub async fn commit_string_for(&self, token: &str, text: &str) -> Result<(), AddonError> {
+            let proxy = self.proxy().await?;
+            if self.call(proxy.commit_string_for(token, text)).await? {
+                Ok(())
+            } else {
+                Err(AddonError::FocusLost)
+            }
+        }
+
+        /// Verify the addon is loaded without requiring a focused context:
+        /// `FocusLost` from an empty token is a healthy addon, not a missing one.
+        pub async fn probe(&self) -> Result<(), AddonError> {
+            self.focus_token().await.map(|_| ())
+        }
+    }
+
+    impl AddonClient for ZbusAddonClient {
+        fn focus_token(&self) -> AddonFuture<'_, Result<String, AddonError>> {
+            Box::pin(async move { ZbusAddonClient::focus_token(self).await })
+        }
+
+        fn checked_focus_token(&self) -> AddonFuture<'_, Result<String, AddonError>> {
+            Box::pin(async move { ZbusAddonClient::checked_focus_token(self).await })
+        }
+
+        fn set_preedit_for<'a>(
+            &'a self,
+            token: &'a str,
+            text: &'a str,
+        ) -> AddonFuture<'a, Result<(), AddonError>> {
+            Box::pin(async move { ZbusAddonClient::set_preedit_for(self, token, text).await })
+        }
+
+        fn commit_string_for<'a>(
+            &'a self,
+            token: &'a str,
+            text: &'a str,
+        ) -> AddonFuture<'a, Result<(), AddonError>> {
+            Box::pin(async move { ZbusAddonClient::commit_string_for(self, token, text).await })
+        }
+
+        fn probe(&self) -> AddonFuture<'_, Result<(), AddonError>> {
+            Box::pin(async move { ZbusAddonClient::probe(self).await })
+        }
+    }
+
+    /// Turn a D-Bus error into the named status the router and `doctor` use.
+    ///
+    /// fcitx5 being absent and the addon not being loaded produce different
+    /// D-Bus errors; collapsing both into "failed" would make `doctor` guess.
+    fn map_call_error(error: zbus::Error, timeout: Duration) -> AddonError {
+        if let zbus::Error::MethodError(name, _, _) = &error {
+            match name.as_str() {
+                "org.freedesktop.DBus.Error.UnknownObject"
+                | "org.freedesktop.DBus.Error.UnknownInterface"
+                | "org.freedesktop.DBus.Error.UnknownMethod" => {
+                    return AddonError::AddonMissing(error.to_string());
+                }
+                "org.freedesktop.DBus.Error.ServiceUnknown"
+                | "org.freedesktop.DBus.Error.NameHasNoOwner"
+                | "org.freedesktop.DBus.Error.Disconnected"
+                | "org.freedesktop.DBus.Error.NoServer" => {
+                    return AddonError::FcitxDown(error.to_string());
+                }
+                "org.freedesktop.DBus.Error.NoReply" | "org.freedesktop.DBus.Error.Timeout" => {
+                    return AddonError::Timeout(timeout);
+                }
+                _ => {}
+            }
+        }
+
+        if matches!(
+            &error,
+            zbus::Error::InputOutput(_) | zbus::Error::Handshake(_) | zbus::Error::Address(_)
+        ) {
+            AddonError::FcitxDown(error.to_string())
+        } else {
+            AddonError::Failed(error.to_string())
+        }
+    }
 }
 
-/// The production zbus client for Warp Scribe's addon.
+#[cfg(target_os = "linux")]
+pub use linux::ZbusAddonClient;
+
+/// On non-Linux platforms the Linux fcitx5 addon client does not exist.
+/// Keeping a failing capability shim means shared diagnostics can still name
+/// the unsupported route without compiling D-Bus or pulling Unix libraries
+/// into the Windows build.
+#[cfg(not(target_os = "linux"))]
 #[derive(Clone)]
 pub struct ZbusAddonClient {
-    connection: zbus::Connection,
     timeout: Duration,
 }
 
+#[cfg(not(target_os = "linux"))]
 impl std::fmt::Debug for ZbusAddonClient {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -171,156 +352,43 @@ impl std::fmt::Debug for ZbusAddonClient {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 impl ZbusAddonClient {
-    /// Open the user's session bus. A failed connection is `FcitxDown`; a
-    /// connect that exceeds `timeout` is `Timeout`.
     pub async fn connect(timeout: Duration) -> Result<Self, AddonError> {
-        let connection = tokio::time::timeout(timeout, zbus::Connection::session())
-            .await
-            .map_err(|_| AddonError::Timeout(timeout))?
-            .map_err(|error| AddonError::FcitxDown(error.to_string()))?;
-        Ok(Self {
-            connection,
-            timeout,
-        })
-    }
-
-    /// Build a client over an already-open connection. Tests use this with a
-    /// peer-to-peer fake service; production uses [`ZbusAddonClient::connect`].
-    pub fn with_connection(connection: zbus::Connection, timeout: Duration) -> Self {
-        Self {
-            connection,
-            timeout,
-        }
+        Err(AddonError::FcitxDown(format!(
+            "the fcitx5 addon is Linux-only (timeout {timeout:?})"
+        )))
     }
 
     pub fn timeout(&self) -> Duration {
         self.timeout
     }
-
-    async fn proxy(&self) -> Result<WarpScribeProxy<'_>, AddonError> {
-        tokio::time::timeout(self.timeout, WarpScribeProxy::new(&self.connection))
-            .await
-            .map_err(|_| AddonError::Timeout(self.timeout))?
-            .map_err(|error| map_call_error(error, self.timeout))
-    }
-
-    async fn call<T>(
-        &self,
-        future: impl Future<Output = zbus::Result<T>>,
-    ) -> Result<T, AddonError> {
-        tokio::time::timeout(self.timeout, future)
-            .await
-            .map_err(|_| AddonError::Timeout(self.timeout))?
-            .map_err(|error| map_call_error(error, self.timeout))
-    }
-
-    /// Raw `GetFocusToken`; an empty string means there is no focused input
-    /// context (still a healthy addon).
-    pub async fn focus_token(&self) -> Result<String, AddonError> {
-        let proxy = self.proxy().await?;
-        self.call(proxy.get_focus_token()).await
-    }
-
-    /// `GetFocusToken` where an empty token is [`AddonError::FocusLost`].
-    pub async fn checked_focus_token(&self) -> Result<String, AddonError> {
-        let token = self.focus_token().await?;
-        if token.is_empty() {
-            Err(AddonError::FocusLost)
-        } else {
-            Ok(token)
-        }
-    }
-
-    /// Token-checked preedit. A `false` reply is [`AddonError::FocusLost`].
-    pub async fn set_preedit_for(&self, token: &str, text: &str) -> Result<(), AddonError> {
-        let proxy = self.proxy().await?;
-        if self.call(proxy.set_preedit_for(token, text)).await? {
-            Ok(())
-        } else {
-            Err(AddonError::FocusLost)
-        }
-    }
-
-    /// Token-checked commit. A `false` reply is [`AddonError::FocusLost`].
-    pub async fn commit_string_for(&self, token: &str, text: &str) -> Result<(), AddonError> {
-        let proxy = self.proxy().await?;
-        if self.call(proxy.commit_string_for(token, text)).await? {
-            Ok(())
-        } else {
-            Err(AddonError::FocusLost)
-        }
-    }
-
-    /// Verify the addon is loaded without requiring a focused context:
-    /// `FocusLost` from an empty token is a healthy addon, not a missing one.
-    pub async fn probe(&self) -> Result<(), AddonError> {
-        self.focus_token().await.map(|_| ())
-    }
 }
 
+#[cfg(not(target_os = "linux"))]
 impl AddonClient for ZbusAddonClient {
     fn focus_token(&self) -> AddonFuture<'_, Result<String, AddonError>> {
-        Box::pin(async move { ZbusAddonClient::focus_token(self).await })
-    }
-
-    fn checked_focus_token(&self) -> AddonFuture<'_, Result<String, AddonError>> {
-        Box::pin(async move { ZbusAddonClient::checked_focus_token(self).await })
+        Box::pin(async { Err(AddonError::FcitxDown("Linux-only fcitx5 addon".to_string())) })
     }
 
     fn set_preedit_for<'a>(
         &'a self,
-        token: &'a str,
-        text: &'a str,
+        _token: &'a str,
+        _text: &'a str,
     ) -> AddonFuture<'a, Result<(), AddonError>> {
-        Box::pin(async move { ZbusAddonClient::set_preedit_for(self, token, text).await })
+        Box::pin(async { Err(AddonError::FcitxDown("Linux-only fcitx5 addon".to_string())) })
     }
 
     fn commit_string_for<'a>(
         &'a self,
-        token: &'a str,
-        text: &'a str,
+        _token: &'a str,
+        _text: &'a str,
     ) -> AddonFuture<'a, Result<(), AddonError>> {
-        Box::pin(async move { ZbusAddonClient::commit_string_for(self, token, text).await })
+        Box::pin(async { Err(AddonError::FcitxDown("Linux-only fcitx5 addon".to_string())) })
     }
 
     fn probe(&self) -> AddonFuture<'_, Result<(), AddonError>> {
-        Box::pin(async move { ZbusAddonClient::probe(self).await })
-    }
-}
-
-/// Turn a D-Bus error into the named status the router and `doctor` use.
-///
-/// fcitx5 being absent and the addon not being loaded produce different
-/// D-Bus errors; collapsing both into "failed" would make `doctor` guess.
-fn map_call_error(error: zbus::Error, timeout: Duration) -> AddonError {
-    if let zbus::Error::MethodError(name, _, _) = &error {
-        match name.as_str() {
-            "org.freedesktop.DBus.Error.UnknownObject"
-            | "org.freedesktop.DBus.Error.UnknownInterface"
-            | "org.freedesktop.DBus.Error.UnknownMethod" => {
-                return AddonError::AddonMissing(error.to_string());
-            }
-            "org.freedesktop.DBus.Error.ServiceUnknown"
-            | "org.freedesktop.DBus.Error.NameHasNoOwner"
-            | "org.freedesktop.DBus.Error.Disconnected"
-            | "org.freedesktop.DBus.Error.NoServer" => {
-                return AddonError::FcitxDown(error.to_string());
-            }
-            "org.freedesktop.DBus.Error.NoReply" | "org.freedesktop.DBus.Error.Timeout" => {
-                return AddonError::Timeout(timeout);
-            }
-            _ => {}
-        }
-    }
-
-    if matches!(
-        &error,
-        zbus::Error::InputOutput(_) | zbus::Error::Handshake(_) | zbus::Error::Address(_)
-    ) {
-        AddonError::FcitxDown(error.to_string())
-    } else {
-        AddonError::Failed(error.to_string())
+        Box::pin(async { Err(AddonError::FcitxDown("Linux-only fcitx5 addon".to_string())) })
     }
 }
 

@@ -521,7 +521,7 @@ fn history_remove_deletes_one_entry_and_reports_missing_ids() {
 
     // The newest entry (the UI's default id) is removable too.
     assert!(history.remove("c").unwrap());
-    assert!(history.remove("c").unwrap() == false);
+    assert!(!history.remove("c").unwrap());
     let (reloaded, _) = History::open(&path);
     assert_eq!(reloaded.len(), 1);
     assert_eq!(reloaded.entries()[0].id, "a");

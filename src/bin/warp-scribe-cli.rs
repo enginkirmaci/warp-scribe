@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io;
 use std::process::ExitCode;
+#[cfg(not(windows))]
 use std::time::Duration;
 
 use warp_scribe_core::addon_install::{
@@ -24,14 +25,21 @@ use warp_scribe_core::addon_install::{
 use warp_scribe_core::doctor::{self, VerifyKeyOutcome};
 use warp_scribe_core::door::{Command, DoorClient, DoorError, StatusSnapshot};
 use warp_scribe_core::history::{self, History};
+#[cfg(windows)]
+use warp_scribe_core::inject::PasteSink as _;
+#[cfg(not(windows))]
 use warp_scribe_core::inject::WaylandClipboard;
 use warp_scribe_core::key;
 use warp_scribe_core::media::{self, Hold, TICKET_VERSION, Ticket};
 use warp_scribe_core::paths::{Env, Paths};
 use warp_scribe_core::provider;
-use warp_scribe_core::settings::{self, ClipboardMode, Settings, SettingsSnapshot};
+#[cfg(not(windows))]
+use warp_scribe_core::settings::ClipboardMode;
+use warp_scribe_core::settings::{self, Settings, SettingsSnapshot};
 use warp_scribe_core::transcribe;
 use warp_scribe_core::usage;
+#[cfg(windows)]
+use warp_scribe_core::windows_input::WindowsClipboard;
 
 const PROGRAM: &str = "warp-scribe-cli";
 
@@ -63,7 +71,7 @@ Commands:
   copy-last [--id <entry>] copy the newest (or selected) history text to the clipboard
   paste-last [--id <entry>]
                            app-required: re-paste one history entry once; falls back to copy
-  media [status] [--json]  show the players held by the MPRIS ticket (read-only)
+  media [status] [--json]  show the players held by the media pause ticket (read-only)
   media resume             give held players back; works with the app stopped
   transcribe --file <wav> [--mode batch|realtime] [--json] [--events] [--pace realtime|none]
                            transcribe a WAV through Scribe (standalone)
@@ -79,7 +87,8 @@ tray app owns the core, and `quit` asks it to exit gracefully. `status --json`
 prints the door's status snapshot as one JSON object; the human form names the
 live capability/fallback state and any held players.
 
-Addon commands write only user-owned files (under ~/.warp, ~/.local/share and
+Addon commands are Linux-only (Windows returns a clear unsupported result).
+They write only user-owned files (under ~/.warp, ~/.local/share and
 ~/.config or their XDG overrides); they never write system directories, never
 restart fcitx5, and print every file action plus manual fallback/restart steps.
 `doctor` is read-only and never starts the app; `verify-key` and
@@ -137,6 +146,7 @@ Usage: warp-scribe-cli usage [--json]
 Dictation totals this month (UTC) and all time, measured from the local
 history file. No network call and no key.";
 
+#[cfg(not(windows))]
 const COPY_LAST_USAGE: &str = "\
 Usage: warp-scribe-cli copy-last [--id <entry>]
 
@@ -144,6 +154,15 @@ Copy the newest history entry, or the selected `--id` entry from
 `warp-scribe-cli history --json`, to the Wayland clipboard with `wl-copy`.
 Standalone: the app does not need to be running.";
 
+#[cfg(windows)]
+const COPY_LAST_USAGE: &str = "\
+Usage: warp-scribe-cli copy-last [--id <entry>]
+
+Copy the newest history entry, or the selected `--id` entry from
+`warp-scribe-cli history --json`, to the Windows clipboard as Unicode text
+(CF_UNICODETEXT only). Standalone: the app does not need to be running.";
+
+#[cfg(not(windows))]
 const PASTE_LAST_USAGE: &str = "\
 Usage: warp-scribe-cli paste-last [--id <entry>]
 
@@ -155,6 +174,20 @@ text to the clipboard with a clear message. It never prints the transcript.
 Missing/empty --id is a usage error (exit 2); no entry, an empty entry, a busy
 take or a failed paste reports a clear error and exits 1.";
 
+#[cfg(windows)]
+const PASTE_LAST_USAGE: &str = "\
+Usage: warp-scribe-cli paste-last [--id <entry>]
+
+Re-paste the newest history entry, or the selected id from
+`warp-scribe-cli history --json`, through the running Warp Scribe
+(app-required; this command never launches it). The app re-verifies the
+external foreground target and inserts once with guarded Unicode SendInput;
+elevated/UIPI/secure-desktop or own windows are refused, and a refusal copies
+the text to the clipboard once with a clear message. It never prints the
+transcript. Missing/empty --id is a usage error (exit 2); no entry, an empty
+entry, a busy take or a failed paste reports a clear error and exits 1.";
+
+#[cfg(not(windows))]
 const MEDIA_USAGE: &str = "\
 Usage: warp-scribe-cli media [status] [--json]
        warp-scribe-cli media resume
@@ -163,6 +196,19 @@ Usage: warp-scribe-cli media [status] [--json]
           read-only (missing or unreadable ticket is an empty success)
   resume  give the held players back and retire the ticket; works with the
           app stopped (the app also recovers crash tickets at start)";
+
+#[cfg(windows)]
+const MEDIA_USAGE: &str = "\
+Usage: warp-scribe-cli media [status] [--json]
+       warp-scribe-cli media resume
+
+  status  show the players still recorded in the passive media pause ticket,
+          read-only (missing or unreadable ticket is an empty success)
+  resume  give the recorded players back and retire the ticket; works with
+          the app stopped (the app also recovers crash tickets at start)
+
+Windows pauses/resumes only players that expose reliable SMTC controls; it
+never changes device volume. The ticket is shared with the Windows backend.";
 
 const SETTINGS_USAGE: &str = "\
 Usage: warp-scribe-cli settings [--json]
@@ -260,6 +306,7 @@ fn usage_error(message: Option<&str>) -> ExitCode {
     ExitCode::from(2)
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn addon_usage_error(message: Option<&str>) -> ExitCode {
     if let Some(message) = message {
         eprintln!("{PROGRAM}: {message}");
@@ -760,8 +807,17 @@ fn copy_last_command(rest: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let clipboard = WaylandClipboard::new(ClipboardMode::Keep, Duration::ZERO);
-    match runtime.block_on(clipboard.copy_text(&entry.text)) {
+    #[cfg(windows)]
+    let copied = {
+        let clipboard = WindowsClipboard::system();
+        runtime.block_on(clipboard.copy(&entry.text))
+    };
+    #[cfg(not(windows))]
+    let copied = {
+        let clipboard = WaylandClipboard::new(ClipboardMode::Keep, Duration::ZERO);
+        runtime.block_on(clipboard.copy_text(&entry.text))
+    };
+    match copied {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{PROGRAM}: {error}");
@@ -1356,6 +1412,39 @@ fn render_status(status: &StatusSnapshot, json: bool) -> Result<String, String> 
 }
 
 fn addon_command(rest: &[String]) -> ExitCode {
+    #[cfg(windows)]
+    {
+        addon_unsupported_on_windows(rest)
+    }
+    #[cfg(not(windows))]
+    {
+        addon_command_unix(rest)
+    }
+}
+
+#[cfg(windows)]
+fn addon_unsupported_on_windows(rest: &[String]) -> ExitCode {
+    const MESSAGE: &str = "the fcitx5 addon commands are Linux-only; Windows uses the built-in Right Alt input engine";
+    if rest
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "--help" | "-h" | "help"))
+    {
+        println!("{ADDON_USAGE}\nWindows: no addon is installed; {MESSAGE}.");
+        return ExitCode::SUCCESS;
+    }
+    if rest.iter().any(|arg| arg == "--json") {
+        println!(
+            "{}",
+            serde_json::json!({"ok": false, "supported": false, "error": MESSAGE})
+        );
+    } else {
+        eprintln!("{PROGRAM}: {MESSAGE}");
+    }
+    ExitCode::FAILURE
+}
+
+#[cfg(not(windows))]
+fn addon_command_unix(rest: &[String]) -> ExitCode {
     let Some(subcommand) = rest.first() else {
         return addon_usage_error(None);
     };
@@ -1383,11 +1472,13 @@ fn addon_command(rest: &[String]) -> ExitCode {
 }
 
 #[derive(Debug, Default, Clone, Copy)]
+#[cfg_attr(windows, allow(dead_code))]
 struct AddonFlags {
     json: bool,
     dry_run: bool,
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn parse_addon_flags(args: &[String], allow_dry_run: bool) -> Result<AddonFlags, String> {
     let mut flags = AddonFlags::default();
     for arg in args {
@@ -1400,6 +1491,7 @@ fn parse_addon_flags(args: &[String], allow_dry_run: bool) -> Result<AddonFlags,
     Ok(flags)
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn addon_status(env: &Env, flags: AddonFlags) -> ExitCode {
     match addon_install::status(env) {
         Ok(report) => print_addon_result(&report, flags.json),
@@ -1407,6 +1499,7 @@ fn addon_status(env: &Env, flags: AddonFlags) -> ExitCode {
     }
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn addon_install(env: &Env, flags: AddonFlags) -> ExitCode {
     if flags.dry_run {
         return match addon_install::plan(env) {
@@ -1420,6 +1513,7 @@ fn addon_install(env: &Env, flags: AddonFlags) -> ExitCode {
     }
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn addon_uninstall(env: &Env, flags: AddonFlags) -> ExitCode {
     match addon_install::uninstall(env) {
         Ok(outcome) => print_addon_result(&outcome, flags.json),
@@ -1427,6 +1521,7 @@ fn addon_uninstall(env: &Env, flags: AddonFlags) -> ExitCode {
     }
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn addon_error(error: &AddonInstallError) -> ExitCode {
     eprintln!("{PROGRAM}: {error}");
     ExitCode::FAILURE
@@ -1434,6 +1529,7 @@ fn addon_error(error: &AddonInstallError) -> ExitCode {
 
 /// Print a human report or its exact serde JSON form. All addon reports are
 /// serializable and contain only paths/state, never key or transcript data.
+#[cfg_attr(windows, allow(dead_code))]
 fn print_addon_result<T: serde::Serialize + HumanReport>(value: &T, json: bool) -> ExitCode {
     if json {
         match serde_json::to_string(value) {
@@ -1452,6 +1548,7 @@ fn print_addon_result<T: serde::Serialize + HumanReport>(value: &T, json: bool) 
     }
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 trait HumanReport {
     fn human_report(&self) -> String;
 }
@@ -1588,10 +1685,12 @@ impl HumanReport for UninstallOutcome {
     }
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn yes_no_path(present: bool) -> &'static str {
     if present { "installed" } else { "missing" }
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn render_route(route: &LoaderRoute) -> String {
     match route {
         LoaderRoute::SystemdUser { unit, pid, .. } => {
@@ -1601,6 +1700,7 @@ fn render_route(route: &LoaderRoute) -> String {
     }
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn render_daemon_reload(reloaded: bool, error: Option<&str>) -> String {
     if let Some(error) = error {
         format!("failed ({error})")
@@ -1611,6 +1711,7 @@ fn render_daemon_reload(reloaded: bool, error: Option<&str>) -> String {
     }
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn action_kind(kind: FileActionKind) -> &'static str {
     match kind {
         FileActionKind::Create => "create",
@@ -1621,6 +1722,7 @@ fn action_kind(kind: FileActionKind) -> &'static str {
     }
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn render_action(action: &FileAction) -> String {
     format!(
         "  {:<9} {} — {}",

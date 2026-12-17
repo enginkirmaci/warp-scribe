@@ -217,15 +217,20 @@ async fn a_playing_player_is_paused_and_ticketed() {
     assert_eq!(ticket.players[0].title.as_deref(), Some("Nightcall"));
     assert_eq!(ticket.players[0].hold, Hold::Paused);
     assert_eq!(media.ticket_path(), paths.media_pause_file.as_path());
-    use std::os::unix::fs::PermissionsExt;
-    assert_eq!(
-        std::fs::metadata(media.ticket_path())
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o600
-    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(media.ticket_path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+    #[cfg(windows)]
+    assert!(std::fs::metadata(media.ticket_path()).unwrap().is_file());
 }
 
 #[tokio::test]

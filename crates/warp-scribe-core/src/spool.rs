@@ -181,14 +181,22 @@ impl Drop for Spool {
 }
 
 fn create_private_dir(dir: &Path) -> Result<(), SpoolError> {
-    fs::create_dir_all(dir).map_err(|error| SpoolError::Directory(error.to_string()))?;
-    #[cfg(unix)]
+    #[cfg(windows)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
-            .map_err(|error| SpoolError::Directory(error.to_string()))?;
+        crate::paths::ensure_private_dir(dir)
+            .map_err(|error| SpoolError::Directory(error.to_string()))
     }
-    Ok(())
+    #[cfg(not(windows))]
+    {
+        fs::create_dir_all(dir).map_err(|error| SpoolError::Directory(error.to_string()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+                .map_err(|error| SpoolError::Directory(error.to_string()))?;
+        }
+        Ok(())
+    }
 }
 
 fn open_private(path: &Path) -> Result<File, SpoolError> {
@@ -199,9 +207,16 @@ fn open_private(path: &Path) -> Result<File, SpoolError> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    options
+    let file = options
         .open(path)
-        .map_err(|error| SpoolError::Create(error.to_string()))
+        .map_err(|error| SpoolError::Create(error.to_string()))?;
+    #[cfg(windows)]
+    if let Err(error) = crate::windows_support::apply_owner_only_acl(path, false) {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(SpoolError::Create(error.to_string()));
+    }
+    Ok(file)
 }
 
 fn unique_path(dir: &Path) -> PathBuf {
@@ -405,5 +420,29 @@ mod tests {
         assert!(spool_finalised(&path));
         let bytes = fs::read(&path).unwrap();
         assert_eq!(&bytes[44..], &[7, 0, 8, 0]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_spool_directory_and_wav_receive_owner_only_acls() {
+        use crate::windows_support::{acl_sddl, has_owner_only_acl};
+        let dir = tempfile::tempdir().unwrap();
+        let recordings = dir.path().join("recordings");
+        let mut spool = Spool::create(&recordings).unwrap();
+        spool.write(&[1, 2]).unwrap();
+        let path = spool.path().to_path_buf();
+        assert!(
+            has_owner_only_acl(&recordings, true),
+            "spool dir ACL: {:?}",
+            acl_sddl(&recordings)
+        );
+        assert!(
+            has_owner_only_acl(&path, false),
+            "spool file ACL: {:?}",
+            acl_sddl(&path)
+        );
+        let finished = spool.finish().unwrap();
+        assert_eq!(finished, path);
+        assert!(has_owner_only_acl(&finished, false));
     }
 }

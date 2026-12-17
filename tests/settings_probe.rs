@@ -7,9 +7,9 @@ mod panel_support;
 use std::sync::Arc;
 
 use panel_support::{
-    FakeCore, FakeServices, ProbeOptions, bounds_inside_viewport, click, field_focus,
-    focus_and_type, get_field_value, main_window, open_panel_window, pump, pump_until, redraw,
-    root_entity, scratch_environment, scratch_environment_with, seed_history, snapshot_of,
+    FakeCore, FakeServices, ProbeOptions, assert_stored_key, bounds_inside_viewport, click,
+    field_focus, focus_and_type, get_field_value, main_window, open_panel_window, pump, pump_until,
+    redraw, root_entity, scratch_environment, scratch_environment_with, seed_history, snapshot_of,
     start_probe, visual,
 };
 use warp_scribe::host::MainSection;
@@ -97,7 +97,18 @@ fn settings_general_switches_and_shared_controls_apply_live(cx: &mut gpui::TestA
         .paths
         .home
         .join(".config/autostart/warp-scribe.desktop");
+    // Linux headless probes keep their XDG autostart entry under the injected
+    // scratch root. Windows autostart is the per-user registry Run value and
+    // the test host never opts into the real registry (the shipped GUI does in
+    // main), so a headless Windows probe writes neither a Run value nor an XDG
+    // file. The switch itself and the live settings cache are exercised below.
+    #[cfg(not(windows))]
     assert!(entry.is_file(), "default start_at_login writes the entry");
+    #[cfg(windows)]
+    assert!(
+        !entry.exists(),
+        "headless Windows probe must not write an XDG autostart entry"
+    );
     click(view, "switch-Start at login");
     assert_eq!(
         probe.core.settings_changes().last().cloned(),
@@ -116,7 +127,7 @@ fn settings_general_switches_and_shared_controls_apply_live(cx: &mut gpui::TestA
     redraw(view);
     assert!(
         !entry.exists(),
-        "accepted start_at_login=false removes the entry"
+        "accepted start_at_login=false leaves no autostart entry behind"
     );
     view.update(|_, cx| {
         assert!(
@@ -380,9 +391,12 @@ fn settings_key_flow_verifies_in_memory_before_storing_and_never_reveals(
         probe.services.verify_calls(),
         vec![Some(FAKE_GOOD_KEY.to_string())]
     );
-    assert_eq!(
-        std::fs::read_to_string(&environment.paths.key_file).unwrap(),
-        format!("{FAKE_GOOD_KEY}\n")
+    // Unix stores private plaintext; Windows stores a DPAPI current-user blob
+    // (never the plaintext) that must decrypt through key::load.
+    assert_stored_key(
+        &environment.paths,
+        FAKE_GOOD_KEY,
+        "the verified settings key is stored",
     );
     #[cfg(unix)]
     {
@@ -435,10 +449,10 @@ fn settings_key_flow_verifies_in_memory_before_storing_and_never_reveals(
         view.read(|cx| root.read(cx).settings_key_state().3.is_some())
     });
     redraw(view);
-    assert_eq!(
-        std::fs::read_to_string(&environment.paths.key_file).unwrap(),
-        format!("{FAKE_GOOD_KEY}\n"),
-        "a refused key is never stored"
+    assert_stored_key(
+        &environment.paths,
+        FAKE_GOOD_KEY,
+        "a refused key is never stored",
     );
     let (present, _source, notice, error, busy) =
         view.read(|cx| root.read(cx).settings_key_state());
@@ -861,13 +875,40 @@ fn settings_injection_pane_fields_inert_note_validation_and_mid_take_refusal(
             && view.debug_bounds("settings-row-clipboard").is_some()
             && view.debug_bounds("settings-row-paste_settle_ms").is_some()
     );
-    assert!(CLIPBOARD_NOTE.contains("T06 Option A"));
-    assert!(CLIPBOARD_NOTE.contains("clipboard-only"));
-    assert!(CLIPBOARD_NOTE.contains("guarded-paste-only"));
-    assert!(CLIPBOARD_NOTE.contains("inert"));
-    assert!(PASTE_SETTLE_DESC.contains("Guarded-paste-only"));
-    assert!(PASTE_SETTLE_DESC.contains("inert"));
-    assert!(PASTE_SETTLE_DESC.contains("not used"));
+    // The copy is platform-specific and has to stay honest about the route the
+    // production native/Wayland backend actually implements.
+    #[cfg(not(windows))]
+    {
+        assert!(CLIPBOARD_NOTE.contains("T06 Option A"));
+        assert!(CLIPBOARD_NOTE.contains("clipboard-only"));
+        assert!(CLIPBOARD_NOTE.contains("guarded-paste-only"));
+        assert!(CLIPBOARD_NOTE.contains("inert"));
+        assert!(PASTE_SETTLE_DESC.contains("Guarded-paste-only"));
+        assert!(PASTE_SETTLE_DESC.contains("inert"));
+        assert!(PASTE_SETTLE_DESC.contains("not used"));
+    }
+    #[cfg(windows)]
+    {
+        assert!(CLIPBOARD_NOTE.contains("Unicode SendInput"));
+        assert!(CLIPBOARD_NOTE.contains("uncommitted remainder"));
+        assert!(CLIPBOARD_NOTE.contains("clipboard once"));
+        assert!(CLIPBOARD_NOTE.contains("never sends a synthetic paste chord"));
+        assert!(CLIPBOARD_NOTE.contains("inert"));
+        assert!(CLIPBOARD_NOTE.contains("never restore or paste"));
+        assert!(PASTE_SETTLE_DESC.contains("Inert on Windows"));
+        assert!(PASTE_SETTLE_DESC.contains("no synthetic paste"));
+        assert!(PASTE_SETTLE_DESC.contains("remainder once"));
+        for linux_only in ["T06 Option A", "clipboard-only", "Wayland", "wl-copy"] {
+            assert!(
+                !CLIPBOARD_NOTE.contains(linux_only),
+                "Windows injection copy still mentions {linux_only}"
+            );
+            assert!(
+                !PASTE_SETTLE_DESC.contains(linux_only),
+                "Windows paste-settle copy still mentions {linux_only}"
+            );
+        }
+    }
 
     // Injection mode picker.
     click(view, "settings-inject-live");

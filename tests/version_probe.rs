@@ -26,6 +26,10 @@ fn the_app_answers_version_before_creating_any_state() {
             .arg(arg)
             // an impossible display: answering must not need one
             .env("HOME", &home)
+            // Windows resolves the data root from USERPROFILE first; point it
+            // at the scratch directory too so the binary can never reach the
+            // owner's real ~/.warp even if it resolved paths before `--version`.
+            .env("USERPROFILE", &home)
             .env("WAYLAND_DISPLAY", "wayland-does-not-exist")
             .env("DISPLAY", ":does-not-exist")
             .output()
@@ -48,10 +52,13 @@ fn the_app_and_cli_print_the_same_version_line() {
     let app = Command::new(env!("CARGO_BIN_EXE_warp-scribe"))
         .arg("--version")
         .env("HOME", &home)
+        .env("USERPROFILE", &home)
         .output()
         .expect("warp-scribe starts");
     let cli = Command::new(env!("CARGO_BIN_EXE_warp-scribe-cli"))
         .arg("--version")
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
         .output()
         .expect("warp-scribe-cli starts");
     assert!(app.status.success());

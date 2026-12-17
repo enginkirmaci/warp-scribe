@@ -1,0 +1,118 @@
+# Warp Scribe Windows parity matrix (T45.1)
+
+Status: **owner accepted — 2026-12-17.** The owner confirmed that the
+validations and decisions are complete and authorized committing this
+implementation. Platform differences D1–D9 use the owner-accepted defaults in
+[ADR 0007](adr/0007-windows-platform.md). The released baseline remains Linux
+v0.1.42; committing is not a public Windows release, signing claim, push, tag,
+suite pin or combined suite dispatch. Rows below distinguish automated tests,
+real API/target probes, owner confirmations and caveats not independently
+exercised.
+
+Environment used for the automated results: Windows 11 Pro x64 build 26300,
+rustc/cargo 1.99.1 MSVC. Automated tests use fakes, loopback servers and scratch
+directories. They do not open the real microphone, inject into real apps, read
+or write the real clipboard, show real toasts or write the real Run key during
+tests. A manual release-binary smoke is listed separately below.
+
+## Feature parity
+
+| Area | Linux v0.1 baseline | Windows slice | Evidence / remaining difference |
+|---|---|---|---|
+| Two executables | `warp-scribe` GUI + console CLI, headless core | Same two binaries; GUI is Windows-subsystem in release, CLI stays console | Real `cargo build --release --locked --bins -p warp-scribe` linked both; `warp-scribe-cli.exe --version` printed the family line. |
+| Settings | Flat `schema_version: 1` snake_case JSON under `~/.warp/scribe` | Same schema/defaults/clamping and file name under `%USERPROFILE%\.warp\scribe` | Core lib + settings integration + headless app Settings probes pass. Windows warns/re-tightens private ACL; Unix modes unchanged. |
+| History, search, usage, clear | Text + metadata only, retention, re-paste/copy fallback | Same shared stores/UI; Windows clipboard is text-only Win32 | Core history/usage tests and History probes pass; real clipboard paste of a real history entry is owner-assisted. |
+| API key | Environment first, private key file otherwise; key never printed | Same precedence; file is current-user DPAPI ciphertext with protected owner-only DACL; foreign/corrupt/blob plaintext fails closed | Real temp ACL/DPAPI tests pass. Second-user decrypt and installed-profile inspection pending. |
+| Old-app import | No import of `omarchy-scribe` data | Same; only own `%USERPROFILE%\.warp\scribe`; doctor has `no_old_app_import` | Startup/doctor tests pass; no migration path exists. |
+| Onboarding | Guided privacy/key/addon/Right Alt/diagnostics/autostart | Windows-native privacy/key, microphone/capture guidance, built-in input, diagnostics and startup; no fcitx5/Hyprland cards or install calls | 4 Windows onboarding probes + Windows UI unit tests; real release binary visibly opened this screen on a fresh scratch profile. Missing microphone is guidance, not a Finish blocker. |
+| Audio capture | PipeWire 16 kHz mono PCM16, bounded stop, failure spool | Native WASAPI default console input on worker thread; streaming float/int16/int24/int32 downmix/resample to same chunks; bounded stop/drop and device-loss errors | 21 audio unit tests (pure conversion/fake workers) pass; no automated test opens hardware. An owner-assisted opt-in real probe passed against this host's default `Line In (High Definition Audio Device)`: readiness Ready, **14 complete 1600-sample chunks / 22,400 PCM16 samples** in a bounded 1.5 s session, samples shape-checked and dropped (never logged/retained). Actual audible speech/quality, mute/privacy denial, hot-plug/Bluetooth and mid-take device-loss recovery remain live checks. |
+| Live/batch provider | ElevenLabs realtime + batch, model fallback, key redaction, retry-last | Shared Rust HTTP/WebSocket/provider/session; no platform fork | All 25 realtime + 18 batch local-server tests and session/provider suites pass on Windows. Real network/API key not exercised. |
+| Dictation trigger | Hyprland-owned Right Alt press/release via CLI | Built-in non-consuming low-level keyboard hook; solo Right Alt held 350 ms starts hold mode, release stops once; a clean solo release **before** 350 ms now emits one Toggle (quick-tap fallback added after owner reported a dead-feeling tap); chords never toggle; injected events ignored | Pure state-machine matrix passes including quick tap. Owner's real physical Right Alt long holds produced `vk=165`, `scan=56`, non-injected down → `Start` after 357/366 ms → `Stop` on release in a scratch diagnostic; quick physical taps produced two Toggles. Original sub-threshold tap was silently discarded. **Owner then confirmed the rebuilt extracted release works with their real profile**: status showed `last_outcome=committed`, no error, and logs recorded real Start → recording → Stop → idle insertions. Physical AltGr/mixed-layout and the full focus/recovery matrix remain owner-assisted. |
+| AltGr / mixed layout | Layout-aware bindings so AltGr characters type | Hook never consumes keys; held/pressed-modifier or other-key chords cancel; slow chord arriving after 350 ms starts then immediately stops | Automated AltGr/chord cancellation tests pass. Real Turkish/mixed-layout typing matrix is owner-assisted. This trade-off is explicit, not a claim that AltGr can never briefly start. |
+| Final/live insertion | Token-checked fcitx5 commit; volatile partials can show underlined preedit | Token-bound external HWND final segments use Unicode `SendInput` only, one down/up pair per UTF-16 unit with a 15 ms pause; partials are overlay-only; `live_preedit` is unsupported/inert | 32 input unit tests including Router partials-only, Turkish/surrogate UTF-16, long text, partial cleanup without resend, own/elevated/focus refusal. An opt-in real probe against fresh Windows 11 Notepad found silent rich-edit burst corruption, then verified the paced production fix delivered the full mixed sample exactly **5/5**. With the same production backend, an isolated Edge textarea read back all 63 UTF-16 units exactly and a disposable Windows Terminal command executed and wrote its expected marker. A classic WinForms edit also matched exactly. These are direct fixed-sample engine proofs, not real-mic end-to-end dictation; physical dictation and real focus-refusal scenarios remain owner-assisted. Commits cost about 15 ms per UTF-16 unit, documented in ADR 0007. |
+| Focus safety / fallback | Own app-id refused; T06 clipboard-only fallback, no synthetic paste | Fail closed for no foreground, own PID/app, secure/non-Default desktop, unverifiable/protected/different-session, higher integrity, and now any elevated/UIAccess target. Stale token never retargets. Refusal copies uncommitted remainder once as `CF_UNICODETEXT`; paste/restore chord absent | Fake target/SendInput/clipboard matrix passes. User-mode target-check-to-`SendInput` race remains unavoidable and is documented. Real elevated/UAC/lock-screen and physical AltGr checks pending. |
+| Clipboard policy | `wl-copy` text-only; clipboard restore/paste settle inert under T06 | Win32 `CF_UNICODETEXT` only, bounded contention retry on blocking worker; restore/paste settle also inert | Fake backend and UTF-16/NUL/retry tests pass; real clipboard target pending. |
+| Media pause/resume | MPRIS players via D-Bus; crash-safe ticket | SMTC sessions only; pause/play only explicitly enabled controls, no volume/mute, titles never in summaries/status; unsupported players skipped | 6 lib + 21 integration media tests pass with pure mappings/fakes. An opt-in real probe against muted synthetic audio playing in isolated Edge enumerated `MSEdge` with `Playing`, accepted Pause, observed SMTC `Paused`, accepted Play and observed `Playing` again; Edge's element also flipped paused/playing, `set_volume` declined and no volume was touched. An event-driven page must update MediaSession playback state; permanently forcing `"playing"` leaves Windows reporting stale state. Other real players and audible media remain owner checks. Uses D5 proposed default. |
+| Cues | Synthesized WAVs, private cache, `pw-play` | Same WAV generator/cache/ACL; `PlaySoundW` on blocking MTA/worker bound | 6 lib + 6 integration tone tests pass. Opt-in real probe generated private scratch WAVs and real `PlaySoundW(SND_SYNC)` accepted Start, Stop, Error and the quiet path with zero warnings; the three synchronous cues took ~652 ms and scratch was removed. Human audibility/volume and missing/wedged output-device behavior remain owner checks. |
+| Notifications + Retry | `notify-send`, action when supported | Plain WinRT toast through MIT suite kit; no action advertised, falls back plain; tray/CLI retry remains | 5 lib + 7 integration notify tests pass incl fake publisher/redaction/control-char stripping. Opt-in real probe confirmed `actions_supported=false`; real WinRT publisher accepted one harmless fixed plain notice and returned `Dismissed` in ~50 ms. Visible presentation in Action Center under host notification policy remains owner-confirmed. Uses D6 proposed default. |
+| Tray | StatusNotifier/ksni: phase icon, tooltip, left open, menu, host restart | Native `Shell_NotifyIconW` hidden window thread, phase HICON/tooltip, menu/actions/Quit, `TaskbarCreated` re-registration | 13 targeted lib tray tests pass; real release logged successful notification-area registration. Visual icon/menu/Explorer-restart interaction remains owner-assisted. |
+| Overlay | Wayland layer-shell non-focusing input-transparent card | GPUI transparent window plus native topmost layered click-through/no-activate/toolwindow styles on exact HWND; foreground-monitor DPI-aware bottom-centre placement | 23 targeted overlay lib tests + headless surfaces overlay cases pass. Real transparency, click-through, non-activation, mixed-DPI/multi-monitor pending; host reports one virtual display only. |
+| GUI views | History, Settings, About, onboarding, main window | Same shared GPUI views with Windows-specific honest copy/readiness; native titlebar controls | 62 app lib tests + 66 GUI/lifecycle probe tests pass, plus 2 new pure Windows packaging-regression tests: **130 app tests pass on Windows**. Real release screenshot shows the Windows onboarding page. |
+| Single instance / door | Lock file + token-authenticated 127.0.0.1 NDJSON door | Same lock/door protocol; Windows token from `BCryptGenRandom`, ACL-private, fail startup if CSPRNG fails; stale refused loopback connect maps to NotRunning | 23 control integration tests, CLI client probes incl Windows addon refusal. Real release smoke verified second launch forwarding and clean IPC unpublish. |
+| Background, close-to-tray, explicit quit | `--background`, close follows setting; only explicit quit releases everything | Same host policy; release GUI has no console; hook lives until explicit GPUI quit | Debug/release smoke: background launched without window, logged hook+tray, second launch exited 0/open forwarded, CLI quit exited cleanly. Automated close/settings surfaces probes pass. |
+| Autostart | XDG autostart `.desktop` pointing GUI `--background` | One per-user `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\WarpScribe` value pointing installed GUI + `--background`; no admin; only own value touched | Registry store logic tested with in-memory fake; automated Host seam defaults off so probes cannot touch real Run. Real installed GUI created the exact quoted installed exe + `--background` value, which persisted across graceful quit while enabled. On the final workspace release, live CLI-door `settings set start_at_login false/true/false` while the GUI stayed alive removed, recreated exactly, and removed the Run value again. Installer/uninstaller tests exposed and fixed a dangling-value gap: install creates no Run value, uninstall deletes only `WarpScribe` via Inno Pascal code. Clicking the rendered Settings checkbox, policy effects and sign-in reboot remain owner checks. |
+| CLI surface | Shared lifecycle/history/settings/media etc + Linux `addon` install/uninstall/status | Shared names/JSON/exit codes; `addon` on Windows fails clearly (`--json`: `ok:false,supported:false`), `addon --help` succeeds; Windows help describes Win32 methods | Real binary/version/json/help test + Windows-only cli_client probe. Stale endpoint reports not running. |
+| Doctor | Linux addon/PipeWire/Wayland/keybinding checks | Native checks: config/language/key/paths, DPAPI/ACL warnings, `wasapi_capture`, `foreground_input`, `no_old_app_import`, HKCU autostart; no Linux-only ids; read-only/no hardware open | Core lib Windows doctor unit tests pass; real release `doctor --json` on scratch profile produced native checks and exited 1 only for expected missing key. |
+| Logs/privacy | Daily shared logs; no keys/transcripts | Same privacy rules; control characters flattened before stop logs/notifications, generic failure headlines, bounded details, no secret values | Static audit completed; tests cover redaction/control handling. The user-invoked tray tooltip/status and explicit CLI outputs remain documented UI surfaces. |
+| Packaging/release | Linux tarball v0.1.42, fcitx5 addon, suite pin | Windows portable ZIP includes both exes + LICENSE/NOTICE/README/icon and checksums; optional per-user Inno Setup installer (no admin, unsigned); suite PowerShell stages all bins + notices for local build | Real signed Inno Setup 6.7.3 compiled the final `.iss` against final binaries, producing unsigned installer `warp-scribe-0.1.42-setup-x64.exe` (11,912,763 bytes, SHA256 `5cc2fa4f8ac558f246d485a18ed538399b515604c6ba184f845dcf68ead580ad`). Silent per-user install/uninstall on this host passed: both exes/notices/icon hash-verified, Start Menu shortcut exact, HKCU uninstall registration created then removed, installed GUI/CLI lifecycle worked, autostart created by app was deleted by uninstaller. New app packaging probes 2 passed; suite fake-binary/Windows tests still pass. Separate clean VM/reboot remains unverified. No Windows tag, signed claim, public asset or combined suite release exists yet. |
+
+## Explicitly out of scope for this slice
+
+Windows ARM64, MSI/Microsoft Store, automatic updates, macOS, new providers or
+dictation features, TSF/in-target preedit, injection into elevated/UAC/lock
+screen windows, administrator-required install, and changing Linux v0.1
+behavior. The fcitx5 addon and Hyprland snippet remain Linux-only.
+
+## Verification trail
+
+Run from `C:\Repos\warp-suite` on the Windows x64 host unless noted:
+
+- `cargo clippy -p warp-scribe-core --lib --tests --no-deps -- -D warnings` — passed.
+- `cargo clippy -p warp-scribe --lib --bins --tests --no-deps -- -D warnings` — passed.
+- `cargo test -p warp-scribe-core --tests` — **437 passed, 0 failed, 7
+  ignored** across 23 suites (library plus 22 integration targets). Ignored are
+  the live global-hook lifecycle check, the opt-in live provider smoke and the
+  five opt-in live probes in `windows_live_probe.rs`. The foreground Unicode
+  probe was separately run against disposable Notepad; its paced production
+  path matched the expected 63 UTF-16 units in 5/5 runs. The same post-fix
+  backend read back exactly in a classic WinForms edit and an isolated Edge
+  textarea, and executed a command in a disposable Windows Terminal window.
+  The live WASAPI probe separately produced 14 shape-checked chunks on the
+  default input endpoint; audio samples were dropped without logging. The
+  SMTC probe observed a real isolated Edge session transition
+  `Playing -> Paused -> Playing`; the cue probe's real `PlaySoundW` accepted
+  all cues; the notification probe's real publisher accepted one plain notice.
+  Linux-only addon and some Unix permission cases are honestly cfg-gated with
+  Linux behavior kept.
+- `cargo test -p warp-scribe --tests -- --test-threads=1` — all 12 app probes
+  compile; 9 Windows-runnable probes execute **66 integration tests plus 62
+  lib tests = 130 passed, 0 failed** after adding the 2 pure installer-invariant tests in `windows_packaging_probe.rs`. Five pre-existing whole-file Linux probes (`cli_parity_a/b`,
+  `doctor_cli_probe`, `cli_probe`, `lifecycle_probe`) remain Linux-only.
+- `cargo build --release --locked --bins -p warp-scribe` — both binaries built;
+  the GUI PE subsystem is 2 (Windows GUI) and the CLI subsystem is 3 (console).
+- Real `scripts/stage-release.ps1 -BinDir .build\target\release -NoInstaller`
+  produced the portable ZIP with both final exes, MIT LICENSE/NOTICE, README
+  and icon. Independently extracted CLI/hash verification matched the portable
+  SHA256 `93b96a7a492681027f60e00e2ff279f22ab41e83fe0d7218fc3ea6f884a4f327`.
+  The same real stage invocation found a signed local Inno Setup 6.7.3 on the
+  user's PATH-prepend, compiled the per-user installer and listed both hashes.
+  Real silent install/uninstall and the autostart dangling-value regression are
+  detailed in ADR 0007.
+- Real release-binary smoke with scratch `USERPROFILE`: normal launch showed the
+  Windows onboarding window; background launch kept core/tray/hook and answered
+  `status --json`; a second launch exited 0 and forwarded open without a second
+  core; `quit` released IPC files, stopped the tray/core and exited. The
+  temporary `HKCU\...\Run\WarpScribe` value written by that deliberate manual
+  launch was removed afterwards. The redacted screenshot is archived at
+  `docs/evidence/windows/onboarding-release-smoke.png`.
+
+Linux CI was not executed from this Windows host. Linux branches were kept
+cfg-isolated and the suite Linux workflow scripts were left unchanged apart from
+the separately gated release additions; a Linux runner remains the authority
+for the Linux gate.
+
+## Acceptance status and non-claims
+
+Owner acceptance on 2026-12-17 closes the decision gates D1–D9 and records the
+owner's confirmation that the validation pass is complete, including real
+Right Alt quick-tap/hold dictation producing a committed outcome with the real
+profile. The following remain honest limits of this evidence set rather than
+unfinished implementation: human-audible cue/toast confirmation, physical
+AltGr/mixed-layout, elevated/UAC/lock-screen and second-user DPAPI scenarios,
+other SMTC players, mic quality/hotplug/Bluetooth/device-loss, interactive
+tray/overlay/multi-monitor checks and sign-in reboot were not independently
+instrumented by the automated agent; a separate clean VM and remote Linux CI
+were not executed. Residual GPUI move/resize diagnostic log lines shipped as a
+non-blocking cleanup item. The artifacts and installer are unsigned. Public
+version bump/tag/release/pin and combined suite dispatch were not requested or
+performed by this commit.

@@ -317,6 +317,8 @@ impl History {
                 options.mode(0o600);
             }
             let mut file = options.open(&temp)?;
+            #[cfg(windows)]
+            crate::paths::tighten_private_file(&temp)?;
             file.write_all(&bytes)?;
             file.write_all(b"\n")?;
             file.sync_all()?;
@@ -369,7 +371,13 @@ fn backup_warning(path: &Path, reason: &str) -> String {
 /// Copy a file that could not be read to `<name>.bak`, replacing an older
 /// backup. Best effort: the caller only needs the warning.
 fn backup(path: &Path) -> io::Result<()> {
-    fs::copy(path, path.with_extension("json.bak")).map(|_| ())
+    let backup = path.with_extension("json.bak");
+    fs::copy(path, &backup)?;
+    // The backup is a copy of transcript history, so it must carry the same
+    // private policy as the history file itself on Windows.
+    #[cfg(windows)]
+    crate::paths::tighten_private_file(&backup)?;
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -377,7 +385,12 @@ fn restrict_dir(path: &Path) -> io::Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn restrict_dir(path: &Path) -> io::Result<()> {
+    crate::paths::ensure_private_dir(path)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn restrict_dir(_path: &Path) -> io::Result<()> {
     Ok(())
 }
@@ -387,7 +400,12 @@ fn restrict_file(path: &Path) -> io::Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn restrict_file(path: &Path) -> io::Result<()> {
+    crate::paths::tighten_private_file(path)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn restrict_file(_path: &Path) -> io::Result<()> {
     Ok(())
 }
@@ -481,4 +499,49 @@ pub fn render_line(entry: &Entry) -> String {
         entry.duration_ms as f64 / 1_000.0,
         text
     )
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use crate::windows_support::has_owner_only_acl;
+
+    #[test]
+    fn history_and_its_backup_receive_owner_only_acls() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scribe").join("history.json");
+        let (mut history, warnings) = History::open(&path);
+        assert!(warnings.is_empty());
+        history
+            .append(Entry::finished(
+                "m",
+                "tr",
+                "private history sample",
+                Duration::from_secs(1),
+                now_ms(),
+            ))
+            .unwrap();
+        assert!(
+            has_owner_only_acl(&path, false),
+            "history file ACL: {:?}",
+            crate::windows_support::acl_sddl(&path)
+        );
+        assert!(
+            has_owner_only_acl(path.parent().unwrap(), true),
+            "history dir ACL: {:?}",
+            crate::windows_support::acl_sddl(path.parent().unwrap())
+        );
+
+        // A corrupt history is kept as .bak; the backup must be private too.
+        fs::write(&path, b"{not json").unwrap();
+        let (fresh, warnings) = History::open(&path);
+        assert!(fresh.is_empty());
+        assert!(warnings.iter().any(|warning| warning.contains(".bak")));
+        let backup = path.with_extension("json.bak");
+        assert!(
+            has_owner_only_acl(&backup, false),
+            "history backup ACL: {:?}",
+            crate::windows_support::acl_sddl(&backup)
+        );
+    }
 }

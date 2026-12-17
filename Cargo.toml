@@ -7,7 +7,7 @@
 
 [package]
 name = "warp-scribe"
-version = "0.1.42"
+version = "0.1.43"
 edition = "2024"
 description = "Warp Scribe — live dictation at the cursor with ElevenLabs Scribe"
 license = "MIT"
@@ -28,7 +28,6 @@ gpui_platform = { package = "gpui-pre-platform", version = "=0.3.11", features =
 gpui-kit = "0.9"
 
 # tray and application plumbing
-ksni = "0.3"
 anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 serde = { version = "1", features = ["derive"] }
@@ -40,6 +39,35 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 # debug-embed: embed assets at compile time in debug builds too, so the app
 # does not depend on the process working directory to find its icons
 rust-embed = { version = "8", features = ["debug-embed"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni = "0.3"
+
+[target.'cfg(windows)'.dependencies]
+# The overlay applies native Win32 styles to the exact GPUI window through
+# its raw HWND; this crate is already in the GPUI Windows dependency graph.
+raw-window-handle = "0.6.2"
+windows = { version = "0.62", features = [
+    "Foundation",
+    "Media_Control",
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [dev-dependencies]
 # headless UI probes (tests/); feature-unifies with the normal gpui-kit dep

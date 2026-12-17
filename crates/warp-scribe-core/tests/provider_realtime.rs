@@ -47,6 +47,10 @@ fn options() -> LiveOptions {
     }
 }
 
+#[expect(
+    clippy::result_large_err,
+    reason = "the tokio-tungstenite handshake callback fixes this Result shape"
+)]
 fn callback(
     captured: Arc<Mutex<Captured>>,
 ) -> impl FnOnce(&Request, Response) -> Result<Response, ErrorResponse> {
@@ -146,13 +150,15 @@ fn auto_language_is_omitted_and_settings_translate_to_options() {
     assert_eq!(default_settings.vad_silence_threshold_secs, 2.5);
     assert!(default_settings.keyterms.is_empty());
 
-    let mut settings = Settings::default();
-    settings.language = "tr".to_string();
-    settings.keyterms = vec!["Omarchy".to_string()];
-    settings.secondary_languages = vec!["en".to_string()];
-    settings.filter_background_audio = true;
-    settings.multilang_mode = true;
-    settings.keepalive_interval_ms = 1000;
+    let settings = Settings {
+        language: "tr".to_string(),
+        keyterms: vec!["Omarchy".to_string()],
+        secondary_languages: vec!["en".to_string()],
+        filter_background_audio: true,
+        multilang_mode: true,
+        keepalive_interval_ms: 1000,
+        ..Settings::default()
+    };
     let translated = LiveOptions::from_settings(&settings);
     assert_eq!(translated.language.as_deref(), Some("tr"));
     assert_eq!(translated.keyterms, vec!["Omarchy"]);
@@ -496,7 +502,7 @@ async fn a_server_echoing_the_key_in_an_error_code_is_redacted() {
 async fn a_handshake_echoing_the_key_is_redacted() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = ws_base(&listener).await;
-    let body = format!("bad key {KEY}");
+    let body = format!("bad\nkey\t{KEY}\u{0000}tail");
     let server = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
         reject_handshake(stream, "401 Unauthorized", &body).await;
@@ -513,6 +519,10 @@ async fn a_handshake_echoing_the_key_is_redacted() {
     let text = format!("{error:?} {error}");
     assert!(!text.contains(KEY), "the echoed key leaked: {text}");
     assert!(text.contains("<redacted>"), "{text}");
+    assert!(
+        !text.chars().any(char::is_control),
+        "remote handshake controls must not reach logs/toasts: {text:?}"
+    );
     server.await.unwrap();
 }
 
@@ -737,10 +747,10 @@ async fn verify_key_uses_a_session_started_handshake_and_sends_no_audio() {
             while let Ok(Some(Ok(message))) =
                 tokio::time::timeout(Duration::from_secs(2), socket.next()).await
             {
-                if let Ok(text) = message.to_text() {
-                    if let Ok(value) = serde_json::from_str::<Value>(text) {
-                        server_received.lock().unwrap().push(value);
-                    }
+                if let Ok(text) = message.to_text()
+                    && let Ok(value) = serde_json::from_str::<Value>(text)
+                {
+                    server_received.lock().unwrap().push(value);
                 }
             }
         }

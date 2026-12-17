@@ -1194,7 +1194,12 @@ async fn clipboard_failure_maps_to_clipboard_failed_status() {
 
 #[test]
 fn default_route_is_clipboard_only_and_paste_is_never_enabled() {
-    assert!(!PASTE_FALLBACK_ENABLED);
+    const {
+        assert!(
+            !PASTE_FALLBACK_ENABLED,
+            "T06: the guarded paste fallback must stay disabled"
+        )
+    };
     let clipboard = WaylandClipboard::new(ClipboardMode::Keep, Duration::ZERO);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

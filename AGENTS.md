@@ -237,9 +237,10 @@ the provenance rules that are easy to break.
 - `app.toml` is lead-owned build metadata: `package = "warp-scribe"`,
   `gui_bin = "warp-scribe"`, `icon_prefix = "warpscribe"`,
   `scalable_svg = "packaging/linux/icons/warpscribe.svg"`,
-  `linux_extra_build = "scripts/build-addon"`, `windows_skip = true`.
-  Do not edit `app.toml`, `Cargo.toml`, `Cargo.lock`, kit pins or `suite.toml`
-  without ownership; report requested key changes to the lead.
+  `linux_extra_build = "scripts/build-addon"`. It is Windows-capable and does not
+  set `windows_skip` (the suite Windows build stages both exes). Do not edit
+  `app.toml`, `Cargo.toml`, `Cargo.lock`, kit pins or `suite.toml` without
+  ownership; report requested key changes to the lead.
 - The suite's Linux build stages every bin target of the package, the app's
   `share/` payload, the hook output and uses `gui_bin` in the desktop entry's
   `Exec=`; `share/<path>` installs to `~/.local/share/<path>`. The hook
@@ -249,25 +250,49 @@ the provenance rules that are easy to break.
   release and the suite build (never a divergent second addon build). The hook
   needs CMake and fcitx5 5.1.x headers; a missing/failing hook fails the build
   with its diagnostic, and nothing in the build installs system-wide.
-- Release staging is `scripts/stage-release` (also used by
+- Release staging: `scripts/stage-release` is the Linux path (also used by
   `.github/workflows/release.yml`): tag `v<version>` must match `version.toml`,
   runs the same Rust gate as `ci.yml`, builds both bins with `--locked`, stages
-  the bundle via the hook, writes the tar.gz and `SHA256SUMS`. There is no
-  Windows job/asset in v0.1. The workflow also has a safe `workflow_dispatch`
-  input `dry_run` (default `true`): dispatch runs the same gate/build/stage/
-  `SHA256SUMS` verification and uploads the tarball + `SHA256SUMS` artifact
-  without creating a release; publishing from a dispatch requires
-  `dry_run=false` on a `v<version>` tag ref, while a tag push publishes as
-  before. The v0.1.42 tag was published under the owner's T39/T40 approval; a
-  later public tag/release/pin still needs explicit owner approval, and a local
-  dry run plus `sha256sum -c` is the safe local check.
+  the bundle via the hook, writes the tar.gz and `SHA256SUMS`.
+  `scripts/stage-release.ps1` is the Windows PowerShell 5.1+ path: it stamps
+  `WARP_SUITE_*` facts from `scripts/version.py`, runs
+  `cargo build --release --locked --bins`, stages every bin target plus
+  `LICENSE`, `NOTICE`, `warp-scribe.ico` and `packaging/windows/README.txt` in
+  `dist/warp-scribe-<version>-windows-x64/`, writes
+  `warp-scribe-<version>-windows-x64.zip` and ASCII/LF `SHA256SUMS` covering the
+  attached files, and verifies the archive entries and hashes. Inno Setup
+  (`iscc`) is optional: when it is on PATH the script compiles
+  `warp-scribe-<version>-setup-x64.exe` from `packaging/windows/warp-scribe.iss`
+  (per-user `%LOCALAPPDATA%\Programs\Warp Scribe`, Start Menu shortcut, no
+  admin); `-NoInstaller` skips it and a missing `iscc` still yields a complete
+  portable ZIP. `-BinDir <dir>` is the packaging-only smoke path with
+  `warp-scribe.exe`/`warp-scribe-cli.exe` pre-staged instead of a cargo build.
+  Do not add a settings seed: the app owns `%USERPROFILE%\.warp\scribe` and
+  writes its defaults on first run.
+- `.github/workflows/ci.yml` keeps its original Linux Rust gate and fcitx5 addon
+  jobs and adds a `windows-latest` Rust gate (version consistency, fmt, clippy,
+  app/core tests, locked build of both bins). `release.yml` keeps the Linux job
+  and adds a Windows job running the same gate and `scripts/stage-release.ps1`.
+  The combined `release` job needs both, writes one `SHA256SUMS` over the exact
+  attached Linux tarball, Windows ZIP (and installer when built) and publishes.
+  The workflow has a safe `workflow_dispatch` input `dry_run` (default `true`):
+  a dry-run dispatch runs both gates/builds/staging and uploads each platform's
+  artifacts without creating a release; publishing requires a tag push or
+  `dry_run=false` on a `v<version>` tag ref. The v0.1.42 tag was published
+  under the owner's T39/T40 approval and has no Windows asset. A later public
+  tag/release/pin, including the first Windows-capable one, still needs
+  explicit owner approval (T45); a local dry run plus checksum verification is
+  the safe local check.
 - Packaging assets: `packaging/linux/warp-scribe.desktop` keeps
   `Exec=__WARP_SUITE_BIN__/warp-scribe`, `Icon=warpscribe`,
   `StartupWMClass=warp-scribe`; icons are `packaging/linux/icons/warpscribe-*.png`
   and the scalable SVG. `packaging/windows/warp-scribe.ico` is referenced by
-  `build.rs` but the Windows slice is T41–T45 (local Windows build skips this
-  app via `windows_skip`). The icon/UX assets are T08's Studio Mic; never reuse
-  the old app's icon.
+  `build.rs`; `packaging/windows/warp-scribe.iss` is the optional per-user Inno
+  Setup script and `packaging/windows/README.txt` is the portable ZIP's usage
+  and unsigned-build note. The Windows slice is implemented in this repository
+  (native Windows backends, `warp-scribe.exe` GUI and `warp-scribe-cli.exe`
+  console), with no published Windows release yet; T45 gates the first Windows
+  tag. The icon/UX assets are T08's Studio Mic; never reuse the old app's icon.
 - The suite assembler merges every app's `share/` subtree; the per-user
   installer installs all bins, desktop entry, icons and `share/warp-scribe/`
   payload to `~/.local/share/warp-scribe/`, records every path, and its

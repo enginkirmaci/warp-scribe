@@ -15,16 +15,16 @@
 //! generation errors and playback errors are returned to the caller and are
 //! deliberately non-fatal.
 
+#[cfg(test)]
 use std::fs;
 use std::future::Future;
-use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::paths::Paths;
+use crate::paths::{Paths, ensure_private_dir, tighten_private_file, write_private_atomic};
 
 /// Sample rate of every generated cue and of the WAV header written for it.
 pub const SAMPLE_RATE: u32 = 48_000;
@@ -39,11 +39,6 @@ pub const FADE_MS: u32 = 5;
 const AMPLITUDE: f64 = 0.25;
 /// RIFF header plus the `fmt ` and `data` chunk headers.
 const HEADER_BYTES: usize = 44;
-/// Unix mode for every generated WAV file.
-const FILE_MODE: u32 = 0o600;
-/// Unix mode for the cache directory.
-const DIR_MODE: u32 = 0o700;
-
 /// One generated sine cue.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Tone {
@@ -188,64 +183,42 @@ impl ToneBank {
 
     /// Generate `cue` if it is missing and return its path.
     ///
-    /// The directory is created with mode 0700 and the file with mode 0600 on
-    /// first use. Generation is atomic (a temporary file is renamed into
-    /// place) so an interrupted process never leaves a truncated cue behind.
+    /// First use creates a private directory/file (`0700`/`0600` on Unix,
+    /// owner-only protected ACLs on Windows). Generation is atomic (a
+    /// temporary file is renamed into place) so an interrupted process never
+    /// leaves a truncated cue behind.
     pub fn ensure(&self, cue: Cue) -> io::Result<PathBuf> {
-        self.ensure_dir()?;
+        ensure_private_dir(&self.dir)?;
         let path = self.path(cue);
         if !path.is_file() {
-            self.write(&path, cue.tone())?;
+            write_private_atomic(&path, &cue.tone().wav())?;
+        } else {
+            // Tighten a file left behind by an older, looser version.
+            tighten_private_file(&path)?;
         }
-        // Tighten a file left behind by an older, looser version.
-        fs::set_permissions(&path, fs::Permissions::from_mode(FILE_MODE))?;
         Ok(path)
-    }
-
-    fn ensure_dir(&self) -> io::Result<()> {
-        if !self.dir.is_dir() {
-            let mut builder = fs::DirBuilder::new();
-            builder.recursive(true).mode(DIR_MODE);
-            builder.create(&self.dir)?;
-        }
-        fs::set_permissions(&self.dir, fs::Permissions::from_mode(DIR_MODE))
-    }
-
-    fn write(&self, path: &Path, tone: Tone) -> io::Result<()> {
-        let temp = path.with_extension("wav.tmp");
-        let result = (|| {
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(FILE_MODE)
-                .open(&temp)?;
-            file.write_all(&tone.wav())?;
-            file.sync_all()?;
-            fs::set_permissions(&temp, fs::Permissions::from_mode(FILE_MODE))?;
-            fs::rename(&temp, path)
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&temp);
-        }
-        result
     }
 }
 
 /// Playback of one generated cue file. Tests inject a fake; production uses
-/// [`SystemPlayback`] (`pw-play`). Returning an error is normal (missing audio
-/// server/helper) and must never fail a dictation.
+/// [`SystemPlayback`] (`pw-play` on non-Windows, `winmm!PlaySoundW` on
+/// Windows). Returning an error is normal (missing audio server/helper) and
+/// must never fail a dictation.
 pub type PlayFuture<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
 
 pub trait Playback: Send + Sync + 'static {
     fn play<'a>(&'a self, path: &'a Path) -> PlayFuture<'a>;
 }
 
-/// Production playback through `pw-play`, detached and bounded by its own
-/// child lifetime. Spawn failure is reported; a late exit is ignored.
+/// Production cue playback. On non-Windows platforms this runs `pw-play`,
+/// detached and bounded by its own child lifetime: spawn failure is reported
+/// and a late exit is ignored. On Windows the generated WAV is played through
+/// `winmm!PlaySoundW` on a blocking worker with a bounded wait; a missing audio
+/// device or a failed call is returned as an ordinary, non-fatal error.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemPlayback;
 
+#[cfg(not(windows))]
 impl Playback for SystemPlayback {
     fn play<'a>(&'a self, path: &'a Path) -> PlayFuture<'a> {
         Box::pin(async move {
@@ -264,6 +237,82 @@ impl Playback for SystemPlayback {
             });
             Ok(())
         })
+    }
+}
+
+#[cfg(windows)]
+impl Playback for SystemPlayback {
+    fn play<'a>(&'a self, path: &'a Path) -> PlayFuture<'a> {
+        Box::pin(async move {
+            let path = path.to_path_buf();
+            play_wav_blocking(path).await
+        })
+    }
+}
+
+/// Play one generated WAV through `PlaySoundW` with `SND_SYNC` on a blocking
+/// worker, so neither the winmm wait nor the I/O ever blocks the tokio
+/// runtime. The run is bounded so a wedged audio driver can only turn a cue
+/// into a non-fatal error, never delay a dictation indefinitely.
+#[cfg(windows)]
+async fn play_wav_blocking(path: PathBuf) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use std::time::Duration;
+    use windows::Win32::Media::Audio::{PlaySoundW, SND_FILENAME, SND_NODEFAULT, SND_SYNC};
+    use windows::core::PCWSTR;
+
+    /// Longest a single 80–180 ms cue may take before it is reported as failed.
+    const CUE_PLAY_TIMEOUT: Duration = Duration::from_secs(2);
+
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.contains(&0) {
+        return Err("the generated cue path contains an embedded NUL".to_string());
+    }
+    // PlaySoundW takes a NUL-terminated UTF-16 path.
+    wide.push(0);
+
+    let play = move || -> Result<(), String> {
+        // SAFETY: `wide` is a live, NUL-terminated UTF-16 string for the whole
+        // synchronous call; no module handle is supplied, and SND_NODEFAULT
+        // keeps a missing/unplayable file from falling back to a system beep.
+        let played = unsafe {
+            PlaySoundW(
+                PCWSTR(wide.as_ptr()),
+                None,
+                SND_FILENAME | SND_NODEFAULT | SND_SYNC,
+            )
+        };
+        if played.as_bool() {
+            Ok(())
+        } else {
+            Err("Windows could not play the generated cue".to_string())
+        }
+    };
+
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let job = move || {
+        let _ = sender.send(play());
+    };
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        // Dropping the join handle detaches the worker; a cue that outlives
+        // the bound finishes on its own and its late result is ignored.
+        drop(handle.spawn_blocking(job));
+        match tokio::time::timeout(CUE_PLAY_TIMEOUT, receiver).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err("the cue playback worker stopped unexpectedly".to_string()),
+            Err(_) => Err("timed out while playing the cue".to_string()),
+        }
+    } else {
+        let mut builder = std::thread::Builder::new();
+        builder = builder.name("warp-scribe-cue".to_string());
+        drop(
+            builder
+                .spawn(job)
+                .map_err(|error| format!("cannot start the cue playback worker: {error}"))?,
+        );
+        receiver
+            .await
+            .map_err(|_| "the cue playback worker stopped unexpectedly".to_string())?
     }
 }
 
@@ -363,8 +412,10 @@ mod tests {
 
     fn samples(wav: &[u8]) -> Vec<i16> {
         wav[HEADER_BYTES..]
-            .chunks_exact(2)
-            .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| i16::from_le_bytes(*pair))
             .collect()
     }
 
@@ -430,14 +481,29 @@ mod tests {
         let bank = ToneBank::at(dir.path().join("cues"));
         let path = bank.ensure(Cue::Start).unwrap();
         assert_eq!(path, bank.path(Cue::Start));
-        assert_eq!(
-            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        assert_eq!(
-            fs::metadata(bank.dir()).unwrap().permissions().mode() & 0o777,
-            0o700
-        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                fs::metadata(bank.dir()).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+        #[cfg(windows)]
+        {
+            assert!(
+                crate::windows_support::has_owner_only_acl(&path, false),
+                "generated cue file must carry the owner-only file DACL"
+            );
+            assert!(
+                crate::windows_support::has_owner_only_acl(bank.dir(), true),
+                "cue cache directory must carry the owner-only directory DACL"
+            );
+        }
         let before = fs::metadata(&path).unwrap().len();
         bank.ensure(Cue::Start).unwrap();
         assert_eq!(fs::metadata(&path).unwrap().len(), before);

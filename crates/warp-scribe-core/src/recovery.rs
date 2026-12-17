@@ -189,7 +189,7 @@ impl RetryResult {
             .as_ref()
             .map(|path| path.display().to_string())
             .unwrap_or_else(|| "nowhere".to_string());
-        match self.action {
+        let line = match self.action {
             RetryAction::NoTake => "No failed recording to retry.".to_string(),
             RetryAction::NoSpeech => {
                 format!("Retried {name}: no speech was detected; the take was removed.")
@@ -207,6 +207,16 @@ impl RetryResult {
                 "Cannot retry {name}: {}",
                 self.error.as_deref().unwrap_or("unknown error")
             ),
+        };
+        // A delivered transcript is still a success, but a WAV that could not
+        // be deleted is retained private audio. Never silently report the
+        // normal cleanup sentence when that happened.
+        if self.action != RetryAction::Failed
+            && let Some(warning) = &self.error
+        {
+            format!("{line} Warning: {warning}.")
+        } else {
+            line
         }
     }
 }
@@ -322,7 +332,20 @@ pub async fn retry_last_with_backend<B: RetryBackend>(
     let model = Some(transcript.model);
     if text.trim().is_empty() {
         // An empty take is retired even if it is the newest failed take.
-        let _ = crate::spool::settle_path(&take.wav, TakeOutcome::Empty);
+        if let Err(cleanup_error) = crate::spool::settle_path(&take.wav, TakeOutcome::Empty) {
+            return RetryResult {
+                action: RetryAction::Failed,
+                text,
+                take: Some(take.wav),
+                transcript: None,
+                error: Some(format!(
+                    "no speech was detected, but the temporary recording could not be removed: \
+                     {cleanup_error}; it remains a retry candidate and retained audio"
+                )),
+                model,
+                duration,
+            };
+        }
         return RetryResult {
             action: RetryAction::NoSpeech,
             text,
@@ -342,7 +365,7 @@ pub async fn retry_last_with_backend<B: RetryBackend>(
         return failure(Some(take.wav), error.to_string(), model, duration);
     }
 
-    let (action, error) = match backend.deliver(&text).await {
+    let (action, mut error) = match backend.deliver(&text).await {
         Ok(Delivery::Pasted) => (RetryAction::Pasted, None),
         Ok(Delivery::Copied) => (RetryAction::Copied, None),
         Err(delivery_error) => (
@@ -354,8 +377,18 @@ pub async fn retry_last_with_backend<B: RetryBackend>(
         ),
     };
 
-    if action != RetryAction::Failed {
-        let _ = crate::spool::settle_path(&take.wav, TakeOutcome::RetriedSuccess);
+    if action != RetryAction::Failed
+        && let Err(cleanup_error) =
+            crate::spool::settle_path(&take.wav, TakeOutcome::RetriedSuccess)
+    {
+        // Delivery already succeeded and the empty marker makes the take
+        // non-retryable. Keep that outcome, but report that private audio
+        // could not be removed and is left for pruning/manual removal.
+        error = Some(format!(
+            "the transcript was delivered, but the temporary recording could not be removed: \
+             {cleanup_error}; it is marked finished, will not be retried again, and remains \
+             retained audio for pruning or manual removal"
+        ));
     }
 
     RetryResult {
@@ -400,6 +433,10 @@ pub fn retry_available(recordings_dir: &Path) -> bool {
 /// returned in [`RetryResult::text`] and recorded in history by the caller.
 fn write_marker(path: &Path) -> Result<(), RecoveryError> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    #[cfg(windows)]
+    if !parent.as_os_str().is_empty() {
+        crate::paths::ensure_private_dir(parent).map_err(|error| save_error(path, error))?;
+    }
     let file_name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -420,6 +457,12 @@ fn write_marker(path: &Path) -> Result<(), RecoveryError> {
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(save_error(path, error)),
         };
+        #[cfg(windows)]
+        if let Err(error) = crate::windows_support::apply_owner_only_acl(&temporary, false) {
+            drop(file);
+            let _ = fs::remove_file(&temporary);
+            return Err(save_error(path, error));
+        }
         let synced = file.sync_all();
         drop(file);
         if let Err(error) = synced {
@@ -435,6 +478,9 @@ fn write_marker(path: &Path) -> Result<(), RecoveryError> {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
         }
+        #[cfg(windows)]
+        crate::windows_support::apply_owner_only_acl(path, false)
+            .map_err(|error| save_error(path, error))?;
         return Ok(());
     }
 
@@ -621,4 +667,36 @@ pub enum RecoveryError {
 /// this module.
 pub fn is_wav_name(path: &Path) -> bool {
     path.extension() == Some(OsStr::new(WAV_EXTENSION))
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use crate::windows_support::{acl_sddl, has_owner_only_acl};
+
+    #[test]
+    fn the_retry_finished_marker_is_empty_and_owner_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let recordings = dir.path().join("recordings");
+        fs::create_dir_all(&recordings).unwrap();
+        let marker = recordings.join("take-1.txt");
+        write_marker(&marker).unwrap();
+        assert_eq!(fs::metadata(&marker).unwrap().len(), 0);
+        assert!(
+            has_owner_only_acl(&marker, false),
+            "marker ACL: {:?}",
+            acl_sddl(&marker)
+        );
+        assert!(
+            has_owner_only_acl(&recordings, true),
+            "recordings dir ACL: {:?}",
+            acl_sddl(&recordings)
+        );
+        let leftovers: Vec<_> = fs::read_dir(&recordings)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp markers left: {leftovers:?}");
+    }
 }

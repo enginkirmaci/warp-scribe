@@ -5,12 +5,15 @@ gui_bin = "warp-scribe"
 icon_prefix = "warpscribe"
 scalable_svg = "packaging/linux/icons/warpscribe.svg"
 linux_extra_build = "scripts/build-addon"
-windows_skip = true
 notes = """
-Tray-first dictation app for Linux with a headless core and a console client.
-It owns ~/.warp/scribe (settings, history, API key, spool, IPC endpoint) and
-uses ElevenLabs Scribe for live and batch transcription. Live text insertion
-goes through its own fcitx5 addon (warp_scribe_commit); the Right Alt binding
-is a user-loaded standalone Hyprland Lua snippet, never an edit of the owner's
-config by the app.
+Tray-first dictation app for Linux and Windows with a headless core and a
+console client. It owns ~/.warp/scribe (%USERPROFILE%\\.warp\\scribe on
+Windows): settings, history, API key, spool and IPC endpoint. It uses
+ElevenLabs Scribe for live and batch transcription. On Linux, live text
+insertion goes through its own fcitx5 addon (warp_scribe_commit); the Right Alt
+binding is a user-loaded standalone Hyprland Lua snippet, never an edit of the
+owner's config by the app. The fcitx5 addon and Hyprland snippet are
+Linux-only; the Windows slice uses native Windows backends and ships its own
+portable ZIP (and optional per-user installer). No Windows release is
+published yet: T45 gates the first Windows tag.
 """

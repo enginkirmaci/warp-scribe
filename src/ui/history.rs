@@ -743,7 +743,7 @@ impl MainWindow {
                         .whitespace_normal()
                         .text_size(px(theme::font_meta()))
                         .text_color(theme::text_dim())
-                        .child("Paste hides this window, lets the previous app regain focus, then inserts once through the focus-token addon. If the target cannot be confirmed it copies instead, and never pastes into Warp Scribe itself."),
+                        .child(history_paste_hint()),
                 );
             detail = detail.child(detail_head);
 
@@ -859,6 +859,40 @@ impl MainWindow {
             .child(list_pane)
             .child(detail)
             .into_any_element()
+    }
+}
+
+fn history_paste_hint() -> &'static str {
+    #[cfg(windows)]
+    {
+        "Paste hides this window, lets the previous app regain focus, then types the transcript once with Unicode SendInput only if the original non-elevated external window still has focus. Elevated or administrator windows, UAC and the secure desktop, Warp Scribe's own windows, and unconfirmed targets are never injected into; the transcript is copied to the clipboard instead."
+    }
+    #[cfg(not(windows))]
+    {
+        "Paste hides this window, lets the previous app regain focus, then inserts once through the focus-token addon. If the target cannot be confirmed it copies instead, and never pastes into Warp Scribe itself."
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_history_paste_hint_describes_the_guarded_native_route() {
+        let copy = history_paste_hint().to_ascii_lowercase();
+        assert!(copy.contains("unicode sendinput"));
+        assert!(copy.contains("non-elevated external window"));
+        assert!(copy.contains("elevated or administrator windows"));
+        assert!(copy.contains("uac"));
+        assert!(copy.contains("secure desktop"));
+        assert!(copy.contains("own windows"));
+        assert!(copy.contains("copied to the clipboard"));
+        for linux_only in ["fcitx", "addon", "focus-token", "hyprland", "d-bus"] {
+            assert!(
+                !copy.contains(linux_only),
+                "Windows History hint still mentions {linux_only}"
+            );
+        }
     }
 }
 

@@ -1,5 +1,6 @@
 //! T28 generated cues and failure-tolerant playback with a fake playback seam.
 
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -59,16 +60,30 @@ async fn three_cues_are_generated_privately_and_cached() {
     for cue in Cue::ALL {
         let path = bank.ensure(cue).unwrap();
         assert_eq!(path.file_name().unwrap().to_str().unwrap(), cue.file_name());
-        assert_eq!(
-            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        // Windows privacy is enforced with an owner-only protected DACL; it
+        // is asserted by the `tones` unit test via `windows_support` and the
+        // path tests, since `has_owner_only_acl` is crate-private.
+        #[cfg(windows)]
+        assert!(std::fs::metadata(&path).unwrap().is_file());
         assert!(!path.with_extension("wav.tmp").exists());
     }
-    assert_eq!(
-        std::fs::metadata(bank.dir()).unwrap().permissions().mode() & 0o777,
-        0o700
-    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(bank.dir()).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+    #[cfg(windows)]
+    assert!(std::fs::metadata(bank.dir()).unwrap().is_dir());
     assert_eq!(bank.ensure(Cue::Start).unwrap(), bank.path(Cue::Start));
     assert_eq!(std::fs::read_dir(bank.dir()).unwrap().count(), 3);
 }

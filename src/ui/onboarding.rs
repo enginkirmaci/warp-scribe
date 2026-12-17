@@ -1,7 +1,14 @@
-//! First-run onboarding (T32): welcome and cost/privacy disclosure, API key
-//! entry or env key, fcitx5 addon status/install (never restarting the service), the generated Right Alt
-//! snippet and its one owner-owned load line, diagnostics, autostart and the
+//! First-run onboarding (T32/T43.4): welcome and cost/privacy disclosure, API
+//! key entry or env key, platform readiness, diagnostics, autostart and the
 //! ready/not-ready state.
+//!
+//! Linux keeps the fcitx5 addon status/install (never restarting the service)
+//! and the generated Right Alt snippet with its owner-owned load line. Windows
+//! presents the native platform flow instead: API key, best-effort microphone
+//! guidance/readiness via [`crate::panel::PanelServices::platform_readiness`],
+//! built-in Right Alt and SendInput/clipboard guidance, diagnostics and the
+//! per-user background startup toggle. Finish on Windows requires only the key
+//! and native platform readiness; there is no addon or generated snippet.
 //!
 //! The flow is a page in the main window, not a modal: it never blocks the
 //! tray, quit or the close-to-tray path. A fresh HOME (no onboarding marker)
@@ -26,7 +33,9 @@ use gpui::{
 use gpui_kit::component::input::{InputEvent, InputState};
 use warp_scribe_core::doctor::Report;
 use warp_scribe_core::key;
-use warp_scribe_core::snippet::{self, HYPRLAND_LOAD_LINE, WriteOutcome};
+use warp_scribe_core::snippet::WriteOutcome;
+#[cfg(not(windows))]
+use warp_scribe_core::snippet::{self, HYPRLAND_LOAD_LINE};
 use warpui_kit_core::palette;
 use warpui_kit_core::settings as kit;
 use warpui_kit_core::{field, scroll, shell};
@@ -35,7 +44,11 @@ use super::settings::{DoctorUi, doctor_summary, render_doctor_checks, spawn_poll
 use super::widgets::keyboard_button;
 use super::window::MainWindow;
 use crate::host::Host;
-use crate::panel::{AddonInstallView, AddonStatusView, KeyJobOutcome, run_key_job};
+#[cfg(not(windows))]
+use crate::panel::AddonInstallView;
+#[cfg(windows)]
+use crate::panel::PlatformReadinessView;
+use crate::panel::{AddonStatusView, KeyJobOutcome, run_key_job};
 use crate::theme;
 
 /// Addon setup state: read-only status, install progress and safe sentences.
@@ -61,6 +74,15 @@ pub struct SnippetUi {
     pub generated: bool,
 }
 
+/// Windows-only setup state: best-effort native platform/capture readiness.
+#[cfg(windows)]
+#[derive(Default)]
+pub struct PlatformUi {
+    pub readiness: Option<PlatformReadinessView>,
+    pub busy: bool,
+    pub error: Option<String>,
+}
+
 /// The app-owned state of the first-run/setup page.
 pub struct OnboardingUi {
     pub scroll: ScrollHandle,
@@ -80,6 +102,8 @@ pub struct OnboardingUi {
     pub key_clear_pending: bool,
     pub addon: AddonUi,
     pub snippet: SnippetUi,
+    #[cfg(windows)]
+    pub platform: PlatformUi,
     pub doctor: DoctorUi,
     pub action_error: Option<String>,
 }
@@ -94,9 +118,13 @@ struct KeyInfo {
 
 struct OnboardingLoad {
     key: KeyInfo,
+    #[cfg(not(windows))]
     addon: Result<AddonStatusView, String>,
     doctor: Report,
+    #[cfg(not(windows))]
     snippet: Result<(WriteOutcome, PathBuf, PathBuf), String>,
+    #[cfg(windows)]
+    readiness: PlatformReadinessView,
 }
 
 /// The host data OnboardingUi needs at construction.
@@ -154,6 +182,8 @@ impl OnboardingUi {
         ] {
             focus.insert(key, cx.focus_handle());
         }
+        #[cfg(windows)]
+        focus.insert("platform_refresh", cx.focus_handle());
         Self {
             scroll: ScrollHandle::new(),
             focus,
@@ -172,6 +202,8 @@ impl OnboardingUi {
             key_clear_pending: false,
             addon: AddonUi::default(),
             snippet: SnippetUi::default(),
+            #[cfg(windows)]
+            platform: PlatformUi::default(),
             doctor: DoctorUi::default(),
             action_error: None,
         }
@@ -258,23 +290,35 @@ impl MainWindow {
                     warnings: loaded_key.warnings.clone(),
                 };
                 drop(loaded_key);
-                let addon = services.addon_status(&environment.env);
                 let doctor = services.doctor(&environment.env);
-                let cli_path = services.cli_path(&environment.executable);
-                let snippet = snippet::write(&environment.paths, &cli_path)
-                    .map(|outcome| {
-                        (
-                            outcome,
-                            environment.paths.hyprland_snippet_file.clone(),
-                            cli_path,
-                        )
-                    })
-                    .map_err(|error| error.to_string());
-                OnboardingLoad {
-                    key,
-                    addon,
-                    doctor,
-                    snippet,
+                #[cfg(not(windows))]
+                {
+                    let addon = services.addon_status(&environment.env);
+                    let cli_path = services.cli_path(&environment.executable);
+                    let snippet = snippet::write(&environment.paths, &cli_path)
+                        .map(|outcome| {
+                            (
+                                outcome,
+                                environment.paths.hyprland_snippet_file.clone(),
+                                cli_path,
+                            )
+                        })
+                        .map_err(|error| error.to_string());
+                    OnboardingLoad {
+                        key,
+                        addon,
+                        doctor,
+                        snippet,
+                    }
+                }
+                #[cfg(windows)]
+                {
+                    let readiness = services.platform_readiness(&environment.env);
+                    OnboardingLoad {
+                        key,
+                        doctor,
+                        readiness,
+                    }
                 }
             },
             |this, load, cx| {
@@ -286,41 +330,51 @@ impl MainWindow {
                 this.onboarding_ui.key_warnings = load.key.warnings;
                 this.settings_ui.key_present = load.key.present;
                 this.settings_ui.key_source = load.key.source;
-                this.onboarding_ui.addon.checking = false;
-                this.onboarding_ui.addon.checking_started = true;
-                match load.addon {
-                    Ok(status) => {
-                        this.onboarding_ui.addon.status = Some(status);
-                        this.onboarding_ui.addon.error = None;
-                    }
-                    Err(error) => {
-                        this.onboarding_ui.addon.status = None;
-                        this.onboarding_ui.addon.error = Some(error);
-                    }
-                }
                 this.onboarding_ui.doctor.report = Some(load.doctor);
                 this.onboarding_ui.doctor.started = true;
                 this.onboarding_ui.doctor.busy = false;
                 this.onboarding_ui.doctor.error = None;
-                match load.snippet {
-                    Ok((outcome, path, cli_path)) => {
-                        this.onboarding_ui.snippet.outcome = Some(outcome);
-                        this.onboarding_ui.snippet.path = Some(path);
-                        this.onboarding_ui.snippet.cli_path = Some(cli_path);
-                        this.onboarding_ui.snippet.error = None;
-                        this.onboarding_ui.snippet.generated = true;
+                #[cfg(not(windows))]
+                {
+                    this.onboarding_ui.addon.checking = false;
+                    this.onboarding_ui.addon.checking_started = true;
+                    match load.addon {
+                        Ok(status) => {
+                            this.onboarding_ui.addon.status = Some(status);
+                            this.onboarding_ui.addon.error = None;
+                        }
+                        Err(error) => {
+                            this.onboarding_ui.addon.status = None;
+                            this.onboarding_ui.addon.error = Some(error);
+                        }
                     }
-                    Err(error) => {
-                        this.onboarding_ui.snippet.error = Some(error);
-                        this.onboarding_ui.snippet.generated = false;
+                    match load.snippet {
+                        Ok((outcome, path, cli_path)) => {
+                            this.onboarding_ui.snippet.outcome = Some(outcome);
+                            this.onboarding_ui.snippet.path = Some(path);
+                            this.onboarding_ui.snippet.cli_path = Some(cli_path);
+                            this.onboarding_ui.snippet.error = None;
+                            this.onboarding_ui.snippet.generated = true;
+                        }
+                        Err(error) => {
+                            this.onboarding_ui.snippet.error = Some(error);
+                            this.onboarding_ui.snippet.generated = false;
+                        }
                     }
+                    this.onboarding_ui.snippet.busy = false;
                 }
-                this.onboarding_ui.snippet.busy = false;
+                #[cfg(windows)]
+                {
+                    this.onboarding_ui.platform.busy = false;
+                    this.onboarding_ui.platform.error = None;
+                    this.onboarding_ui.platform.readiness = Some(load.readiness);
+                }
                 cx.notify();
             },
         );
     }
 
+    #[cfg(not(windows))]
     fn onboarding_generate_snippet(&mut self, cx: &mut Context<Self>) {
         if self.onboarding_ui.snippet.busy {
             return;
@@ -509,6 +563,7 @@ impl MainWindow {
         cx.notify();
     }
 
+    #[cfg(not(windows))]
     fn onboarding_refresh_addon(&mut self, cx: &mut Context<Self>) {
         if self.onboarding_ui.addon.checking || self.onboarding_ui.addon.installing {
             return;
@@ -544,6 +599,7 @@ impl MainWindow {
         );
     }
 
+    #[cfg(not(windows))]
     fn onboarding_install_addon(&mut self, cx: &mut Context<Self>) {
         if self.onboarding_ui.addon.installing || self.onboarding_ui.addon.checking {
             return;
@@ -606,6 +662,34 @@ impl MainWindow {
         );
     }
 
+    #[cfg(windows)]
+    fn onboarding_refresh_platform_readiness(&mut self, cx: &mut Context<Self>) {
+        if self.onboarding_ui.platform.busy || self.onboarding_ui.loading {
+            return;
+        }
+        let Some(environment) = self.host.read(cx).environment().cloned() else {
+            self.onboarding_ui.platform.error =
+                Some("Platform readiness needs the app's data folder.".to_string());
+            cx.notify();
+            return;
+        };
+        let services = self.host.read(cx).panel_services();
+        self.onboarding_ui.platform.busy = true;
+        self.onboarding_ui.platform.error = None;
+        cx.notify();
+        spawn_polled(
+            cx,
+            move || services.platform_readiness(&environment.env),
+            |this, readiness, cx| {
+                this.onboarding_ui.platform.busy = false;
+                this.onboarding_ui.platform.readiness = Some(readiness);
+                this.onboarding_ui.platform.error = None;
+                cx.notify();
+            },
+        );
+    }
+
+    #[cfg(not(windows))]
     pub(super) fn onboarding_ready(&self) -> bool {
         let addon_ready = self
             .onboarding_ui
@@ -616,6 +700,18 @@ impl MainWindow {
         self.onboarding_ui.key_present && addon_ready && self.onboarding_ui.snippet.generated
     }
 
+    #[cfg(windows)]
+    pub(super) fn onboarding_ready(&self) -> bool {
+        let platform_ready = self
+            .onboarding_ui
+            .platform
+            .readiness
+            .as_ref()
+            .is_some_and(|readiness| readiness.ready);
+        windows_setup_ready(self.onboarding_ui.key_present, platform_ready)
+    }
+
+    #[cfg(not(windows))]
     pub(super) fn onboarding_missing_items(&self) -> Vec<&'static str> {
         let addon_ready = self
             .onboarding_ui
@@ -636,12 +732,29 @@ impl MainWindow {
         missing
     }
 
+    #[cfg(windows)]
+    pub(super) fn onboarding_missing_items(&self) -> Vec<&'static str> {
+        let platform_ready = self
+            .onboarding_ui
+            .platform
+            .readiness
+            .as_ref()
+            .is_some_and(|readiness| readiness.ready);
+        windows_missing_setup_items(self.onboarding_ui.key_present, platform_ready)
+    }
+
     fn onboarding_finish(&mut self, cx: &mut Context<Self>) {
         if !self.onboarding_ready() {
             let missing = self.onboarding_missing_items().join(", ");
-            self.onboarding_ui.action_error = Some(format!(
+            #[cfg(not(windows))]
+            let message = format!(
                 "Setup is not ready yet: add {missing}. You can skip for now and continue setup later from History or Settings."
-            ));
+            );
+            #[cfg(windows)]
+            let message = format!(
+                "Setup is not ready yet: still needed {missing}. You can skip for now and continue setup later from History or Settings."
+            );
+            self.onboarding_ui.action_error = Some(message);
             cx.notify();
             return;
         }
@@ -663,6 +776,7 @@ impl MainWindow {
     }
 }
 
+#[cfg(not(windows))]
 impl AddonUi {
     fn apply_install(&mut self, outcome: &AddonInstallView) {
         self.status = Some(outcome.status.clone());
@@ -677,6 +791,66 @@ impl AddonUi {
             self.install_notes
                 .push(format!("systemd user daemon-reload failed: {error}"));
         }
+    }
+}
+
+// ---- Windows onboarding copy and pure requirement helpers ----------------
+
+#[cfg(windows)]
+const WINDOWS_INTRO: &str = "A short guided first run for Windows: privacy and cost, API key, microphone and capture readiness, Right Alt dictation, diagnostics and startup. You can skip and come back from Settings.";
+#[cfg(windows)]
+const WINDOWS_PRIVACY_COST: &str = "Warp Scribe turns speech into text in the focused app using ElevenLabs Scribe. While you dictate, your microphone audio is sent to ElevenLabs for transcription and may count against your ElevenLabs plan or credits; review your ElevenLabs usage and pricing before relying on it.";
+#[cfg(windows)]
+const WINDOWS_PRIVACY_LOCAL: &str = "Verifying an API key uses the realtime session_started handshake with no audio upload. History stores text and metadata locally and never audio paths. Successful and empty takes delete their temporary WAV; failed takes stay in a private local spool for retry. Warp Scribe keeps its own history and recordings.";
+#[cfg(windows)]
+const WINDOWS_PLATFORM_NOTE: &str = "On Windows, Warp Scribe uses native audio capture and Unicode SendInput for text insertion. It does not install an input-method component, edit another app's configuration, or restart another service.";
+#[cfg(windows)]
+const WINDOWS_KEY_HELP: &str = "A new key is verified in memory with the realtime handshake (no audio upload) before it is stored in Warp Scribe's private key file, protected for your Windows user account with DPAPI. It is never displayed after entry. If ELEVENLABS_API_KEY is set, it wins and is not copied.";
+#[cfg(windows)]
+const WINDOWS_CAPTURE_HELP: &str = "Warp Scribe records through native Windows audio capture when you hold Right Alt. Connect or enable a microphone, choose the input in Windows Sound settings, and allow microphone access for desktop apps before dictating. The readiness check below only asks Windows whether a default capture input exists; it does not open the microphone, record sound, or test your speech.";
+#[cfg(windows)]
+const WINDOWS_RIGHT_ALT_HELP: &str = "Press and hold the physical Right Alt key by itself in a normal desktop text field to start dictating; release it to stop. No separate shortcut file needs to be generated or loaded. Other keys or modifiers cancel the trigger.";
+#[cfg(windows)]
+const WINDOWS_ALTGR_HELP: &str = "AltGr and keyboard-layout chords keep typing their characters and do not start a take; the key is never swallowed. An unusually slow chord pressed after Right Alt has already triggered a hold can still start and immediately cancel a take.";
+#[cfg(windows)]
+const WINDOWS_INSERTION_HELP: &str = "Final committed segments are typed into the focused app as Unicode text with SendInput, independent of keyboard layout, so Turkish characters and emoji are supported. Insertion happens only while the original external target window still has focus.";
+#[cfg(windows)]
+const WINDOWS_PREEDIT_HELP: &str = "Volatile partial transcripts stay in the Warp Scribe overlay only. In-target live preedit is not supported on Windows; the Live preedit setting is inert, and apps should not expect underlined text while you speak.";
+#[cfg(windows)]
+const WINDOWS_FOCUS_HELP: &str = "Warp Scribe runs as a standard desktop app. Elevated or administrator windows, UAC and secure-desktop prompts, and Warp Scribe's own windows are never injection targets. If focus changes, the target cannot be confirmed, or insertion fails, the uncommitted remainder is copied to the clipboard once for you to paste yourself. No blind insertion or synthetic paste chord is sent.";
+#[cfg(windows)]
+const WINDOWS_READY_TEXT: &str =
+    "Setup ready: your API key is present and native Windows input and capture support is ready.";
+#[cfg(windows)]
+const WINDOWS_SKIP_HINT: &str = "Skipping leaves setup not complete; History keeps a Continue setup link, and you can reopen setup from Settings. Finishing records setup as complete; it never blocks the tray or quit.";
+
+/// The Windows Finish gate: only the key and native platform readiness count.
+/// Addon state, service restarts and generated shortcut files never appear.
+#[cfg(windows)]
+fn windows_setup_ready(key_present: bool, platform_ready: bool) -> bool {
+    key_present && platform_ready
+}
+
+#[cfg(windows)]
+fn windows_missing_setup_items(key_present: bool, platform_ready: bool) -> Vec<&'static str> {
+    let mut missing = Vec::new();
+    if !key_present {
+        missing.push("an API key");
+    }
+    if !platform_ready {
+        missing.push("Windows input and capture support");
+    }
+    missing
+}
+
+#[cfg(windows)]
+fn windows_autostart_description(executable: Option<&std::path::Path>) -> String {
+    match executable {
+        Some(executable) => format!(
+            "Default on: starts Warp Scribe in the background at Windows sign-in by launching {} with --background. Turning it off removes the startup entry. Changing it takes effect live.",
+            executable.display()
+        ),
+        None => "Default on: starts Warp Scribe in the background at Windows sign-in. Turning it off removes the startup entry. Changing it takes effect live.".to_string(),
     }
 }
 
@@ -746,7 +920,22 @@ impl MainWindow {
     ) -> AnyElement {
         self.onboarding_clear_pending_input(window, cx);
         self.ensure_onboarding_loaded(cx);
+        #[cfg(windows)]
+        {
+            self.render_windows_onboarding_page(window, cx)
+        }
+        #[cfg(not(windows))]
+        {
+            self.render_linux_onboarding_page(window, cx)
+        }
+    }
 
+    #[cfg(not(windows))]
+    fn render_linux_onboarding_page(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let ready = self.onboarding_ready();
         let missing = self.onboarding_missing_items();
         let addon_restart_needed = self
@@ -1452,6 +1641,529 @@ impl MainWindow {
     }
 }
 
+#[cfg(windows)]
+impl MainWindow {
+    fn render_windows_onboarding_page(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let ready = self.onboarding_ready();
+        let missing = self.onboarding_missing_items();
+        let ready_selector = if ready {
+            "onboarding-ready"
+        } else {
+            "onboarding-not-ready"
+        };
+        let ready_text = if ready {
+            WINDOWS_READY_TEXT.to_string()
+        } else {
+            format!("Not ready yet: still needed {}.", missing.join(", "))
+        };
+        let ready_text_column = div().flex().flex_col().gap_1().min_w_0().child(
+            div()
+                .text_size(px(theme::font_body()))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if ready {
+                    palette::SUCCESS_BRIGHT
+                } else {
+                    palette::WARN
+                })
+                .whitespace_normal()
+                .child(ready_text),
+        );
+
+        let mut content = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .w_full()
+            .min_w_0()
+            .max_w(px(shell::READING_WIDTH))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(theme::font_screen_title()))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text())
+                            .child("Set up Warp Scribe"),
+                    )
+                    .child(
+                        div()
+                            .whitespace_normal()
+                            .text_size(px(theme::font_body()))
+                            .text_color(theme::text_dim())
+                            .child(WINDOWS_INTRO),
+                    ),
+            )
+            .child(
+                div()
+                    .debug_selector(move || ready_selector.to_string())
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(if ready {
+                        palette::SUCCESS_BRIGHT
+                    } else {
+                        palette::WARN
+                    })
+                    .bg(theme::well())
+                    .p_3()
+                    .child(ready_text_column),
+            );
+
+        // 1. Welcome, cost and privacy disclosure.
+        content = content.child(
+            card("onboarding-welcome", "Welcome to Warp Scribe").child(
+                div()
+                    .debug_selector(|| "onboarding-privacy-disclosure".into())
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .whitespace_normal()
+                            .text_size(px(theme::font_body()))
+                            .text_color(theme::text())
+                            .child(WINDOWS_PRIVACY_COST),
+                    )
+                    .child(
+                        div()
+                            .whitespace_normal()
+                            .text_size(px(theme::font_body()))
+                            .text_color(theme::text_dim())
+                            .child(WINDOWS_PRIVACY_LOCAL),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| "onboarding-windows-platform-note".into())
+                            .whitespace_normal()
+                            .text_size(px(theme::font_body()))
+                            .text_color(theme::text_dim())
+                            .child(WINDOWS_PLATFORM_NOTE),
+                    ),
+            ),
+        );
+
+        // 2. API key.
+        let key_status = self.onboarding_key_status_text();
+        let key_busy = self.onboarding_ui.key_busy;
+        let key_present = self.onboarding_ui.key_present;
+        let key_input = self.onboarding_ui.key_input.clone();
+        let key_error = self.onboarding_ui.key_error.clone();
+        let key_notice = self.onboarding_ui.key_notice.clone();
+        let key_verified = self.onboarding_ui.key_verified.clone();
+        let key_warnings = self.onboarding_ui.key_warnings.clone();
+        let verify_save = self.onboarding_action_button(
+            "onboarding-key-verify-save",
+            if key_busy {
+                "Verifying…"
+            } else {
+                "Verify & save"
+            },
+            warpui_kit_core::controls::BtnKind::Primary(theme::on_accent()),
+            !key_busy,
+            "key_verify_save",
+            cx,
+            |this, cx| this.onboarding_start_verify_save_key(cx),
+        );
+        let verify_current = self.onboarding_action_button(
+            "onboarding-key-verify-current",
+            if key_busy {
+                "Verifying…"
+            } else {
+                "Verify current key"
+            },
+            warpui_kit_core::controls::BtnKind::Chip,
+            key_present && !key_busy,
+            "key_verify_current",
+            cx,
+            |this, cx| this.onboarding_start_verify_current_key(cx),
+        );
+        let mut key_card = card("onboarding-key", "API key")
+            .child(
+                div()
+                    .debug_selector(|| "onboarding-key-status".into())
+                    .whitespace_normal()
+                    .text_size(px(theme::font_body()))
+                    .text_color(theme::text())
+                    .child(key_status),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "onboarding-key-storage-note".into())
+                    .whitespace_normal()
+                    .text_size(px(theme::font_meta()))
+                    .text_color(theme::text_dim())
+                    .child(WINDOWS_KEY_HELP),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(div().flex_1().min_w_0().child(field::text(
+                        "onboarding-field-api_key",
+                        &key_input,
+                        window,
+                        cx,
+                    )))
+                    .child(verify_save),
+            )
+            .child(div().flex().flex_row().child(verify_current));
+        if let Some(error) = key_error {
+            key_card = key_card.child(message_line(
+                "onboarding-key-error".into(),
+                error,
+                palette::DANGER,
+            ));
+        }
+        if let Some(notice) = key_notice {
+            key_card = key_card.child(message_line(
+                "onboarding-key-notice".into(),
+                notice,
+                palette::SUCCESS_BRIGHT,
+            ));
+        } else if key_verified.is_some() {
+            key_card = key_card.child(message_line(
+                "onboarding-key-verified".into(),
+                "The key has been verified.".to_string(),
+                theme::text_dim(),
+            ));
+        }
+        if !key_warnings.is_empty() {
+            key_card = key_card.child(message_line(
+                "onboarding-key-warnings".into(),
+                key_warnings.join(" "),
+                palette::WARN,
+            ));
+        }
+        content = content.child(key_card);
+
+        // 3. Microphone and native capture readiness (guidance, never a
+        // hardware gate on Finish).
+        let platform_view = self.onboarding_ui.platform.readiness.clone();
+        let platform_error = self
+            .onboarding_ui
+            .platform
+            .error
+            .clone()
+            .or_else(|| self.onboarding_ui.load_error.clone());
+        let platform_busy = self.onboarding_ui.platform.busy
+            || (self.onboarding_ui.loading && platform_view.is_none());
+        let platform_refresh = self.onboarding_action_button(
+            "onboarding-platform-refresh",
+            if platform_busy {
+                "Checking…"
+            } else {
+                "Check again"
+            },
+            warpui_kit_core::controls::BtnKind::Chip,
+            !platform_busy,
+            "platform_refresh",
+            cx,
+            |this, cx| this.onboarding_refresh_platform_readiness(cx),
+        );
+        let mut capture_card = card("onboarding-capture", "Microphone and capture").child(
+            div()
+                .debug_selector(|| "onboarding-capture-guidance".into())
+                .whitespace_normal()
+                .text_size(px(theme::font_meta()))
+                .text_color(theme::text_dim())
+                .child(WINDOWS_CAPTURE_HELP),
+        );
+        if let Some(readiness) = platform_view.as_ref() {
+            let mut status = div()
+                .debug_selector(|| "onboarding-platform-readiness".into())
+                .flex()
+                .flex_col()
+                .gap_1()
+                .w_full()
+                .min_w_0()
+                .child(
+                    div()
+                        .whitespace_normal()
+                        .text_size(px(theme::font_body()))
+                        .text_color(if readiness.ready {
+                            theme::text()
+                        } else {
+                            palette::DANGER
+                        })
+                        .child(readiness.summary.clone()),
+                );
+            for (index, note) in readiness.notes.iter().enumerate() {
+                let sel = format!("onboarding-platform-note-{index}");
+                let selector = SharedString::from(sel.clone());
+                status = status.child(
+                    div()
+                        .id(selector)
+                        .debug_selector(move || sel.clone())
+                        .whitespace_normal()
+                        .text_size(px(theme::font_meta()))
+                        .text_color(theme::text_dim())
+                        .child(note.clone()),
+                );
+            }
+            capture_card = capture_card.child(status);
+        }
+        if let Some(error) = platform_error {
+            capture_card = capture_card.child(message_line(
+                "onboarding-platform-error".into(),
+                error,
+                palette::DANGER,
+            ));
+        } else if platform_view.is_none() {
+            capture_card = capture_card.child(
+                div()
+                    .debug_selector(|| "onboarding-platform-checking".into())
+                    .whitespace_normal()
+                    .text_size(px(theme::font_body()))
+                    .text_color(theme::text())
+                    .child("Checking native Windows input and capture readiness…"),
+            );
+        }
+        capture_card = capture_card.child(div().flex().flex_row().child(platform_refresh));
+        content = content.child(capture_card);
+
+        // 4. Built-in Right Alt trigger, guarded Unicode insertion and focus /
+        // clipboard limits.
+        let right_alt_card = card("onboarding-right-alt", "Right Alt and text insertion")
+            .child(
+                div()
+                    .text_size(px(theme::font_meta()))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::text())
+                    .child("Hold physical Right Alt to dictate"),
+            )
+            .child(message_line(
+                "onboarding-right-alt-guidance".into(),
+                WINDOWS_RIGHT_ALT_HELP.to_string(),
+                theme::text_dim(),
+            ))
+            .child(
+                div()
+                    .text_size(px(theme::font_meta()))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::text())
+                    .child("AltGr and layout chords"),
+            )
+            .child(message_line(
+                "onboarding-altgr-guidance".into(),
+                WINDOWS_ALTGR_HELP.to_string(),
+                theme::text_dim(),
+            ))
+            .child(
+                div()
+                    .text_size(px(theme::font_meta()))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::text())
+                    .child("Final text and overlay previews"),
+            )
+            .child(message_line(
+                "onboarding-insertion-guidance".into(),
+                WINDOWS_INSERTION_HELP.to_string(),
+                theme::text_dim(),
+            ))
+            .child(message_line(
+                "onboarding-preedit-guidance".into(),
+                WINDOWS_PREEDIT_HELP.to_string(),
+                theme::text_dim(),
+            ))
+            .child(
+                div()
+                    .text_size(px(theme::font_meta()))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::text())
+                    .child("Focus, elevation and clipboard fallback"),
+            )
+            .child(message_line(
+                "onboarding-focus-guidance".into(),
+                WINDOWS_FOCUS_HELP.to_string(),
+                theme::text_dim(),
+            ));
+        content = content.child(right_alt_card);
+
+        // 5. Diagnostics.
+        let doctor_busy = self.onboarding_ui.doctor.busy;
+        let doctor_refresh = self.onboarding_action_button(
+            "onboarding-doctor-refresh",
+            if doctor_busy {
+                "Running…"
+            } else {
+                "Refresh diagnostics"
+            },
+            warpui_kit_core::controls::BtnKind::Chip,
+            !doctor_busy,
+            "doctor_refresh",
+            cx,
+            |this, cx| this.onboarding_refresh_doctor(cx),
+        );
+        let mut diagnostics_card = card("onboarding-diagnostics", "Diagnostics").child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(doctor_refresh),
+        );
+        if let Some(error) = self.onboarding_ui.doctor.error.clone() {
+            diagnostics_card = diagnostics_card.child(message_line(
+                "onboarding-doctor-error".into(),
+                error,
+                palette::DANGER,
+            ));
+        } else if let Some(report) = self.onboarding_ui.doctor.report.clone() {
+            diagnostics_card = diagnostics_card.child(message_line(
+                "onboarding-doctor-summary".into(),
+                doctor_summary(&report),
+                if report.failed() {
+                    palette::DANGER
+                } else {
+                    theme::text_dim()
+                },
+            ));
+            diagnostics_card =
+                diagnostics_card.child(render_doctor_checks(&report, "onboarding-doctor"));
+        } else if self.onboarding_ui.doctor.busy || self.onboarding_ui.loading {
+            diagnostics_card = diagnostics_card.child(
+                div()
+                    .text_size(px(theme::font_meta()))
+                    .text_color(theme::text_dim())
+                    .child("Running read-only diagnostics…"),
+            );
+        }
+        content = content.child(diagnostics_card);
+
+        // 6. Per-user background startup and finish/skip actions.
+        let (start_at_login, executable) = {
+            let host = self.host.read(cx);
+            (
+                host.settings().start_at_login,
+                host.environment()
+                    .map(|environment| environment.executable.clone()),
+            )
+        };
+        let autostart_desc = windows_autostart_description(executable.as_deref());
+        let entity = cx.entity();
+        let autostart_row = kit::switch_row_with_desc(
+            "onboarding-switch-start-at-login",
+            "Start at login",
+            "onboarding-row-start_at_login",
+            autostart_desc,
+            start_at_login,
+            true,
+            move |on, _window, cx| {
+                entity.update(cx, |this, cx| {
+                    this.settings_apply_bool("start_at_login", *on, cx);
+                });
+            },
+        );
+        let finish = self.onboarding_action_button(
+            "onboarding-finish",
+            "Finish setup",
+            warpui_kit_core::controls::BtnKind::Primary(theme::on_accent()),
+            // Activatable even when incomplete so Finish gives the inline
+            // not-ready sentence instead of a silent dead button.
+            true,
+            "finish",
+            cx,
+            |this, cx| this.onboarding_finish(cx),
+        );
+        let skip = self.onboarding_action_button(
+            "onboarding-skip",
+            "Skip for now",
+            warpui_kit_core::controls::BtnKind::Chip,
+            true,
+            "skip",
+            cx,
+            |this, cx| this.onboarding_skip(cx),
+        );
+        let mut action_card = card("onboarding-actions", "Ready to dictate?").child(autostart_row);
+        if !missing.is_empty() {
+            let mut list = div()
+                .debug_selector(|| "onboarding-missing".into())
+                .flex()
+                .flex_col()
+                .gap_1()
+                .w_full()
+                .min_w_0();
+            for (index, item) in missing.iter().enumerate() {
+                let sel = format!("onboarding-missing-{index}");
+                let selector = SharedString::from(sel.clone());
+                list = list.child(
+                    div()
+                        .id(selector)
+                        .debug_selector(move || sel.clone())
+                        .text_size(px(theme::font_meta()))
+                        .text_color(theme::text_dim())
+                        .child(format!("Still needed: {item}")),
+                );
+            }
+            action_card = action_card.child(list);
+        }
+        if let Some(error) = self.onboarding_ui.action_error.clone() {
+            action_card = action_card.child(message_line(
+                "onboarding-action-error".into(),
+                error,
+                palette::DANGER,
+            ));
+        }
+        action_card = action_card
+            .child(
+                div()
+                    .debug_selector(|| "onboarding-skip-hint".into())
+                    .whitespace_normal()
+                    .text_size(px(theme::font_meta()))
+                    .text_color(theme::text_dim())
+                    .child(WINDOWS_SKIP_HINT),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(finish)
+                    .child(skip),
+            );
+        content = content.child(action_card);
+
+        let page = div()
+            .debug_selector(|| "scribe-onboarding-page".into())
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .bg(theme::surface())
+            .child(
+                div()
+                    .id("scribe-onboarding-scroll")
+                    .debug_selector(|| "scribe-onboarding-scroll".into())
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.onboarding_ui.scroll)
+                    .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, window, cx| {
+                        scroll::consume_wheel(&this.onboarding_ui.scroll, event, window, cx);
+                    }))
+                    .p(px(shell::DETAIL_PADDING))
+                    .child(content),
+            );
+        page.into_any_element()
+    }
+}
+
 // ---- probe accessors (read-only) -------------------------------------------
 
 impl MainWindow {
@@ -1547,5 +2259,112 @@ impl MainWindow {
     #[doc(hidden)]
     pub fn onboarding_loaded(&self) -> bool {
         self.onboarding_ui.loaded
+    }
+
+    #[cfg(windows)]
+    #[doc(hidden)]
+    pub fn onboarding_platform_readiness(&self) -> Option<PlatformReadinessView> {
+        self.onboarding_ui.platform.readiness.clone()
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_finish_requires_only_the_key_and_platform_readiness() {
+        assert!(windows_setup_ready(true, true));
+        assert!(!windows_setup_ready(false, true));
+        assert!(!windows_setup_ready(true, false));
+        assert!(!windows_setup_ready(false, false));
+
+        assert!(windows_missing_setup_items(true, true).is_empty());
+        assert_eq!(windows_missing_setup_items(false, true), vec!["an API key"]);
+        assert_eq!(
+            windows_missing_setup_items(true, false),
+            vec!["Windows input and capture support"]
+        );
+        assert_eq!(
+            windows_missing_setup_items(false, false),
+            vec!["an API key", "Windows input and capture support"]
+        );
+    }
+
+    #[test]
+    fn windows_onboarding_copy_is_platform_honest() {
+        let copy = [
+            WINDOWS_INTRO,
+            WINDOWS_PRIVACY_COST,
+            WINDOWS_PRIVACY_LOCAL,
+            WINDOWS_PLATFORM_NOTE,
+            WINDOWS_KEY_HELP,
+            WINDOWS_CAPTURE_HELP,
+            WINDOWS_RIGHT_ALT_HELP,
+            WINDOWS_ALTGR_HELP,
+            WINDOWS_INSERTION_HELP,
+            WINDOWS_PREEDIT_HELP,
+            WINDOWS_FOCUS_HELP,
+            WINDOWS_READY_TEXT,
+            WINDOWS_SKIP_HINT,
+        ]
+        .join("\n")
+        .to_ascii_lowercase();
+        for linux_only in [
+            "fcitx",
+            "hyprland",
+            "hypr",
+            "wayland",
+            "systemd",
+            "d-bus",
+            "dbus",
+            "mpris",
+            "pw-play",
+            "wl-copy",
+            "freedesktop",
+            "xdg",
+            "~/.config",
+            "0600",
+        ] {
+            assert!(
+                !copy.contains(linux_only),
+                "Windows onboarding copy still mentions {linux_only}"
+            );
+        }
+
+        assert!(WINDOWS_KEY_HELP.contains("DPAPI"));
+        assert!(WINDOWS_KEY_HELP.contains("no audio upload"));
+        assert!(WINDOWS_CAPTURE_HELP.contains("native Windows audio capture"));
+        assert!(WINDOWS_CAPTURE_HELP.contains("does not open the microphone"));
+        assert!(WINDOWS_RIGHT_ALT_HELP.contains("physical Right Alt"));
+        assert!(WINDOWS_ALTGR_HELP.contains("AltGr"));
+        assert!(WINDOWS_ALTGR_HELP.contains("never swallowed"));
+        assert!(WINDOWS_INSERTION_HELP.contains("Unicode"));
+        assert!(WINDOWS_INSERTION_HELP.contains("SendInput"));
+        assert!(WINDOWS_INSERTION_HELP.contains("original external target"));
+        assert!(WINDOWS_PREEDIT_HELP.contains("overlay only"));
+        assert!(WINDOWS_PREEDIT_HELP.contains("not supported on Windows"));
+        assert!(WINDOWS_PREEDIT_HELP.contains("inert"));
+        assert!(WINDOWS_FOCUS_HELP.contains("Elevated"));
+        assert!(WINDOWS_FOCUS_HELP.contains("UAC"));
+        assert!(WINDOWS_FOCUS_HELP.contains("secure-desktop"));
+        assert!(WINDOWS_FOCUS_HELP.contains("own windows"));
+        assert!(WINDOWS_FOCUS_HELP.contains("clipboard once"));
+        assert!(WINDOWS_FOCUS_HELP.contains("No blind insertion"));
+        assert!(WINDOWS_FOCUS_HELP.contains("synthetic paste chord"));
+    }
+
+    #[test]
+    fn windows_autostart_guidance_names_the_executable_and_background_flag() {
+        let with_executable = windows_autostart_description(Some(std::path::Path::new(
+            r"C:\Program Files\Warp Scribe\warp-scribe.exe",
+        )));
+        assert!(with_executable.contains("Windows sign-in"));
+        assert!(with_executable.contains(r"C:\Program Files\Warp Scribe\warp-scribe.exe"));
+        assert!(with_executable.contains("--background"));
+        assert!(with_executable.contains("removes the startup entry"));
+        let fallback = windows_autostart_description(None);
+        assert!(fallback.contains("Windows sign-in"));
+        assert!(!fallback.contains("--background"));
     }
 }

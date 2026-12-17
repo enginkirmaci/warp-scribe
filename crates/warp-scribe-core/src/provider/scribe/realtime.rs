@@ -437,7 +437,22 @@ fn map_transport(error: tungstenite::Error, key: &ApiKey) -> ProviderError {
                 .map(|body| String::from_utf8_lossy(body).trim().to_string())
                 .filter(|body| !body.is_empty())
                 .unwrap_or_else(|| response.status().to_string());
-            let message = truncate(redact_secret(&raw, key.expose()), 200);
+            // A rejection body is untrusted remote text. Remove every control
+            // character and collapse runs before it can reach a log line or a
+            // toast body. The allowlisted model-rejection phrase remains plain
+            // printable text, and a reflected key is still redacted below.
+            let printable: String = raw
+                .chars()
+                .map(|character| {
+                    if character.is_control() {
+                        ' '
+                    } else {
+                        character
+                    }
+                })
+                .collect();
+            let one_line = printable.split_whitespace().collect::<Vec<_>>().join(" ");
+            let message = truncate(redact_secret(&one_line, key.expose()), 200);
             ProviderError::Handshake { status, message }
         }
         tungstenite::Error::Io(error) => {

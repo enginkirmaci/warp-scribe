@@ -4,19 +4,26 @@
 
 use std::collections::VecDeque;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
+#[cfg(unix)]
 use warp_scribe_core::audio::{
-    AudioError, CHANNELS, CHUNK_BYTES, CHUNK_DURATION, CHUNK_SAMPLES, PRE_ROLL_CHUNKS,
-    PW_RECORD_ARGS, PreRoll, PwRecord, SAMPLE_RATE, STOP_GRACE, ScriptedSource, SoundSource,
-    pw_record_command,
+    AudioError, CHUNK_BYTES, PW_RECORD_ARGS, PwRecord, STOP_GRACE, pw_record_command,
+};
+use warp_scribe_core::audio::{
+    CHANNELS, CHUNK_DURATION, CHUNK_SAMPLES, PRE_ROLL_CHUNKS, PreRoll, SAMPLE_RATE, ScriptedSource,
+    SoundSource,
 };
 use warp_scribe_core::spool::{
     Spool, SpoolAction, TakeOutcome, is_retry_candidate, newest_failed_take, scan_recordings,
     settle_path, spool_action, spool_finalised,
 };
 
+#[cfg(unix)]
 fn raw(samples: &[i16]) -> Vec<u8> {
     samples
         .iter()
@@ -24,6 +31,7 @@ fn raw(samples: &[i16]) -> Vec<u8> {
         .collect()
 }
 
+#[cfg(unix)]
 fn script(body: &str) -> tokio::process::Command {
     let mut command = tokio::process::Command::new("sh");
     command.args(["-c", body]);
@@ -43,6 +51,7 @@ fn u16_at(bytes: &[u8], offset: usize) -> u16 {
 // ---------------------------------------------------------------------------
 
 #[test]
+#[cfg(unix)]
 fn production_command_uses_the_exact_long_options() {
     let command = pw_record_command();
     let args: Vec<_> = command
@@ -76,6 +85,7 @@ fn production_command_uses_the_exact_long_options() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn chunks_are_exactly_100_ms_and_the_last_is_short() {
     let dir = tempfile::tempdir().unwrap();
     let mut samples = vec![0i16; CHUNK_SAMPLES + 5];
@@ -95,6 +105,7 @@ async fn chunks_are_exactly_100_ms_and_the_last_is_short() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn a_fake_pw_record_executable_receives_the_command_and_audio_flows() {
     let dir = tempfile::tempdir().unwrap();
     let data_path = dir.path().join("raw");
@@ -124,6 +135,7 @@ async fn a_fake_pw_record_executable_receives_the_command_and_audio_flows() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn an_early_exit_reports_the_last_stderr_line_and_never_stdout() {
     let dir = tempfile::tempdir().unwrap();
     let command = script(
@@ -142,6 +154,7 @@ async fn an_early_exit_reports_the_last_stderr_line_and_never_stdout() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn a_missing_program_is_a_typed_error() {
     let mut command = tokio::process::Command::new("/nonexistent/pw-record");
     command.arg("--rate");
@@ -153,6 +166,7 @@ async fn a_missing_program_is_a_typed_error() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn max_session_ends_the_source_without_an_error() {
     let dir = tempfile::tempdir().unwrap();
     let data_path = dir.path().join("raw");
@@ -166,6 +180,7 @@ async fn max_session_ends_the_source_without_an_error() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn stop_is_bounded_even_when_the_child_ignores_sigint() {
     let command = script("trap '' INT; while true; do sleep 0.1; done");
     let mut source = PwRecord::from_command(command, None).unwrap();
@@ -181,6 +196,7 @@ async fn stop_is_bounded_even_when_the_child_ignores_sigint() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
 async fn a_clean_source_end_returns_none() {
     let dir = tempfile::tempdir().unwrap();
     let data_path = dir.path().join("raw");
@@ -271,19 +287,34 @@ fn wav_is_16khz_mono_16bit_and_private() {
     assert_eq!(bytes.len(), 44 + 6);
 
     let samples: Vec<i16> = bytes[44..]
-        .chunks_exact(2)
-        .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| i16::from_le_bytes(*pair))
         .collect();
     assert_eq!(samples, vec![1, -2, 300]);
 
-    assert_eq!(
-        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
-    assert_eq!(
-        fs::metadata(&recordings).unwrap().permissions().mode() & 0o777,
-        0o700
-    );
+    #[cfg(unix)]
+    {
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(&recordings).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+    #[cfg(windows)]
+    {
+        assert!(warp_scribe_core::windows_support::has_owner_only_acl(
+            &path, false
+        ));
+        assert!(warp_scribe_core::windows_support::has_owner_only_acl(
+            &recordings,
+            true
+        ));
+    }
     assert!(spool_finalised(&path));
 }
 
@@ -409,8 +440,12 @@ fn symlinks_non_wavs_unfinished_and_finished_takes_are_not_retry_candidates() {
     std::thread::sleep(Duration::from_millis(20));
 
     // A symlink to a valid WAV is never a candidate.
-    let link = recordings.join("take-link.wav");
-    std::os::unix::fs::symlink(&first_path, &link).unwrap();
+    #[cfg(unix)]
+    let link = {
+        let link = recordings.join("take-link.wav");
+        std::os::unix::fs::symlink(&first_path, &link).unwrap();
+        link
+    };
     // Non-WAV files and a bogus .wav with bad header are ignored.
     fs::write(recordings.join("notes.txt"), "not audio").unwrap();
     fs::write(recordings.join("bogus.wav"), "not a wave file").unwrap();
@@ -420,6 +455,7 @@ fn symlinks_non_wavs_unfinished_and_finished_takes_are_not_retry_candidates() {
     let live_path = live.path().to_path_buf();
     std::thread::sleep(Duration::from_millis(20));
 
+    #[cfg(unix)]
     assert!(!is_retry_candidate(&link));
     assert!(!is_retry_candidate(&finished_path));
     assert!(!is_retry_candidate(&live_path));
@@ -440,6 +476,7 @@ fn symlinks_non_wavs_unfinished_and_finished_takes_are_not_retry_candidates() {
                 .into_owned()
         })
         .collect();
+    #[cfg(unix)]
     assert!(
         !names.iter().any(|name| name == "take-link.wav"),
         "symlink scanned: {names:?}"

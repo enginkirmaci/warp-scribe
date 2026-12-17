@@ -53,10 +53,13 @@ mod tests {
 
     #[test]
     fn the_shipped_license_is_mit_and_not_gpl() {
-        assert!(LICENSE.starts_with("MIT License\n"));
-        assert!(LICENSE.contains("Permission is hereby granted, free of charge"));
-        assert!(LICENSE.contains("THE SOFTWARE IS PROVIDED \"AS IS\""));
-        assert!(!LICENSE.contains("GNU General Public"));
+        // git checkout on Windows may materialize the tracked text with CRLF;
+        // the shipped licence is still the same MIT text.
+        let license = LICENSE.replace("\r\n", "\n");
+        assert!(license.starts_with("MIT License\n"));
+        assert!(license.contains("Permission is hereby granted, free of charge"));
+        assert!(license.contains("THE SOFTWARE IS PROVIDED \"AS IS\""));
+        assert!(!license.contains("GNU General Public"));
     }
 
     #[test]

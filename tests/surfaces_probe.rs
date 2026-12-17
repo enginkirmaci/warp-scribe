@@ -220,8 +220,16 @@ fn snapshot_of(settings: &Settings) -> SettingsSnapshot {
     )
 }
 
+/// Scratch-only process environment: Unix reads HOME, Windows prefers
+/// USERPROFILE; both point at the same temporary home so no probe can resolve
+/// the owner's real profile or ~/.warp.
+fn scratch_env(home: &std::path::Path) -> Env {
+    let home = home.to_string_lossy().into_owned();
+    Env::new([("HOME", home.clone()), ("USERPROFILE", home)])
+}
+
 fn scratch_environment(home: &std::path::Path, executable: &str) -> HostEnvironment {
-    let env = Env::new([("HOME", home.to_string_lossy().into_owned())]);
+    let env = scratch_env(home);
     let paths = Paths::discover(&env).expect("scratch paths");
     HostEnvironment {
         env,
@@ -963,7 +971,7 @@ fn about_lists_installed_siblings_copies_version_and_opens_the_mit_license(
 }
 
 fn write_settings(home: &std::path::Path, json: &str) -> (Paths, std::path::PathBuf) {
-    let env = Env::new([("HOME", home.to_string_lossy().into_owned())]);
+    let env = scratch_env(home);
     let paths = Paths::discover(&env).expect("scratch paths");
     std::fs::create_dir_all(&paths.config_dir).unwrap();
     std::fs::write(&paths.settings_file, json).unwrap();
@@ -994,7 +1002,7 @@ fn the_window_restores_its_box_and_persists_moves_preserving_unknown_settings(
     core.set_persist_window_box(true);
     core.set_settings_snapshot(SettingsSnapshot::new(&settings, &settings_file, false));
     let environment = HostEnvironment {
-        env: Env::new([("HOME", home.path().to_string_lossy().into_owned())]),
+        env: scratch_env(home.path()),
         paths: paths.clone(),
         executable: PathBuf::from("/opt/Warp Scribe/warp-scribe"),
     };
@@ -1022,9 +1030,20 @@ fn the_window_restores_its_box_and_persists_moves_preserving_unknown_settings(
     // The first start with start_at_login true writes the quoted autostart
     // entry for the running executable (login launches with --background).
     let entry = home.path().join(".config/autostart/warp-scribe.desktop");
-    let contents = std::fs::read_to_string(&entry).expect("autostart entry created");
-    assert!(contents.contains("Exec=\"/opt/Warp Scribe/warp-scribe\" --background"));
-    assert!(contents.contains("StartupWMClass=warp-scribe"));
+    #[cfg(not(windows))]
+    {
+        let contents = std::fs::read_to_string(&entry).expect("autostart entry created");
+        assert!(contents.contains("Exec=\"/opt/Warp Scribe/warp-scribe\" --background"));
+        assert!(contents.contains("StartupWMClass=warp-scribe"));
+    }
+    // Windows autostart is the per-user registry Run value. A headless probe
+    // never opts into the real registry (production main does), and no XDG
+    // entry is written either; the window-box persistence below is shared.
+    #[cfg(windows)]
+    assert!(
+        !entry.exists(),
+        "headless Windows probe writes no XDG autostart entry"
+    );
 
     // Resize; the next pump persists the new box and keeps the unknown key.
     cx.update_window(main, |_, window, _| {
@@ -1065,7 +1084,7 @@ fn window_box_saves_through_the_core_and_adopts_the_fresh_snapshot(cx: &mut Test
     core.set_persist_window_box(true);
     core.set_settings_snapshot(SettingsSnapshot::new(&settings, &settings_file, false));
     let environment = HostEnvironment {
-        env: Env::new([("HOME", home.path().to_string_lossy().into_owned())]),
+        env: scratch_env(home.path()),
         paths: paths.clone(),
         executable: PathBuf::from("/opt/Warp Scribe/warp-scribe"),
     };
@@ -1192,9 +1211,21 @@ fn autostart_and_close_to_tray_follow_live_settings(cx: &mut TestAppContext) {
     );
     assert!(main_window(&probe, cx).is_some());
     let entry = home.path().join(".config/autostart/warp-scribe.desktop");
+    // Linux headless probes exercise the real XDG entry under the injected
+    // scratch HOME. Windows autostart is the per-user registry Run value; the
+    // headless host deliberately never opts into the real registry (the
+    // shipped GUI does in main), so the live toggle is checked through the host
+    // settings cache and by proving no XDG or scratch file appears. The real
+    // registry registration is an owner-assisted/live Windows check.
+    #[cfg(not(windows))]
     assert!(
         entry.is_file(),
         "start_at_login=true creates the entry on first run"
+    );
+    #[cfg(windows)]
+    assert!(
+        !entry.exists(),
+        "headless Windows host must not write an XDG autostart entry"
     );
 
     // Turning start_at_login off removes the file live.
@@ -1208,7 +1239,7 @@ fn autostart_and_close_to_tray_follow_live_settings(cx: &mut TestAppContext) {
     pump(cx);
     assert!(
         !entry.exists(),
-        "start_at_login=false removes the entry live"
+        "start_at_login=false leaves no autostart entry behind"
     );
     assert!(
         !probe
@@ -1223,12 +1254,26 @@ fn autostart_and_close_to_tray_follow_live_settings(cx: &mut TestAppContext) {
             &Settings::default(),
         )));
     pump(cx);
+    #[cfg(not(windows))]
     assert_eq!(
         std::fs::read_to_string(&entry).unwrap(),
         warp_scribe_core::autostart::desktop_entry(std::path::Path::new(
             "/opt/Warp Scribe/warp-scribe"
         ))
     );
+    #[cfg(windows)]
+    {
+        assert!(
+            !entry.exists(),
+            "headless Windows host still writes no XDG entry when toggled on"
+        );
+        assert!(
+            probe
+                .host
+                .read_with(cx, |host, _| host.settings().start_at_login),
+            "the live start_at_login value still reaches the host cache"
+        );
+    }
 
     // close_to_tray defaults true: closing keeps the host/core alive; a live
     // settings change to false makes the next close take the explicit quit.

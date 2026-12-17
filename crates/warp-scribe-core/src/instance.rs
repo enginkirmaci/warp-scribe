@@ -8,7 +8,7 @@
 //! place as a recoverable diagnostic (pid + version); a stale file is simply
 //! locked again by the next instance.
 
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
@@ -48,10 +48,17 @@ impl InstanceLock {
             options.mode(0o600);
         }
         let mut file = options.open(path)?;
+        // The lock file lives beside the key and IPC endpoint; give it the
+        // same owner-only protected DACL as the other private files.
+        #[cfg(windows)]
+        if let Err(error) = crate::windows_support::apply_owner_only_acl(path, false) {
+            drop(file);
+            return Err(error);
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
         }
         match file.try_lock() {
             Ok(()) => {}

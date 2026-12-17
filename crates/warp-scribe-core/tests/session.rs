@@ -7,14 +7,18 @@
 
 use std::collections::VecDeque;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::sync::mpsc;
 
-use warp_scribe_core::audio::{AudioError, AudioFuture, PwRecord, SoundSource};
+#[cfg(unix)]
+use warp_scribe_core::audio::PwRecord;
+use warp_scribe_core::audio::{AudioError, AudioFuture, SoundSource};
 use warp_scribe_core::inject::{DictationVerb, InjectError, StartOutcome, StopOutcome};
 use warp_scribe_core::paths::Paths;
 use warp_scribe_core::provider::{
@@ -1095,10 +1099,12 @@ async fn update_keyterms_reaches_the_live_client() {
 async fn session_config_and_factories_come_from_settings() {
     let dir = tempfile::tempdir().unwrap();
     let paths = Paths::for_home(dir.path());
-    let mut settings = Settings::default();
-    settings.model = "scribe_v2_realtime".to_string();
-    settings.reconnect_context = false;
-    settings.max_session_secs = 120;
+    let settings = Settings {
+        model: "scribe_v2_realtime".to_string(),
+        reconnect_context: false,
+        max_session_secs: 120,
+        ..Settings::default()
+    };
 
     let mut config = SessionConfig::from_settings(&settings, &paths);
     assert_eq!(config.model, "scribe_v2_realtime");
@@ -1112,16 +1118,20 @@ async fn session_config_and_factories_come_from_settings() {
             .is_some_and(|player| player.enabled()),
         "from_settings installs a cue player following tones"
     );
-    let mut tones_off = Settings::default();
-    tones_off.tones = false;
+    let tones_off = Settings {
+        tones: false,
+        ..Settings::default()
+    };
     config.apply_settings(&tones_off);
     assert!(!config.cue_player.as_ref().unwrap().enabled());
     config.apply_settings(&settings);
     assert!(config.cue_player.as_ref().unwrap().enabled());
     let recordings_before = config.recordings_dir.clone();
-    let mut next = Settings::default();
-    next.model = "scribe_v3_live".to_string();
-    next.reconnect_context = true;
+    let next = Settings {
+        model: "scribe_v3_live".to_string(),
+        reconnect_context: true,
+        ..Settings::default()
+    };
     config.apply_settings(&next);
     assert_eq!(config.model, "scribe_v3_live");
     assert!(config.reconnect_context);
@@ -1145,24 +1155,26 @@ async fn session_config_and_factories_come_from_settings() {
 fn apply_settings_updates_the_session_and_forwards_to_every_hook() {
     let harness = harness(Options::default());
     let mut session = harness.session;
-    let mut settings = Settings::default();
-    settings.model = "scribe_v2_realtime".to_string();
-    settings.language = "tr".to_string();
-    settings.commit = "manual".to_string();
-    settings.vad_silence_threshold_secs = 1.0;
-    settings.keyterms = vec!["Warp".to_string(), "Scribe".to_string()];
-    settings.filter_background_audio = true;
-    settings.multilang_mode = true;
-    settings.keepalive_interval_ms = 500;
-    settings.reconnect_context = false;
-    settings.inject = InjectMode::Deferred;
-    settings.live_preedit = false;
-    settings.hold_live = false;
-    settings.clipboard = ClipboardMode::Restore;
-    settings.paste_settle_ms = 42;
-    settings.max_session_secs = 123;
-    settings.history_retention_days = 7;
-    settings.history_retention_entries = 50;
+    let settings = Settings {
+        model: "scribe_v2_realtime".to_string(),
+        language: "tr".to_string(),
+        commit: "manual".to_string(),
+        vad_silence_threshold_secs: 1.0,
+        keyterms: vec!["Warp".to_string(), "Scribe".to_string()],
+        filter_background_audio: true,
+        multilang_mode: true,
+        keepalive_interval_ms: 500,
+        reconnect_context: false,
+        inject: InjectMode::Deferred,
+        live_preedit: false,
+        hold_live: false,
+        clipboard: ClipboardMode::Restore,
+        paste_settle_ms: 42,
+        max_session_secs: 123,
+        history_retention_days: 7,
+        history_retention_entries: 50,
+        ..Settings::default()
+    };
 
     session.apply_settings(&settings);
 
@@ -1187,16 +1199,18 @@ fn apply_settings_updates_the_session_and_forwards_to_every_hook() {
 
 #[tokio::test]
 async fn production_capture_and_connector_apply_settings_for_the_next_take() {
-    let mut settings = Settings::default();
-    settings.model = "scribe_v2_realtime".to_string();
-    settings.language = "tr".to_string();
-    settings.commit = "manual".to_string();
-    settings.vad_silence_threshold_secs = 1.0;
-    settings.keyterms = vec!["Warp".to_string(), "Scribe".to_string()];
-    settings.filter_background_audio = true;
-    settings.multilang_mode = true;
-    settings.keepalive_interval_ms = 500;
-    settings.max_session_secs = 123;
+    let settings = Settings {
+        model: "scribe_v2_realtime".to_string(),
+        language: "tr".to_string(),
+        commit: "manual".to_string(),
+        vad_silence_threshold_secs: 1.0,
+        keyterms: vec!["Warp".to_string(), "Scribe".to_string()],
+        filter_background_audio: true,
+        multilang_mode: true,
+        keepalive_interval_ms: 500,
+        max_session_secs: 123,
+        ..Settings::default()
+    };
 
     let mut connector = RealtimeConnector::scribe(&Settings::default(), None);
     Connector::apply_settings(&mut connector, &settings);
@@ -1632,15 +1646,19 @@ async fn tones_false_silences_cues_and_live_apply_settings_toggles_them() {
     session.stop().await.unwrap();
     assert!(cues.try_recv().is_err(), "tones=false must silence cues");
 
-    let mut on = Settings::default();
-    on.tones = true;
+    let on = Settings {
+        tones: true,
+        ..Settings::default()
+    };
     session.apply_settings(&on);
     assert!(
         probe.enabled(),
         "settings_set tones=true enables the cue player"
     );
-    let mut off = Settings::default();
-    off.tones = false;
+    let off = Settings {
+        tones: false,
+        ..Settings::default()
+    };
     session.apply_settings(&off);
     assert!(
         !probe.enabled(),
@@ -1872,177 +1890,182 @@ async fn a_missing_key_is_a_readable_connect_error() {
 // Scripted process smoke tests (no real pw-record, no microphone)
 // ---------------------------------------------------------------------------
 
-struct ProcessFactory {
-    program: PathBuf,
-    pid_file: PathBuf,
-    max_session: Option<Duration>,
-}
+#[cfg(unix)]
+mod scripted_process {
+    use super::*;
 
-impl SourceFactory for ProcessFactory {
-    type Source = PwRecord;
-
-    fn open(&mut self) -> Result<Self::Source, AudioError> {
-        let mut command = tokio::process::Command::new(&self.program);
-        command.env("PIDFILE", &self.pid_file);
-        PwRecord::from_command(command, self.max_session)
+    struct ProcessFactory {
+        program: PathBuf,
+        pid_file: PathBuf,
+        max_session: Option<Duration>,
     }
-}
 
-fn process_factory(
-    dir: &std::path::Path,
-    script_body: &str,
-    max_session: Option<Duration>,
-) -> (ProcessFactory, PathBuf) {
-    let program = dir.join("pw-record");
-    fs::write(&program, format!("#!/bin/sh\n{script_body}\n")).unwrap();
-    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
-    let pid_file = dir.join("pw-record.pid");
-    (
-        ProcessFactory {
-            program,
-            pid_file: pid_file.clone(),
+    impl SourceFactory for ProcessFactory {
+        type Source = PwRecord;
+
+        fn open(&mut self) -> Result<Self::Source, AudioError> {
+            let mut command = tokio::process::Command::new(&self.program);
+            command.env("PIDFILE", &self.pid_file);
+            PwRecord::from_command(command, self.max_session)
+        }
+    }
+
+    fn process_factory(
+        dir: &std::path::Path,
+        script_body: &str,
+        max_session: Option<Duration>,
+    ) -> (ProcessFactory, PathBuf) {
+        let program = dir.join("pw-record");
+        fs::write(&program, format!("#!/bin/sh\n{script_body}\n")).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        let pid_file = dir.join("pw-record.pid");
+        (
+            ProcessFactory {
+                program,
+                pid_file: pid_file.clone(),
+                max_session,
+            },
+            pid_file,
+        )
+    }
+
+    fn read_pid(pid_file: &std::path::Path) -> u32 {
+        fs::read_to_string(pid_file)
+            .unwrap_or_default()
+            .trim()
+            .parse()
+            .unwrap_or(0)
+    }
+
+    async fn wait_for_pid(pid_file: &std::path::Path) -> u32 {
+        for _ in 0..200 {
+            let pid = read_pid(pid_file);
+            if pid > 0 {
+                return pid;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("the scripted pw-record did not write its pid file");
+    }
+
+    async fn wait_for_gone(pid: u32) {
+        for _ in 0..200 {
+            if !std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("scripted pw-record child {pid} is still alive (orphan)");
+    }
+
+    struct ProcessHarness {
+        session: Session<ProcessFactory, FakeConnector, FakeInjector, FakeEffects>,
+        events: mpsc::UnboundedSender<Event>,
+        effects: FakeEffects,
+        _recordings: tempfile::TempDir,
+    }
+
+    fn process_harness(max_session: Option<Duration>) -> (ProcessHarness, PathBuf) {
+        let recordings = tempfile::TempDir::new().unwrap();
+        let (factory, pid_file) = process_factory(
+            recordings.path(),
+            "echo $$ > \"$PIDFILE\"; exec sleep 30",
             max_session,
-        },
-        pid_file,
-    )
-}
-
-fn read_pid(pid_file: &std::path::Path) -> u32 {
-    fs::read_to_string(pid_file)
-        .unwrap_or_default()
-        .trim()
-        .parse()
-        .unwrap_or(0)
-}
-
-async fn wait_for_pid(pid_file: &std::path::Path) -> u32 {
-    for _ in 0..200 {
-        let pid = read_pid(pid_file);
-        if pid > 0 {
-            return pid;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        );
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let keyterms = Arc::new(Mutex::new(Vec::new()));
+        let client = FakeClient {
+            events: event_rx,
+            sent,
+            keyterms,
+            drained: Vec::new(),
+            drain_hang: false,
+            drain_started: None,
+        };
+        let effects = FakeEffects::default();
+        let session = Session::new(
+            factory,
+            FakeConnector {
+                client: Some(client),
+                reconnect_clients: VecDeque::new(),
+                reconnects: Arc::new(Mutex::new(Vec::new())),
+                delay: Duration::ZERO,
+                reconnect_delay: Duration::ZERO,
+                fail: false,
+                reconnect_fail: false,
+                reconnect_started: None,
+                applied: Arc::new(Mutex::new(Vec::new())),
+                batch_text: "retry metni".to_string(),
+            },
+            FakeInjector::default(),
+            effects.clone(),
+            SessionConfig {
+                model: "scribe_v3_live".to_string(),
+                reconnect_context: true,
+                recordings_dir: recordings.path().join("recordings"),
+                heartbeat: Duration::from_secs(60),
+                drain_timeout: Duration::from_secs(4),
+                cue_player: None,
+            },
+        );
+        (
+            ProcessHarness {
+                session,
+                events: event_tx,
+                effects,
+                _recordings: recordings,
+            },
+            pid_file,
+        )
     }
-    panic!("the scripted pw-record did not write its pid file");
-}
 
-async fn wait_for_gone(pid: u32) {
-    for _ in 0..200 {
-        if !std::path::Path::new(&format!("/proc/{pid}")).exists() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
+    #[tokio::test]
+    async fn a_scripted_capture_failure_leaves_no_orphan_pw_record_child() {
+        let (mut harness, pid_file) = process_harness(None);
+        harness
+            .events
+            .send(Ok(TranscriptEvent::SessionStarted {
+                session_id: "s-1".to_string(),
+            }))
+            .unwrap();
+        harness.session.start(DictationVerb::Toggle).await.unwrap();
+        let spool = harness.session.status().spool.unwrap();
+        let pid = wait_for_pid(&pid_file).await;
+        assert!(std::path::Path::new(&format!("/proc/{pid}")).exists());
+
+        harness
+            .events
+            .send(Err(ProviderError::Server(ServerError::new(
+                "quota_exceeded",
+            ))))
+            .unwrap();
+        assert!(harness.session.pump().await.is_err());
+        assert_eq!(harness.session.phase(), Phase::Error);
+        assert!(spool.exists(), "the failed take keeps its WAV for retry");
+        wait_for_gone(pid).await;
     }
-    panic!("scripted pw-record child {pid} is still alive (orphan)");
-}
 
-struct ProcessHarness {
-    session: Session<ProcessFactory, FakeConnector, FakeInjector, FakeEffects>,
-    events: mpsc::UnboundedSender<Event>,
-    effects: FakeEffects,
-    _recordings: tempfile::TempDir,
-}
+    #[tokio::test]
+    async fn a_max_session_take_stops_cleanly_without_an_orphan_or_error() {
+        let (mut harness, pid_file) = process_harness(Some(Duration::from_millis(50)));
+        harness
+            .events
+            .send(Ok(TranscriptEvent::SessionStarted {
+                session_id: "s-1".to_string(),
+            }))
+            .unwrap();
+        harness.session.start(DictationVerb::Toggle).await.unwrap();
+        let spool = harness.session.status().spool.unwrap();
+        let pid = wait_for_pid(&pid_file).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
 
-fn process_harness(max_session: Option<Duration>) -> (ProcessHarness, PathBuf) {
-    let recordings = tempfile::TempDir::new().unwrap();
-    let (factory, pid_file) = process_factory(
-        recordings.path(),
-        "echo $$ > \"$PIDFILE\"; exec sleep 30",
-        max_session,
-    );
-    let (event_tx, event_rx) = mpsc::unbounded_channel();
-    let sent = Arc::new(Mutex::new(Vec::new()));
-    let keyterms = Arc::new(Mutex::new(Vec::new()));
-    let client = FakeClient {
-        events: event_rx,
-        sent,
-        keyterms,
-        drained: Vec::new(),
-        drain_hang: false,
-        drain_started: None,
-    };
-    let effects = FakeEffects::default();
-    let session = Session::new(
-        factory,
-        FakeConnector {
-            client: Some(client),
-            reconnect_clients: VecDeque::new(),
-            reconnects: Arc::new(Mutex::new(Vec::new())),
-            delay: Duration::ZERO,
-            reconnect_delay: Duration::ZERO,
-            fail: false,
-            reconnect_fail: false,
-            reconnect_started: None,
-            applied: Arc::new(Mutex::new(Vec::new())),
-            batch_text: "retry metni".to_string(),
-        },
-        FakeInjector::default(),
-        effects.clone(),
-        SessionConfig {
-            model: "scribe_v3_live".to_string(),
-            reconnect_context: true,
-            recordings_dir: recordings.path().join("recordings"),
-            heartbeat: Duration::from_secs(60),
-            drain_timeout: Duration::from_secs(4),
-            cue_player: None,
-        },
-    );
-    (
-        ProcessHarness {
-            session,
-            events: event_tx,
-            effects,
-            _recordings: recordings,
-        },
-        pid_file,
-    )
-}
-
-#[tokio::test]
-async fn a_scripted_capture_failure_leaves_no_orphan_pw_record_child() {
-    let (mut harness, pid_file) = process_harness(None);
-    harness
-        .events
-        .send(Ok(TranscriptEvent::SessionStarted {
-            session_id: "s-1".to_string(),
-        }))
-        .unwrap();
-    harness.session.start(DictationVerb::Toggle).await.unwrap();
-    let spool = harness.session.status().spool.unwrap();
-    let pid = wait_for_pid(&pid_file).await;
-    assert!(std::path::Path::new(&format!("/proc/{pid}")).exists());
-
-    harness
-        .events
-        .send(Err(ProviderError::Server(ServerError::new(
-            "quota_exceeded",
-        ))))
-        .unwrap();
-    assert!(harness.session.pump().await.is_err());
-    assert_eq!(harness.session.phase(), Phase::Error);
-    assert!(spool.exists(), "the failed take keeps its WAV for retry");
-    wait_for_gone(pid).await;
-}
-
-#[tokio::test]
-async fn a_max_session_take_stops_cleanly_without_an_orphan_or_error() {
-    let (mut harness, pid_file) = process_harness(Some(Duration::from_millis(50)));
-    harness
-        .events
-        .send(Ok(TranscriptEvent::SessionStarted {
-            session_id: "s-1".to_string(),
-        }))
-        .unwrap();
-    harness.session.start(DictationVerb::Toggle).await.unwrap();
-    let spool = harness.session.status().spool.unwrap();
-    let pid = wait_for_pid(&pid_file).await;
-    tokio::time::sleep(Duration::from_millis(80)).await;
-
-    assert_eq!(harness.session.pump().await.unwrap(), Pump::Finished);
-    assert_eq!(harness.session.phase(), Phase::Idle);
-    assert!(harness.session.status().last_error.is_none());
-    assert!(harness.session.status().spool.is_none());
-    assert!(!spool.exists());
-    assert!(harness.effects.calls().contains(&"no_speech".to_string()));
-    wait_for_gone(pid).await;
+        assert_eq!(harness.session.pump().await.unwrap(), Pump::Finished);
+        assert_eq!(harness.session.phase(), Phase::Idle);
+        assert!(harness.session.status().last_error.is_none());
+        assert!(harness.session.status().spool.is_none());
+        assert!(!spool.exists());
+        assert!(harness.effects.calls().contains(&"no_speech".to_string()));
+        wait_for_gone(pid).await;
+    }
 }

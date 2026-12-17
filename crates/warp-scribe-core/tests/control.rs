@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::TcpStream;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -312,6 +313,8 @@ fn ping_status_and_private_endpoint_files() {
         running.paths.config_dir.join("ipc.token"),
         running.paths.config_dir.join("instance.lock"),
     ] {
+        assert!(file.is_file(), "{}", file.display());
+        #[cfg(unix)]
         assert_eq!(
             fs::metadata(&file).unwrap().permissions().mode() & 0o777,
             0o600,
@@ -319,6 +322,7 @@ fn ping_status_and_private_endpoint_files() {
             file.display()
         );
     }
+    #[cfg(unix)]
     assert_eq!(
         fs::metadata(&running.paths.config_dir)
             .unwrap()
@@ -722,7 +726,7 @@ fn settings_get_set_validate_apply_and_refuse_mid_take_changes() {
     assert!(get.ok);
     let snapshot = get.settings.clone().unwrap();
     assert_eq!(snapshot.settings.model, "scribe_v3_live");
-    assert_eq!(snapshot.settings.show_popup, true);
+    assert!(snapshot.settings.show_popup);
     assert!(!snapshot.key_present);
     assert_eq!(
         snapshot.path,
@@ -1005,6 +1009,7 @@ fn stale_endpoint_and_unlocked_lock_file_are_recovered() {
     fs::write(paths.config_dir.join("ipc.port"), "1\n").unwrap();
     fs::write(paths.config_dir.join("ipc.token"), "stale-token\n").unwrap();
     fs::write(paths.config_dir.join("instance.lock"), "pid 999999\n").unwrap();
+    #[cfg(unix)]
     for file in ["ipc.port", "ipc.token", "instance.lock"] {
         fs::set_permissions(
             paths.config_dir.join(file),
@@ -1086,9 +1091,11 @@ fn lock_first_prepare_refuses_a_second_instance_without_touching_files() {
 #[test]
 fn prepare_then_start_prepared_uses_the_loaded_settings() {
     let (_dir, env, paths) = scratch();
-    let mut saved = settings::Settings::default();
-    saved.model = "scribe_v2_realtime".into();
-    saved.show_popup = false;
+    let saved = settings::Settings {
+        model: "scribe_v2_realtime".into(),
+        show_popup: false,
+        ..settings::Settings::default()
+    };
     saved.save(&paths.settings_file).unwrap();
     let prepared = control::prepare(&env).unwrap();
     assert_eq!(prepared.settings.model, "scribe_v2_realtime");
@@ -1114,6 +1121,7 @@ fn prepare_then_start_prepared_uses_the_loaded_settings() {
 fn the_instance_lock_blocks_a_second_holder_and_recovers_after_drop() {
     let dir = tempfile::tempdir().unwrap();
     let first = InstanceLock::acquire_in(dir.path()).unwrap().unwrap();
+    #[cfg(unix)]
     assert_eq!(
         fs::metadata(first.path()).unwrap().permissions().mode() & 0o777,
         0o600
@@ -1121,6 +1129,7 @@ fn the_instance_lock_blocks_a_second_holder_and_recovers_after_drop() {
     assert!(InstanceLock::acquire_in(dir.path()).unwrap().is_none());
     let lock_path = first.path().to_path_buf();
     drop(first);
+    #[cfg(unix)]
     assert_eq!(
         fs::metadata(&lock_path).unwrap().permissions().mode() & 0o777,
         0o600
@@ -1262,6 +1271,7 @@ fn window_box_command_updates_snapshot_and_file_without_clobbering() {
     );
     assert_eq!(file["future_unknown"], json!({"keep": true}));
     assert_eq!(file["model"], "custom_model");
+    #[cfg(unix)]
     assert_eq!(
         fs::metadata(&paths.settings_file)
             .unwrap()

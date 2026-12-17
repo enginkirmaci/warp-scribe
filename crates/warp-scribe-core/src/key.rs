@@ -141,9 +141,32 @@ pub fn load(paths: &Paths, env: &Env) -> LoadedKey {
 }
 
 /// Read a key from one file without exposing its value in errors.
+///
+/// On Windows the file is a DPAPI current-user blob written by [`store`]; a
+/// plaintext or corrupted file is refused without echoing its contents.
+#[cfg(unix)]
 pub fn read_key(path: &Path) -> Result<Option<ApiKey>, std::io::Error> {
     match fs::read_to_string(path) {
         Ok(value) => Ok(ApiKey::new(value)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Read a DPAPI-protected key without exposing its value in errors.
+#[cfg(windows)]
+pub fn read_key(path: &Path) -> Result<Option<ApiKey>, std::io::Error> {
+    match fs::read(path) {
+        Ok(value) => {
+            let plaintext = crate::windows_support::unprotect_secret(&value)?;
+            let text = String::from_utf8(plaintext).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "the protected API key is not valid UTF-8",
+                )
+            })?;
+            Ok(ApiKey::new(text))
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
@@ -156,12 +179,20 @@ pub fn read_key(path: &Path) -> Result<Option<ApiKey>, std::io::Error> {
 pub fn store(paths: &Paths, value: &str) -> Result<(), KeyError> {
     let key = ApiKey::new(value).ok_or(KeyError::Empty)?;
     let path = &paths.key_file;
+    let mut contents = key.expose().as_bytes().to_vec();
+    contents.push(b'\n');
+    // Protect the secret before touching the key path so a protection failure
+    // never leaves an empty placeholder or a plaintext file behind.
+    #[cfg(windows)]
+    let contents =
+        crate::windows_support::protect_secret(&contents).map_err(|error| KeyError::Write {
+            path: path.display().to_string(),
+            message: error.to_string(),
+        })?;
     prepare_private_file(path).map_err(|error| KeyError::Write {
         path: path.display().to_string(),
         message: error.to_string(),
     })?;
-    let mut contents = key.expose().as_bytes().to_vec();
-    contents.push(b'\n');
     write_private_atomic(path, &contents).map_err(|error| KeyError::Write {
         path: path.display().to_string(),
         message: error.to_string(),
@@ -183,6 +214,152 @@ fn warn_if_readable(path: &Path, warnings: &mut Vec<String>) {
             }
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    if path.exists() && !crate::windows_support::has_owner_only_acl(path, false) {
+        warnings.push(format!(
+            "{}: the ACL is not owner-only; re-save the key",
+            path.display()
+        ));
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = (path, warnings);
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use crate::windows_support::{SECRET_MAGIC, has_owner_only_acl, set_acl_sddl_for_test};
+
+    const FAKE_KEY: &str = "fake-windows-dpapi-key-not-real";
+
+    fn scratch() -> (tempfile::TempDir, Paths, Env) {
+        let home = tempfile::tempdir().unwrap();
+        let env = Env::new([("HOME", home.path().to_string_lossy().into_owned())]);
+        let paths = Paths::discover(&env).unwrap();
+        (home, paths, env)
+    }
+
+    #[test]
+    fn store_round_trips_through_dpapi_with_private_acls_and_no_plaintext() {
+        let (_home, paths, env) = scratch();
+        store(&paths, FAKE_KEY).unwrap();
+
+        assert!(
+            has_owner_only_acl(&paths.key_file, false),
+            "key file ACL: {:?}",
+            crate::windows_support::acl_sddl(&paths.key_file)
+        );
+        assert!(
+            has_owner_only_acl(&paths.config_dir, true),
+            "config ACL: {:?}",
+            crate::windows_support::acl_sddl(&paths.config_dir)
+        );
+        let ciphertext = fs::read(&paths.key_file).unwrap();
+        assert!(ciphertext.starts_with(SECRET_MAGIC));
+        assert!(
+            !ciphertext
+                .windows(FAKE_KEY.len())
+                .any(|window| window == FAKE_KEY.as_bytes()),
+            "the plaintext key must never appear in the key file"
+        );
+        assert_ne!(ciphertext, format!("{FAKE_KEY}\n").into_bytes());
+
+        let loaded = load(&paths, &env);
+        assert_eq!(
+            loaded.key.as_ref().expect("stored key loads").expose(),
+            FAKE_KEY
+        );
+        assert_eq!(loaded.source, Some(KeySource::File(paths.key_file.clone())));
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+        assert!(!format!("{loaded:?}").contains(FAKE_KEY));
+
+        // Updating replaces the ciphertext atomically and still round-trips.
+        let other = "another-fake-key-for-update";
+        store(&paths, &format!("  {other}  ")).unwrap();
+        let loaded = load(&paths, &env);
+        assert_eq!(loaded.key.as_ref().unwrap().expose(), other);
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+        let ciphertext = fs::read(&paths.key_file).unwrap();
+        assert!(
+            !ciphertext
+                .windows(FAKE_KEY.len())
+                .any(|window| window == FAKE_KEY.as_bytes())
+        );
+        assert!(
+            !ciphertext
+                .windows(other.len())
+                .any(|window| window == other.as_bytes())
+        );
+    }
+
+    #[test]
+    fn plaintext_foreign_and_corrupt_key_files_fail_closed_without_echoing_content() {
+        let (home, paths, env) = scratch();
+        fs::create_dir_all(&paths.config_dir).unwrap();
+
+        // A plaintext or legacy key file is refused rather than accepted.
+        fs::write(&paths.key_file, format!("{FAKE_KEY}\n")).unwrap();
+        let loaded = load(&paths, &env);
+        assert!(loaded.key.is_none(), "plaintext key must not load");
+        assert!(loaded.source.is_none());
+        assert!(!loaded.warnings.is_empty());
+        assert!(!format!("{loaded:?}").contains(FAKE_KEY));
+        assert!(!loaded.warnings.join(" ").contains(FAKE_KEY));
+        let error = read_key(&paths.key_file).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(!error.to_string().contains(FAKE_KEY));
+        // Make sure the scratch home is only used for this test's tempdir.
+        assert!(home.path().exists());
+
+        // A correctly-prefixed but truncated/garbage blob fails closed.
+        let mut corrupt = SECRET_MAGIC.to_vec();
+        corrupt.extend_from_slice(FAKE_KEY.as_bytes());
+        fs::write(&paths.key_file, &corrupt).unwrap();
+        let loaded = load(&paths, &env);
+        assert!(loaded.key.is_none());
+        assert!(!loaded.warnings.is_empty());
+        assert!(!loaded.warnings.join(" ").contains(FAKE_KEY));
+
+        // A real blob with a flipped byte is refused too.
+        store(&paths, FAKE_KEY).unwrap();
+        let mut valid = fs::read(&paths.key_file).unwrap();
+        let last = valid.len() - 1;
+        valid[last] ^= 0x01;
+        fs::write(&paths.key_file, &valid).unwrap();
+        let loaded = load(&paths, &env);
+        assert!(loaded.key.is_none());
+        assert!(!loaded.warnings.is_empty());
+        assert!(!loaded.warnings.join(" ").contains(FAKE_KEY));
+        assert!(read_key(&paths.key_file).is_err());
+    }
+
+    #[test]
+    fn an_unprotected_key_file_warns_about_its_acl_without_leaking_the_key() {
+        let (_home, paths, env) = scratch();
+        store(&paths, FAKE_KEY).unwrap();
+        // Loosen only this scratch file to Everyone full control.
+        set_acl_sddl_for_test(&paths.key_file, "D:P(A;;FA;;;WD)").unwrap();
+        let loaded = load(&paths, &env);
+        assert_eq!(loaded.key.as_ref().map(ApiKey::expose), Some(FAKE_KEY));
+        assert!(
+            loaded
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("owner-only")),
+            "{:?}",
+            loaded.warnings
+        );
+        let warning_text = loaded.warnings.join(" ");
+        assert!(!warning_text.contains(FAKE_KEY));
+        assert!(!format!("{loaded:?}").contains(FAKE_KEY));
+    }
+
+    #[test]
+    fn empty_key_store_is_refused_before_creating_a_file() {
+        let (_home, paths, env) = scratch();
+        let error = store(&paths, "   ").unwrap_err();
+        assert_eq!(error, KeyError::Empty);
+        assert!(!paths.key_file.exists());
+        assert!(load(&paths, &env).warnings.is_empty());
+    }
 }

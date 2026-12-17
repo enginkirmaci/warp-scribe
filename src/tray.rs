@@ -1,11 +1,18 @@
-//! The production StatusNotifier tray (T23).
+//! The production tray.
 //!
-//! The tray runs on its own thread with a current-thread Tokio runtime; the
-//! GPUI thread never touches D-Bus. Menu and activation callbacks only send a
-//! [`HostEvent`] down a plain channel, and state updates from the UI are
-//! queued on an unbounded channel and applied on the tray thread. The host
-//! pump polls the channel on a timer (this GPUI rev does not wake foreground
-//! tasks from other threads), so tray updates never block the UI thread.
+//! On Linux this is the StatusNotifier tray (T23): it runs on its own thread
+//! with a current-thread Tokio runtime, the GPUI thread never touches D-Bus,
+//! and menu/activation callbacks only send a [`HostEvent`] down a plain
+//! channel. State updates from the UI are queued on an unbounded channel and
+//! applied on the tray thread. The host pump polls the channel on a timer
+//! (this GPUI rev does not wake foreground tasks from other threads), so tray
+//! updates never block the UI thread.
+//!
+//! On Windows the public [`TrayLink`], [`TrayPhase`] and [`TrayState`] names
+//! are the same, but the backend is the native notification-area icon and
+//! popup menu in [`crate::tray_windows`]. The platform-neutral phase/state
+//! model and the live palette tint mapping stay here so both backends draw
+//! the same T08 glyphs in the same colours.
 //!
 //! T23 owns the full tray: phase icons rasterized from the T08 brand assets,
 //! the complete menu (Start/Stop, History, Settings, status, Retry failed
@@ -14,26 +21,40 @@
 //! recovery when the StatusNotifier host disappears (ksni retries; the tray
 //! thread reports offline/online without crashing).
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
-use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use gpui::Rgba;
-use ksni::menu::StandardItem;
-use ksni::{Category, Icon, MenuItem, OfflineReason, Status, ToolTip, Tray, TrayMethods};
 use warp_scribe_core::session::Phase as CorePhase;
 use warpui_kit_core::palette;
 
+#[cfg(target_os = "linux")]
+use std::sync::Arc;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "linux")]
+use std::sync::mpsc::Sender;
+#[cfg(target_os = "linux")]
+use std::thread::{self, JoinHandle};
+
+#[cfg(target_os = "linux")]
+use ksni::menu::StandardItem;
+#[cfg(target_os = "linux")]
+use ksni::{Category, Icon, MenuItem, OfflineReason, Status, ToolTip, Tray, TrayMethods};
+
+#[cfg(target_os = "linux")]
 use crate::host::HostEvent;
+#[cfg(target_os = "linux")]
 use crate::tray_icon;
 
 /// The largest plain-text detail the tooltip carries, in characters.
 pub const DETAIL_MAX_CHARS: usize = 160;
 
-/// The tray's icon size. `ksni::Icon` carries ARGB32 pixels.
+/// The ksni tray's icon size. `ksni::Icon` carries ARGB32 pixels.
 pub const TRAY_ICON_SIZE: usize = 32;
+
+/// How long explicit quit waits for the tray teardown before leaving the
+/// already-signalled thread for process exit. Shared by both platform backends.
+pub(crate) const SHUTDOWN_WAIT: Duration = Duration::from_millis(800);
 
 /// The four tray phases: idle, recording (preparing/recording), transcribing
 /// (finalising) and error.
@@ -144,18 +165,21 @@ pub fn bounded_detail(detail: &str) -> String {
 
 /// Commands the GUI sends to the tray thread. Sending is a non-blocking
 /// unbounded enqueue; the D-Bus work happens on the tray thread.
+#[cfg(target_os = "linux")]
 pub enum TrayCommand {
     SetState(TrayState),
     Shutdown,
 }
 
 /// The tray model and its `ksni::Tray` implementation.
+#[cfg(target_os = "linux")]
 pub struct ProbeTray {
     events: Sender<HostEvent>,
     state: TrayState,
     online: Arc<AtomicBool>,
 }
 
+#[cfg(target_os = "linux")]
 impl ProbeTray {
     /// Build the tray. Menu callbacks and activation forward to the GUI
     /// through `events`; nothing here blocks.
@@ -208,6 +232,7 @@ impl ProbeTray {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Tray for ProbeTray {
     fn id(&self) -> String {
         "warp-scribe".into()
@@ -326,18 +351,24 @@ fn rgb(color: Rgba) -> [u8; 3] {
     ]
 }
 
-/// The T08 tray glyph for a phase, tinted with the live palette's phase
-/// colour and rasterized to a 32×32 ARGB32 pixmap for ksni.
-pub fn phase_icon(phase: TrayPhase) -> Icon {
+/// The live palette's phase tint for the T08 tray glyph. Both the Linux ksni
+/// pixmap and the Windows HICON are rasterized with this mapping.
+pub fn phase_tint(phase: TrayPhase) -> [u8; 3] {
     let ramp = palette::current_ramp();
-    let tint = match phase {
+    match phase {
         TrayPhase::Idle => rgb(ramp.text_muted),
         TrayPhase::Recording => rgb(ramp.accent),
         TrayPhase::Transcribing => rgb(palette::MARK_SECOND),
         TrayPhase::Error => rgb(palette::DANGER),
-    };
+    }
+}
+
+/// The T08 tray glyph for a phase, tinted with the live palette's phase
+/// colour and rasterized to a 32×32 ARGB32 pixmap for ksni.
+#[cfg(target_os = "linux")]
+pub fn phase_icon(phase: TrayPhase) -> Icon {
     let size = TRAY_ICON_SIZE;
-    let data = tray_icon::pixmap(phase, size, tint);
+    let data = tray_icon::pixmap(phase, size, phase_tint(phase));
     Icon {
         width: size as i32,
         height: size as i32,
@@ -346,16 +377,14 @@ pub fn phase_icon(phase: TrayPhase) -> Icon {
 }
 
 /// The GUI-side handle to the tray thread.
+#[cfg(target_os = "linux")]
 pub struct TrayLink {
     commands: tokio::sync::mpsc::UnboundedSender<TrayCommand>,
     done: Option<std::sync::mpsc::Receiver<()>>,
     join: Option<JoinHandle<()>>,
 }
 
-/// How long explicit quit waits for the tray's D-Bus teardown before leaving
-/// the already-signalled thread for process exit.
-const SHUTDOWN_WAIT: Duration = Duration::from_millis(800);
-
+#[cfg(target_os = "linux")]
 impl TrayLink {
     /// Start the tray thread. The spawn result arrives as
     /// [`HostEvent::TrayReady`] or [`HostEvent::TrayFailed`] on `events`; this
@@ -457,13 +486,17 @@ impl TrayLink {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for TrayLink {
     fn drop(&mut self) {
         let _ = self.commands.send(TrayCommand::Shutdown);
     }
 }
 
-#[cfg(test)]
+#[cfg(windows)]
+pub use crate::tray_windows::TrayLink;
+
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use std::sync::mpsc;

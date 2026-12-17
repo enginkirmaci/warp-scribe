@@ -1,3 +1,9 @@
+#![cfg(unix)]
+// The integration probes below use the Linux fixture (XDG autostart files,
+// executable bits, chmod modes and fcitx5/Hyprland checks). Windows doctor
+// checks are covered by the Windows-only unit tests inside `src/doctor.rs`,
+// which inject an HKCU status and never touch the real registry, microphone or
+// input; the Linux output contract stays covered here on Unix.
 //! T29: read-only doctor checks and key verification against fake PATH,
 //! scratch HOME/XDG trees, a fake SystemProbe, fake addon client and fake
 //! provider. No live API, microphone, fcitx5/D-Bus, compositor, app or owner

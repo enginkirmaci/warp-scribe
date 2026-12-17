@@ -255,6 +255,13 @@ pub struct Host {
     /// is recorded unavailable. Production never sets this.
     overlay_input_region_failure: bool,
     environment: Option<HostEnvironment>,
+    /// Windows production opt-in for the real HKCU Run side effect. Probes
+    /// construct `Host` with scratch paths and this stays false, so no test
+    /// can create or remove the user's real autostart value. `main` enables
+    /// it explicitly for the shipped GUI. Linux keeps its existing XDG path
+    /// and does not need this switch.
+    #[cfg(windows)]
+    autostart_enabled: bool,
     settings: Settings,
     settings_snapshot: Option<SettingsSnapshot>,
     settings_notice: Option<String>,
@@ -345,6 +352,8 @@ impl Host {
             overlay_open_scheduled: false,
             overlay_input_region_failure: false,
             environment,
+            #[cfg(windows)]
+            autostart_enabled: false,
             settings: Settings::default(),
             settings_snapshot: None,
             settings_notice: None,
@@ -963,8 +972,8 @@ impl Host {
     }
 
     /// Create the overlay window, respecting the session's policy. A failed
-    /// layer-shell creation is recorded and surfaced; no focusable window is
-    /// substituted.
+    /// layer-shell creation (Linux) or failed native styling/positioning
+    /// (Windows) is recorded and surfaced; no focusable window is substituted.
     pub fn show_overlay(&mut self, cx: &mut Context<Self>) {
         if self.quitting
             || !self.settings.show_popup
@@ -982,7 +991,7 @@ impl Host {
             return;
         }
         if overlay::overlay_window_options().is_none() {
-            self.overlay_error = Some("layer-shell window kind unavailable".into());
+            self.overlay_error = Some(OVERLAY_KIND_UNAVAILABLE.into());
             self.overlay_failed_mode = Some(self.overlay_mode.clone());
             cx.notify();
             return;
@@ -1029,12 +1038,21 @@ impl Host {
                             // Stale by the time the window was built: remove
                             // it so a quit/phase change cannot leave a mapped
                             // layer behind.
-                            let _ = window.update(cx, |_, window, _| window.remove_window());
+                            let _ = window.update(cx, |_, window, _| {
+                                #[cfg(target_os = "windows")]
+                                crate::overlay_windows::hide_overlay_window(window);
+                                window.remove_window();
+                            });
                             tracing::info!("discarding a stale overlay open request");
                         } else {
                             host.overlay_window = Some(window);
                             host.overlay_error = None;
                             host.overlay_failed_mode = None;
+                            #[cfg(target_os = "windows")]
+                            tracing::info!(
+                                "overlay shown: Windows topmost tool window (non-activating, click-through)"
+                            );
+                            #[cfg(not(target_os = "windows"))]
                             tracing::info!(
                                 "overlay shown: layer-shell namespace {} (focus false, keyboard interactivity none)",
                                 overlay::OVERLAY_NAMESPACE
@@ -1052,14 +1070,19 @@ impl Host {
         });
     }
 
-    /// Remove the overlay window. Layer-shell options are creation-time in
-    /// this GPUI, so the next take opens a fresh window.
+    /// Remove the overlay window. Layer-shell options are creation-time on
+    /// Linux and the native Windows styles are applied per created HWND, so
+    /// the next take opens a fresh window on both platforms.
     pub fn hide_overlay(&mut self, cx: &mut Context<Self>) {
         let Some(window) = self.overlay_window.take() else {
             return;
         };
         if window
-            .update(cx, |_, window, _| window.remove_window())
+            .update(cx, |_, window, _| {
+                #[cfg(target_os = "windows")]
+                crate::overlay_windows::hide_overlay_window(window);
+                window.remove_window();
+            })
             .is_ok()
         {
             tracing::info!("overlay hidden (window removed)");
@@ -1628,6 +1651,10 @@ impl Host {
     }
 
     fn reconcile_autostart(&self) {
+        #[cfg(windows)]
+        if !self.autostart_enabled {
+            return;
+        }
         let Some(environment) = &self.environment else {
             return;
         };
@@ -1639,6 +1666,14 @@ impl Host {
             Ok(outcome) => tracing::debug!("autostart: {outcome:?}"),
             Err(error) => tracing::warn!("autostart could not be updated: {error}"),
         }
+    }
+
+    /// Opt this host into the real per-user autostart registration on Windows.
+    /// Production `main` calls this once before `start`; headless probes never
+    /// do, so they cannot mutate the owner's HKCU Run key. Linux is unchanged.
+    #[cfg(windows)]
+    pub fn enable_system_autostart(&mut self, enabled: bool) {
+        self.autostart_enabled = enabled;
     }
 
     fn current_history_signature(&self) -> Option<(usize, Option<String>)> {
@@ -1730,23 +1765,35 @@ fn open_main_window(
     Ok(window)
 }
 
-/// Open the layer-shell overlay outside any `Host` lease and make it
-/// input-transparent. A missing layer-shell protocol, a failed creation or a
-/// failed input-region clear is an error; a newly created window is removed
-/// before returning the error (a mapped layer with the default full input
-/// region could swallow pointer input), and no focusable fallback window is
-/// ever opened. Deliberately raw `cx.open_window`, not `gpui_kit::open_window`:
-/// the kit opener wraps the view in `base::Root`, whose component `WindowState`
-/// plugin paints a full-window background and border. On a layer surface that
-/// shows as an opaque rectangular plate around the rounded card (owner UI
-/// review, 2026-12-16).
+#[cfg(target_os = "windows")]
+const OVERLAY_KIND_UNAVAILABLE: &str = "topmost overlay window kind unavailable";
+#[cfg(not(target_os = "windows"))]
+const OVERLAY_KIND_UNAVAILABLE: &str = "layer-shell window kind unavailable";
+
+/// Open the overlay outside any `Host` lease and make it input-transparent.
+///
+/// On Wayland that means a layer-shell surface with its input region cleared;
+/// a missing layer-shell protocol, a failed creation or a failed input-region
+/// clear is an error, and a newly created window is removed before returning
+/// the error (a mapped layer with the default full input region could swallow
+/// pointer input). On Windows the layer-shell protocol does not exist:
+/// `window.set_input_region` is a no-op there, so the exact HWND of the GPUI
+/// window is restyled and positioned by [`crate::overlay_windows`] as a
+/// topmost, non-activating, click-through tool window. That adapter hides the
+/// native window on any failure and this function then removes the GPUI
+/// window, so no focusable fallback window is ever left mapped. Deliberately
+/// raw `cx.open_window`, not `gpui_kit::open_window`: the kit opener wraps the
+/// view in `base::Root`, whose component `WindowState` plugin paints a
+/// full-window background and border. On a layer surface that shows as an
+/// opaque rectangular plate around the rounded card (owner UI review,
+/// 2026-12-16).
 fn open_overlay_window(
     host: &Entity<Host>,
     cx: &mut App,
     simulate_input_region_failure: bool,
 ) -> anyhow::Result<AnyWindowHandle> {
     let Some(options) = overlay::overlay_window_options() else {
-        anyhow::bail!("layer-shell window kind unavailable");
+        anyhow::bail!(OVERLAY_KIND_UNAVAILABLE);
     };
     let view_host = host.clone();
     let window = cx.open_window(options, move |_window, cx| {
@@ -1754,28 +1801,89 @@ fn open_overlay_window(
         cx.new(move |cx| OverlayView::new(view_host, cx))
     })?;
     let window: AnyWindowHandle = window.into();
-    // The overlay is not interactive: clear its input region so pointer input
-    // passes through the surface (not just the transparent pixels). `None`
-    // would mean "the whole surface".
-    let empty: &[gpui::Bounds<gpui::Pixels>] = &[];
-    let cleared = if simulate_input_region_failure {
-        Err(anyhow::anyhow!(
-            "overlay input region could not be cleared: simulated failure"
-        ))
-    } else {
-        window
-            .update(cx, |_, window, _| window.set_input_region(Some(empty)))
-            .map_err(|error| anyhow::anyhow!("overlay input region could not be cleared: {error}"))
-    };
-    if let Err(error) = cleared {
-        if let Err(remove_error) = window.update(cx, |_, window, _| window.remove_window()) {
-            tracing::warn!(
-                "could not remove the overlay after its input region failed: {remove_error}"
-            );
+
+    #[cfg(target_os = "windows")]
+    {
+        // GPUI's deterministic test backend has no HWND; production windows
+        // always expose one. The simulated-failure seam still fails under the
+        // test backend so the probes keep exercising cleanup.
+        let prepared = if simulate_input_region_failure {
+            Err(anyhow::anyhow!(
+                "overlay input region could not be cleared: simulated failure"
+            ))
+        } else if cx.is_test() {
+            Ok(None)
+        } else {
+            match window.update(cx, |_, window, _| {
+                crate::overlay_windows::apply_overlay_window(window)
+            }) {
+                Ok(Ok(applied)) => Ok(Some(applied)),
+                Ok(Err(error)) => Err(error),
+                Err(error) => Err(anyhow::anyhow!(
+                    "overlay native window could not be updated: {error}"
+                )),
+            }
+        };
+        match prepared {
+            Ok(Some(applied)) => {
+                let placement = applied.placement;
+                tracing::info!(
+                    "overlay native window ready: topmost, non-activating, click-through; dpi {}, bottom-centre at ({}, {}) {}x{} physical px{}",
+                    applied.dpi,
+                    placement.x,
+                    placement.y,
+                    placement.width,
+                    placement.height,
+                    if applied.monitor_primary {
+                        " on the primary monitor"
+                    } else {
+                        ""
+                    }
+                );
+            }
+            Ok(None) => {}
+            Err(error) => {
+                if let Err(remove_error) = window.update(cx, |_, window, _| {
+                    crate::overlay_windows::hide_overlay_window(window);
+                    window.remove_window();
+                }) {
+                    tracing::warn!(
+                        "could not remove the overlay after its native setup failed: {remove_error}"
+                    );
+                }
+                return Err(error);
+            }
         }
-        return Err(error);
+        Ok(window)
     }
-    Ok(window)
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        // The overlay is not interactive: clear its input region so pointer input
+        // passes through the surface (not just the transparent pixels). `None`
+        // would mean "the whole surface".
+        let empty: &[gpui::Bounds<gpui::Pixels>] = &[];
+        let cleared = if simulate_input_region_failure {
+            Err(anyhow::anyhow!(
+                "overlay input region could not be cleared: simulated failure"
+            ))
+        } else {
+            window
+                .update(cx, |_, window, _| window.set_input_region(Some(empty)))
+                .map_err(|error| {
+                    anyhow::anyhow!("overlay input region could not be cleared: {error}")
+                })
+        };
+        if let Err(error) = cleared {
+            if let Err(remove_error) = window.update(cx, |_, window, _| window.remove_window()) {
+                tracing::warn!(
+                    "could not remove the overlay after its input region failed: {remove_error}"
+                );
+            }
+            return Err(error);
+        }
+        Ok(window)
+    }
 }
 
 /// The main window's options, so the headless probes can assert the identity
