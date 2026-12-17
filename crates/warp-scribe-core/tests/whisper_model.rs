@@ -2,6 +2,7 @@
 //! download against a local plain-HTTP server. No test downloads the real
 //! ~0.8 GB file and no test touches the owner's HOME.
 
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -154,6 +155,7 @@ async fn explicit_download_verifies_renames_and_is_private() {
     assert_eq!(std::fs::read(&path).unwrap(), b"abc");
     assert_eq!(hits.load(Ordering::SeqCst), 1);
     assert!(!dir.path().join("tiny-model.bin.part").exists());
+    #[cfg(unix)]
     assert_eq!(
         std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
         0o600
