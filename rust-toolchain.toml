@@ -1,4 +1,4 @@
 # Pinned toolchain channel for this app's CI and local checks; patch releases
 # flow, a minor bump is a deliberate edit.
 [toolchain]
-channel = "1.99"
+channel = "1.100"

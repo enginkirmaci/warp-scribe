@@ -16,12 +16,15 @@
 //! - **Retain the host app-wide.** `--background` has no window holding a
 //!   strong handle, and every task/observer here is weak, so a GPUI global
 //!   ([`HostRetainer`]) keeps the entity alive for the app lifetime.
-//! - **Open windows outside `host.update`.** `gpui_kit::open_window` draws the
-//!   new view synchronously and the views read the host, so window creation
-//!   is scheduled with `cx.defer` and runs after the entity lease ends. The
-//!   overlay is the exception to the kit opener: it uses raw `cx.open_window`
-//!   so the kit `base::Root` presentation (opaque background and window
-//!   border) is not painted around the rounded card on the layer surface.
+//! - **Open windows outside `host.update`.** `gpui_kit::open_window` and
+//!   `App::open_window` create the window on a later turn of the foreground
+//!   loop (`Task<Result<..>>`), and the views read the host, so window creation
+//!   is scheduled with `cx.defer` and awaited in a spawned foreground task
+//!   after the entity lease ends. The handle is assigned only after the task
+//!   resolves. The overlay is the exception to the kit opener: it uses raw
+//!   `cx.open_window` so the kit `base::Root` presentation (opaque background
+//!   and window border) is not painted around the rounded card on the layer
+//!   surface.
 //! - **Window-closed callbacks only post events.** GPUI fires
 //!   `on_window_closed` inside `update_window`; posting a [`HostEvent`] and
 //!   draining it on the pump avoids re-entering the host entity.
@@ -36,8 +39,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, TitlebarOptions, WindowBounds,
-    WindowId, WindowOptions, point, px, size,
+    AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, Task, TitlebarOptions,
+    WindowBounds, WindowId, WindowOptions, point, px, size,
 };
 use warp_scribe_core::autostart;
 use warp_scribe_core::history::History;
@@ -917,10 +920,12 @@ impl Host {
         }
         self.main_open_scheduled = true;
         let host = cx.entity().downgrade();
-        // `gpui_kit::open_window` draws the new view synchronously, and the
-        // view reads the host: opening from inside `host.update` would
-        // double-lease the host. A deferred effect runs after the entity
-        // lease is released but before the update returns.
+        // `gpui_kit::open_window` builds the window on a later turn of the
+        // foreground loop and its view reads the host: opening from inside
+        // `host.update` would double-lease the host. A deferred effect runs
+        // after the entity lease is released; the open task is then awaited
+        // on the foreground loop and the handle assigned only once the window
+        // really exists.
         cx.defer(move |cx| {
             let Some(host) = host.upgrade() else {
                 return;
@@ -946,28 +951,38 @@ impl Host {
                 });
                 return;
             }
-            let opened = open_main_window(&host, window_box, cx);
-            host.update(cx, |host, cx| {
-                host.main_open_scheduled = false;
-                match opened {
-                    Ok(window) => {
-                        if host.quitting || host.main_window.is_some() {
-                            // The host quit (or another request won) while the
-                            // window was being built: remove it instead of
-                            // leaving a window behind after quit.
-                            let _ = window.update(cx, |_, window, _| window.remove_window());
-                            tracing::info!("discarding a stale main-window open request");
-                        } else {
-                            host.main_window = Some(window);
-                            tracing::info!("main window opened");
+            let opening = open_main_window(&host, window_box, cx);
+            cx.spawn(async move |cx| {
+                let opened = opening.await;
+                // Re-check after the await: a quit or another open can land
+                // while the window creation task is pending.
+                host.update(cx, |host, cx| {
+                    host.main_open_scheduled = false;
+                    match opened {
+                        Ok((window, _view)) => {
+                            if host.quitting || host.main_window.is_some() {
+                                // The host quit (or another request won) while
+                                // the window was being built: remove it instead
+                                // of leaving a window behind after quit.
+                                let _ = window.update(cx, |_, window, _| window.remove_window());
+                                tracing::info!("discarding a stale main-window open request");
+                            } else {
+                                host.main_window = Some(window);
+                                tracing::info!("main window opened");
+                            }
+                        }
+                        Err(error) => {
+                            if host.quitting {
+                                tracing::info!("discarding a stale main-window open request");
+                            } else {
+                                tracing::error!("could not open the main window: {error}");
+                            }
                         }
                     }
-                    Err(error) => {
-                        tracing::error!("could not open the main window: {error}");
-                    }
-                }
-                cx.notify();
-            });
+                    cx.notify();
+                });
+            })
+            .detach();
         });
     }
 
@@ -998,8 +1013,8 @@ impl Host {
         }
         self.overlay_open_scheduled = true;
         let host = cx.entity().downgrade();
-        // Same reason as the main window: opening renders the new view
-        // synchronously, so it must happen outside this host lease.
+        // Same reason as the main window: the raw open is scheduled and runs
+        // its builder/view outside this host lease.
         cx.defer(move |cx| {
             let Some(host) = host.upgrade() else {
                 return;
@@ -1029,44 +1044,71 @@ impl Host {
                 });
                 return;
             }
-            let opened = open_overlay_window(&host, cx, fail_input_region);
-            host.update(cx, |host, cx| {
-                host.overlay_open_scheduled = false;
-                match opened {
-                    Ok(window) => {
-                        if !host.overlay_should_show() || host.overlay_window.is_some() {
-                            // Stale by the time the window was built: remove
-                            // it so a quit/phase change cannot leave a mapped
-                            // layer behind.
-                            let _ = window.update(cx, |_, window, _| {
-                                #[cfg(target_os = "windows")]
-                                crate::overlay_windows::hide_overlay_window(window);
-                                window.remove_window();
-                            });
-                            tracing::info!("discarding a stale overlay open request");
-                        } else {
-                            host.overlay_window = Some(window);
-                            host.overlay_error = None;
-                            host.overlay_failed_mode = None;
-                            #[cfg(target_os = "windows")]
-                            tracing::info!(
-                                "overlay shown: Windows topmost tool window (non-activating, click-through)"
-                            );
-                            #[cfg(not(target_os = "windows"))]
-                            tracing::info!(
-                                "overlay shown: layer-shell namespace {} (focus false, keyboard interactivity none)",
-                                overlay::OVERLAY_NAMESPACE
-                            );
+            let opening = open_overlay_window(&host, cx);
+            cx.spawn(async move |cx| {
+                let opened = opening.await;
+                // Revalidate, apply the native overlay setup and assign the
+                // handle in one host update: there is no await between the
+                // stale check and the Windows show-after-styling step, so a
+                // request that went stale while the window was being created
+                // can never flash a mapped overlay.
+                host.update(cx, |host, cx| {
+                    host.overlay_open_scheduled = false;
+                    match opened {
+                        Ok(window) => {
+                            if !host.overlay_should_show() || host.overlay_window.is_some() {
+                                // Stale by the time the window was built: remove
+                                // it so a quit/phase change cannot leave a mapped
+                                // layer behind.
+                                let _ = window.update(cx, |_, window, _| {
+                                    #[cfg(target_os = "windows")]
+                                    crate::overlay_windows::hide_overlay_window(window);
+                                    window.remove_window();
+                                });
+                                tracing::info!("discarding a stale overlay open request");
+                            } else {
+                                match prepare_overlay_window(window, cx, fail_input_region) {
+                                    Ok(()) => {
+                                        host.overlay_window = Some(window);
+                                        host.overlay_error = None;
+                                        host.overlay_failed_mode = None;
+                                        #[cfg(target_os = "windows")]
+                                        tracing::info!(
+                                            "overlay shown: Windows topmost tool window (non-activating, click-through)"
+                                        );
+                                        #[cfg(not(target_os = "windows"))]
+                                        tracing::info!(
+                                            "overlay shown: layer-shell namespace {} (focus false, keyboard interactivity none)",
+                                            overlay::OVERLAY_NAMESPACE
+                                        );
+                                    }
+                                    Err(error) => {
+                                        // A failed setup leaves no mapped
+                                        // overlay behind: hide/remove the
+                                        // window we just created.
+                                        let _ = window.update(cx, |_, window, _| {
+                                            #[cfg(target_os = "windows")]
+                                            crate::overlay_windows::hide_overlay_window(window);
+                                            window.remove_window();
+                                        });
+                                        host.overlay_error = Some(error.to_string());
+                                        host.overlay_failed_mode =
+                                            Some(host.overlay_mode.clone());
+                                        tracing::warn!("overlay unavailable: {error}");
+                                    }
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            host.overlay_error = Some(error.to_string());
+                            host.overlay_failed_mode = Some(host.overlay_mode.clone());
+                            tracing::warn!("overlay unavailable: {error}");
                         }
                     }
-                    Err(error) => {
-                        host.overlay_error = Some(error.to_string());
-                        host.overlay_failed_mode = Some(host.overlay_mode.clone());
-                        tracing::warn!("overlay unavailable: {error}");
-                    }
-                }
-                cx.notify();
-            });
+                    cx.notify();
+                });
+            })
+            .detach();
         });
     }
 
@@ -1737,19 +1779,20 @@ impl Host {
 }
 
 /// Open the main window outside any `Host` lease. `gpui_kit::open_window`
-/// renders the new view synchronously, and the view reads the host, so the
-/// caller must not be inside `host.update`.
+/// builds the window on a later turn of the foreground loop and the view reads
+/// the host, so the caller must not be inside `host.update`; the returned task
+/// resolves once the window exists.
 fn open_main_window(
     host: &Entity<Host>,
     window_box: Option<WindowBox>,
     cx: &mut App,
-) -> anyhow::Result<AnyWindowHandle> {
+) -> Task<anyhow::Result<(AnyWindowHandle, Entity<MainWindow>)>> {
     let bounds = launch_bounds(window_box, cx);
     let mut options = main_window_options();
     options.window_bounds = Some(WindowBounds::Windowed(bounds));
     let close_events = host.read(cx).events_tx.clone();
     let view_host = host.clone();
-    let (window, _view) = gpui_kit::open_window(options, cx, move |window, cx| {
+    gpui_kit::open_window(options, cx, move |window, cx| {
         // Route platform close requests (compositor action, decoration X or a
         // window-manager shortcut) through the host pump, so they follow the
         // same close-to-tray / explicit-quit decision as the in-app X button.
@@ -1761,8 +1804,7 @@ fn open_main_window(
         });
         let view_host = view_host.clone();
         cx.new(move |cx| MainWindow::new(view_host, window, cx))
-    })?;
-    Ok(window)
+    })
 }
 
 #[cfg(target_os = "windows")]
@@ -1770,62 +1812,80 @@ const OVERLAY_KIND_UNAVAILABLE: &str = "topmost overlay window kind unavailable"
 #[cfg(not(target_os = "windows"))]
 const OVERLAY_KIND_UNAVAILABLE: &str = "layer-shell window kind unavailable";
 
-/// Open the overlay outside any `Host` lease and make it input-transparent.
+/// Open the overlay outside any `Host` lease. The returned task resolves once
+/// the raw window exists; the host then revalidates the request and calls
+/// [`prepare_overlay_window`] to make it input-transparent.
 ///
 /// On Wayland that means a layer-shell surface with its input region cleared;
 /// a missing layer-shell protocol, a failed creation or a failed input-region
-/// clear is an error, and a newly created window is removed before returning
-/// the error (a mapped layer with the default full input region could swallow
+/// clear is an error, and a newly created window is removed instead of leaving
+/// a mapped layer with the default full input region (which could swallow
 /// pointer input). On Windows the layer-shell protocol does not exist:
 /// `window.set_input_region` is a no-op there, so the exact HWND of the GPUI
 /// window is restyled and positioned by [`crate::overlay_windows`] as a
-/// topmost, non-activating, click-through tool window. That adapter hides the
-/// native window on any failure and this function then removes the GPUI
-/// window, so no focusable fallback window is ever left mapped. Deliberately
-/// raw `cx.open_window`, not `gpui_kit::open_window`: the kit opener wraps the
+/// topmost, non-activating, click-through tool window; the window is created
+/// hidden and only shown after that styling succeeds. The adapter hides the
+/// native window on any failure and the caller then removes the GPUI window,
+/// so no focusable fallback window is ever left mapped. Deliberately raw
+/// `cx.open_window`, not `gpui_kit::open_window`: the kit opener wraps the
 /// view in `base::Root`, whose component `WindowState` plugin paints a
 /// full-window background and border. On a layer surface that shows as an
 /// opaque rectangular plate around the rounded card (owner UI review,
 /// 2026-12-16).
-fn open_overlay_window(
-    host: &Entity<Host>,
-    cx: &mut App,
-    simulate_input_region_failure: bool,
-) -> anyhow::Result<AnyWindowHandle> {
+fn open_overlay_window(host: &Entity<Host>, cx: &mut App) -> Task<anyhow::Result<AnyWindowHandle>> {
     let Some(options) = overlay::overlay_window_options() else {
-        anyhow::bail!(OVERLAY_KIND_UNAVAILABLE);
+        return Task::ready(Err(anyhow::anyhow!(OVERLAY_KIND_UNAVAILABLE)));
     };
     let view_host = host.clone();
-    let window = cx.open_window(options, move |_window, cx| {
+    let opening = cx.open_window(options, move |_window, cx| {
         let view_host = view_host.clone();
         cx.new(move |cx| OverlayView::new(view_host, cx))
-    })?;
-    let window: AnyWindowHandle = window.into();
+    });
+    cx.spawn(async move |_| {
+        let window: AnyWindowHandle = opening.await?.into();
+        let result: anyhow::Result<AnyWindowHandle> = Ok(window);
+        result
+    })
+}
 
+/// Make a freshly created overlay input-transparent. Runs immediately after
+/// the raw open task resolves, before any further await, so the stale check
+/// and this setup share one host update.
+///
+/// * Wayland/Linux: clear the layer surface's input region so pointer input
+///   passes through the whole surface, not just the transparent pixels. A
+///   failure is returned; the caller removes the window instead of leaving a
+///   layer with the default full input region mapped.
+/// * Windows: apply and validate the native overlay contract through the
+///   exact HWND. `overlay_window_options` creates the window with `show:
+///   false`, so the window stays hidden while GPUI builds and draws its first
+///   frame; this adapter's `SetWindowPos(.. SWP_SHOWWINDOW)` +
+///   `ShowWindow(SW_SHOWNOACTIVATE)` is the step that shows it, after the
+///   topmost/non-activating/click-through styles and bottom-centre placement
+///   are in place. Any failure hides the native window before returning, and
+///   the caller removes the GPUI window. GPUI's deterministic test backend has
+///   no HWND; production windows always expose one, and the simulated-failure
+///   seam still fails under the test backend so probes keep exercising
+///   cleanup.
+fn prepare_overlay_window(
+    window: AnyWindowHandle,
+    cx: &mut Context<Host>,
+    simulate_input_region_failure: bool,
+) -> anyhow::Result<()> {
     #[cfg(target_os = "windows")]
     {
-        // GPUI's deterministic test backend has no HWND; production windows
-        // always expose one. The simulated-failure seam still fails under the
-        // test backend so the probes keep exercising cleanup.
-        let prepared = if simulate_input_region_failure {
-            Err(anyhow::anyhow!(
+        if simulate_input_region_failure {
+            return Err(anyhow::anyhow!(
                 "overlay input region could not be cleared: simulated failure"
-            ))
-        } else if cx.is_test() {
-            Ok(None)
-        } else {
-            match window.update(cx, |_, window, _| {
-                crate::overlay_windows::apply_overlay_window(window)
-            }) {
-                Ok(Ok(applied)) => Ok(Some(applied)),
-                Ok(Err(error)) => Err(error),
-                Err(error) => Err(anyhow::anyhow!(
-                    "overlay native window could not be updated: {error}"
-                )),
-            }
-        };
-        match prepared {
-            Ok(Some(applied)) => {
+            ));
+        }
+        if cx.is_test() {
+            return Ok(());
+        }
+        match window.update(cx, |_, window, _| {
+            crate::overlay_windows::apply_overlay_window(window)
+        }) {
+            Ok(Ok(applied)) => {
                 let placement = applied.placement;
                 tracing::info!(
                     "overlay native window ready: topmost, non-activating, click-through; dpi {}, bottom-centre at ({}, {}) {}x{} physical px{}",
@@ -1840,49 +1900,25 @@ fn open_overlay_window(
                         ""
                     }
                 );
+                Ok(())
             }
-            Ok(None) => {}
-            Err(error) => {
-                if let Err(remove_error) = window.update(cx, |_, window, _| {
-                    crate::overlay_windows::hide_overlay_window(window);
-                    window.remove_window();
-                }) {
-                    tracing::warn!(
-                        "could not remove the overlay after its native setup failed: {remove_error}"
-                    );
-                }
-                return Err(error);
-            }
+            Ok(Err(error)) => Err(error),
+            Err(error) => Err(anyhow::anyhow!(
+                "overlay native window could not be updated: {error}"
+            )),
         }
-        Ok(window)
     }
-
     #[cfg(not(target_os = "windows"))]
     {
-        // The overlay is not interactive: clear its input region so pointer input
-        // passes through the surface (not just the transparent pixels). `None`
-        // would mean "the whole surface".
         let empty: &[gpui::Bounds<gpui::Pixels>] = &[];
-        let cleared = if simulate_input_region_failure {
-            Err(anyhow::anyhow!(
+        if simulate_input_region_failure {
+            return Err(anyhow::anyhow!(
                 "overlay input region could not be cleared: simulated failure"
-            ))
-        } else {
-            window
-                .update(cx, |_, window, _| window.set_input_region(Some(empty)))
-                .map_err(|error| {
-                    anyhow::anyhow!("overlay input region could not be cleared: {error}")
-                })
-        };
-        if let Err(error) = cleared {
-            if let Err(remove_error) = window.update(cx, |_, window, _| window.remove_window()) {
-                tracing::warn!(
-                    "could not remove the overlay after its input region failed: {remove_error}"
-                );
-            }
-            return Err(error);
+            ));
         }
-        Ok(window)
+        window
+            .update(cx, |_, window, _| window.set_input_region(Some(empty)))
+            .map_err(|error| anyhow::anyhow!("overlay input region could not be cleared: {error}"))
     }
 }
 

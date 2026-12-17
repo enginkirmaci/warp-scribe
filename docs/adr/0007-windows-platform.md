@@ -14,6 +14,12 @@ Owner checkout: `C:\Developments\warp-suite` / `C:\Developments\warp-scribe`.
 The implementation mirror used for builds is `C:\Repos\warp-suite`; verified
 sources and evidence were synced back to the owner checkout before commit.
 
+> **Superseded pin note (2026-12-17):** the `gpui-pre` /
+> `gpui-pre-windows` / `gpui-kit` stack observed for this slice is historical.
+> The app now pins official crates.io `gpui 0.3.0` / `gpui-kit 1.0.0` and kit
+> tag `kits-v0.2.203`; the Windows overlay opens hidden (`show: false`) and is
+> shown only after the native styling/placement adapter runs.
+
 ## T41.1 â€” Target, environment and toolchain
 
 Observed on the build machine:

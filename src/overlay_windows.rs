@@ -9,10 +9,13 @@
 //! is `Opaque`. What GPUI does not have is a Wayland-style empty input region:
 //! `set_input_region` is a no-op on Windows, and `focus: false` alone only
 //! chooses `SW_SHOWNOACTIVATE` for the first show while leaving an ordinary,
-//! activatable application window behind. After `cx.open_window` returns we
-//! therefore take the exact HWND from `raw_window_handle::HasWindowHandle` and
-//! apply and validate the native overlay contract synchronously, before the
-//! event loop can paint:
+//! activatable application window behind. The host therefore creates the
+//! overlay hidden (`WindowOptions.show = false`) and, as soon as the raw
+//! `cx.open_window` task resolves, takes the exact HWND from
+//! `raw_window_handle::HasWindowHandle` and applies and validates the native
+//! overlay contract in the same host update before any further await. The
+//! window is shown only after the styles and placement are in place, so
+//! GPUI's first frame cannot flash an unstyled, activatable window:
 //!
 //! * `WS_EX_NOACTIVATE` and `SW_SHOWNOACTIVATE`: the window never becomes
 //!   foreground when shown or clicked. Nothing here calls
@@ -451,13 +454,15 @@ fn win32_hwnd(window: &Window) -> anyhow::Result<HWND> {
 }
 
 /// Apply and validate the native overlay contract on a GPUI window just
-/// created by `cx.open_window`.
+/// created hidden by `cx.open_window`.
 ///
-/// Must run on the UI thread in production, immediately after creation and
-/// before returning to the event loop. On any error the native window is
-/// hidden before returning, so the caller only has to remove the GPUI window.
-/// Not for headless probes: GPUI's test windows have no Win32 handle, and the
-/// host skips this adapter when `App::is_test()` is true.
+/// Must run on the UI thread in production, immediately after the open task
+/// resolves and before any further await; this function performs the
+/// non-activating show after the styles and placement are applied. On any
+/// error the native window is hidden before returning, so the caller only has
+/// to remove the GPUI window. Not for headless probes: GPUI's test windows
+/// have no Win32 handle, and the host skips this adapter when
+/// `App::is_test()` is true.
 pub fn apply_overlay_window(window: &Window) -> anyhow::Result<OverlayApplied> {
     let hwnd = win32_hwnd(window)?;
     apply_to_hwnd(hwnd)

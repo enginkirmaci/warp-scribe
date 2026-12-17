@@ -316,16 +316,20 @@ pub fn overlay_window_options() -> Option<WindowOptions> {
     Some(WindowOptions {
         titlebar: None,
         // GPUI's Windows backend maps `PopUp` to a tool window that is
-        // initially `WS_EX_TOPMOST`, and maps `focus: false` to
-        // `SW_SHOWNOACTIVATE`. The surface is opaque: there is no transparent
-        // surround or rounded card on Windows. `overlay_windows` then adds the
-        // remaining no-activate, click-through and topmost styles through the
-        // raw HWND and positions the window on the target monitor.
+        // initially `WS_EX_TOPMOST`, and with `show: true` would present it
+        // with `SW_SHOWNOACTIVATE` before our native setup runs. Open it
+        // hidden (`show: false`) so GPUI's first frame cannot flash an
+        // ordinary, activatable window: `overlay_windows` applies the
+        // no-activate, click-through and topmost styles through the raw HWND,
+        // positions it on the target monitor, and only then shows it
+        // non-activating. The surface is opaque: there is no transparent
+        // surround or rounded card on Windows.
         window_bounds: Some(WindowBounds::Windowed(gpui::Bounds {
             origin: point(px(0.), px(0.)),
             size: size(px(OVERLAY_WIDTH), px(OVERLAY_HEIGHT)),
         })),
         focus: false,
+        show: false,
         kind: WindowKind::PopUp,
         window_background: WindowBackgroundAppearance::Opaque,
         app_id: Some("warp-scribe".into()),

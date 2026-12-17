@@ -566,7 +566,7 @@ pub fn open_panel_window(
     height: f32,
 ) -> AnyWindowHandle {
     let host = probe.host.clone();
-    let (window, _view) = cx.update(|cx| {
+    let opening = cx.update(|cx| {
         let bounds = gpui::Bounds::new(gpui::point(px(0.), px(0.)), size(px(width), px(height)));
         gpui_kit::open_window(
             gpui::WindowOptions {
@@ -580,10 +580,28 @@ pub fn open_panel_window(
                 cx.new(move |cx| MainWindow::new(host, window, cx))
             },
         )
-        .expect("open panel test window")
     });
     cx.run_until_parked();
+    let (window, _view) = ready(opening).expect("open panel test window");
     window
+}
+
+/// The output of a task the test has already run to completion, e.g. a
+/// `gpui_kit::open_window` request after `cx.run_until_parked()`.
+///
+/// `gpui_kit::open_window` opens the window on a later turn of the foreground
+/// loop and returns a `Task`; pulling the completed result out without an
+/// async test body keeps the probe helpers synchronous for their callers.
+fn ready<T: 'static>(task: gpui::Task<T>) -> T {
+    use std::future::Future as _;
+    let mut task = std::pin::pin!(task);
+    match task
+        .as_mut()
+        .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+    {
+        std::task::Poll::Ready(output) => output,
+        std::task::Poll::Pending => panic!("the task has not finished; run the executor first"),
+    }
 }
 
 pub fn visual(main: AnyWindowHandle, cx: &mut TestAppContext) -> &'static mut VisualTestContext {

@@ -16,6 +16,18 @@ StatusNotifier watcher/host, `fcitx5` untouched, `gpui-pre 0.3.11`,
 `gpui-kit 0.9.0`, `ksni 0.3.9` (resolved from `ksni = "0.3"`), Rust 1.99.1.
 Probe build: `warp-scribe 0.1.5` debug binary.
 
+> **Superseded pin note (2026-12-17):** the stack pins and the synchronous
+> open-window mechanism recorded in this ADR describe the T07 gate environment
+> (`gpui-pre 0.3.11`, `gpui-kit 0.9.0`, Rust 1.99.1). The app has since
+> migrated to official crates.io `gpui 0.3.0` / `gpui-kit 1.0.0` (kit tag
+> `kits-v0.2.203`, Rust 1.100). `App::open_window` and
+> `gpui_kit::open_window` now return an awaitable `Task<Result<..>>`; the host
+> defers the request, awaits the task on a spawned foreground task, and
+> revalidates stale/quit state before (and after) assigning the handle. The
+> decisions below — raw `cx.open_window` for the overlay, deferring outside
+> `host.update`, frame/close ordering — remain in force; only the "draws
+> synchronously" mechanism changed.
+
 ## Context
 
 T07 is a gate: the app's whole lifecycle rests on four surface claims that the

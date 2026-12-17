@@ -47,9 +47,11 @@ the provenance rules that are easy to break.
   second launch forwards `open` (or pings) and exits without a second core.
 - The host reaches the core only through `src/core_host.rs`'s `CoreBackend`
   seam. Keep the host entity retained app-wide (`HostRetainer`), open windows
-  outside `host.update` with `cx.defer`, and poll on the timer pump (this GPUI
-  does not service cross-thread wakeups on foreground tasks). Never construct
-  a second session/controller in the host.
+  outside `host.update` with `cx.defer`, await the window-open task, and assign
+  the handle only after it resolves (revalidate stale/quit state before and
+  after the await; remove a window that became stale); poll on the timer pump
+  (this GPUI does not service cross-thread wakeups on foreground tasks). Never
+  construct a second session/controller in the host.
 - Data lives under `~/.warp/scribe` (resolved from `HOME`, not XDG) and logs
   under `~/.warp/logs`; summary in [docs/privacy.md](docs/privacy.md). History
   stores text + metadata only — never audio paths. Successful/empty live takes
@@ -193,7 +195,11 @@ the provenance rules that are easy to break.
   recorded. Open the overlay with raw `cx.open_window`, **not**
   `gpui_kit::open_window`: the kit opener wraps the view in `base::Root`, whose
   component `WindowState` paints an opaque window background and border that
-  show as a rectangular plate around the rounded card on a layer surface. Tray
+  show as a rectangular plate around the rounded card on a layer surface. The
+  raw open is awaited; the same host update then revalidates the request and
+  applies the native setup (Linux: clear the layer input region; Windows: the
+  window is created hidden with `show: false` and `overlay_windows` styles,
+  positions and only then shows it non-activating, so no unstyled flash). Tray
   (ksni) runs on its own thread; GPUI never touches D-Bus. The overlay carries
   no brand or engine text: while listening it is the Listening heading, the
   13-band animation and the live partial only. Listening layout: keep the
