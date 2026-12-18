@@ -380,70 +380,102 @@ the provenance rules that are easy to break.
 ## Suite packaging and release
 
 - `app.toml` is lead-owned build metadata: `package = "warp-scribe"`,
-  `gui_bin = "warp-scribe"`, `icon_prefix = "warpscribe"`,
+  `display_name = "Warp Scribe"`, `gui_bin = "warp-scribe"`,
+  `icon_prefix = "warpscribe"`,
   `scalable_svg = "packaging/linux/icons/warpscribe.svg"`,
-  `linux_extra_build = "scripts/build-addon"`. It is Windows-capable and does not
-  set `windows_skip` (the suite Windows build stages both exes). Do not edit
-  `app.toml`, `Cargo.toml`, `Cargo.lock`, kit pins or `suite.toml` without
-  ownership; report requested key changes to the lead.
-- The suite's Linux build stages every bin target of the package, the app's
-  `share/` payload, the hook output and uses `gui_bin` in the desktop entry's
-  `Exec=`; `share/<path>` installs to `~/.local/share/<path>`. The hook
+  `linux_extra_build = "scripts/build-addon"`, and
+  `windows_extra = ["packaging/windows/warp-scribe.ico",
+  "packaging/windows/README.txt"]`, plus `windows_app_id` (the per-user
+  installer GUID) and `windows_installer_code` (the uninstall-time autostart
+  cleanup). It is Windows-capable and does not set `windows_skip` (the engine
+  stages both exes). Do not edit `app.toml`, `Cargo.toml`, `Cargo.lock`, kit
+  pins or `suite.toml` without ownership; report requested key changes to the
+  lead.
+- On Linux the `warp-installer` engine stages every bin target of the package, the
+  app's `share/` payload and the hook output, and uses `gui_bin` in the desktop
+  entry's `Exec=`; `share/<path>` installs to `~/.local/share/<path>`. The hook
   `scripts/build-addon <bundle-root>` stages
   `share/warp-scribe/fcitx5/{libwarp_scribe_commit.so,warp_scribe_commit.conf}`
-  plus `share/warp-scribe/{LICENSE,NOTICE}`; it is called by both the app
-  release and the suite build (never a divergent second addon build). The hook
-  needs CMake and fcitx5 5.1.x headers; a missing/failing hook fails the build
-  with its diagnostic, and nothing in the build installs system-wide.
-- Release staging: `scripts/stage-release` is the Linux path (also used by
-  `.github/workflows/release.yml`): tag `v<version>` must match `version.toml`,
-  runs the same Rust gate as `ci.yml`, builds both bins with `--locked`, stages
-  the bundle via the hook, writes the tar.gz and `SHA256SUMS`.
-  `scripts/stage-release.ps1` is the Windows PowerShell 5.1+ path: it stamps
-  `WARP_SUITE_*` facts from `scripts/version.py`, runs
-  `cargo build --release --locked --bins`, stages every bin target plus
-  `LICENSE`, `NOTICE`, `warp-scribe.ico` and `packaging/windows/README.txt` in
-  `dist/warp-scribe-<version>-windows-x64/`, writes
-  `warp-scribe-<version>-windows-x64.zip` and ASCII/LF `SHA256SUMS` covering the
-  attached files, and verifies the archive entries and hashes. Inno Setup
-  (`iscc`) is optional: when it is on PATH the script compiles
-  `warp-scribe-<version>-setup-x64.exe` from `packaging/windows/warp-scribe.iss`
-  (per-user `%LOCALAPPDATA%\Programs\Warp Scribe`, Start Menu shortcut, no
-  admin); `-NoInstaller` skips it and a missing `iscc` still yields a complete
-  portable ZIP. `-BinDir <dir>` is the packaging-only smoke path with
-  `warp-scribe.exe`/`warp-scribe-cli.exe` pre-staged instead of a cargo build.
-  Do not add a settings seed: the app owns `%USERPROFILE%\.warp\scribe` and
-  writes its defaults on first run.
-- `.github/workflows/ci.yml` keeps its original Linux Rust gate and fcitx5 addon
-  jobs and adds a `windows-latest` Rust gate (version consistency, fmt, clippy,
-  app/core tests, locked build of both bins). `release.yml` keeps the Linux job
-  and adds a Windows job running the same gate and `scripts/stage-release.ps1`.
-  The combined `release` job needs both, writes one `SHA256SUMS` over the exact
-  attached Linux tarball, Windows ZIP (and installer when built) and publishes.
-  The workflow has a safe `workflow_dispatch` input `dry_run` (default `true`):
-  a dry-run dispatch runs both gates/builds/staging and uploads each platform's
-  artifacts without creating a release; publishing requires a tag push or
-  `dry_run=false` on a `v<version>` tag ref. The v0.1.42 tag was published
-  under the owner's T39/T40 approval and has no Windows asset. A later public
-  tag/release/pin, including the first Windows-capable one, still needs
+  plus `share/warp-scribe/{LICENSE,NOTICE}`, and the tarball also carries
+  top-level `LICENSE`/`NOTICE`; it is called by both the app release and the
+  suite build through the engine (never a divergent second addon build). The
+  hook needs CMake and fcitx5 5.1.x headers; a missing/failing hook fails the
+  build with its diagnostic, and nothing in the build installs system-wide. On
+  Windows the engine stages both exes, `LICENSE`, `NOTICE` and the declared
+  `windows_extra` (icon and portable README). Do not add a settings seed: the
+  app owns `%USERPROFILE%\.warp\scribe` and writes its defaults on first run.
+- Release packaging is a thin caller of the reusable workflow:
+  `.github/workflows/release.yml` uses
+  `enginkirmaci/warp-suite/.github/workflows/app-release.yml@main` with
+  `app: warp-scribe`, `core_crate: warp-scribe-core`, `gate: true`,
+  `linux_runs_on: ubuntu-24.04`, the fcitx5 apt packages and
+  `WHISPER_DONT_GENERATE_BINDINGS=1`, `windows_libclang: true`, the artifact
+  names, the `dry_run` input and the release body. The reusable workflow
+  validates the tag against `version.toml`, runs the Rust gate on both
+  platforms, checks out `warp-installer` at `target/warp-installer-helper` and runs
+  `warp-installer build --standalone --root <app checkout>`; the engine builds both
+  bins with `--locked`, stamps the `WARP_SUITE_*` facts, packages the Linux
+  tarball through the addon hook and packages the Windows portable ZIP (both
+  exes, `LICENSE`, `NOTICE`, icon and README) plus, when `iscc` is available
+  and installers are enabled, the per-user Inno Setup installer generated by
+  the engine from its shared template and this app's `windows_app_id` /
+  `windows_installer_code` (per-user
+  `%LOCALAPPDATA%\Programs\Warp Scribe`, Start Menu shortcut, no admin; the
+  engine passes `/DMyAppVersion`, `/DMySourceDir` and `/DMyOutputDir`, and
+  `--no-installer` skips it). The reusable workflow writes one `SHA256SUMS`
+  over the attached files and publishes. Scribe keeps the safe
+  `workflow_dispatch` input `dry_run` (default `true`): a dry-run dispatch runs
+  both platform gates/builds, uploads each platform's artifacts plus the
+  combined `SHA256SUMS` without creating a release; publishing requires a tag
+  push or `dry_run=false` on a `v<version>` tag ref. The v0.1.42 tag was
+  published under the owner's T39/T40 approval and has no Windows asset. A later
+  public tag/release/pin, including the first Windows-capable one, still needs
   explicit owner approval (T45); a local dry run plus checksum verification is
   the safe local check.
+- Local packaging: from a warp-suite checkout with `warp-installer` built,
+  `warp-installer build --standalone --root ../warp-scribe` writes flat release
+  assets for the host platform under the app's `dist/` (the Linux tarball or
+  Windows ZIP, plus the installer on Windows when `iscc` is available);
+  `--no-installer` skips the installer and `--allow-dirty` relaxes the
+  clean-checkout guard. `warp-installer build --app warp-scribe` is the suite-local
+  build. The reusable workflow runs the same standalone command; tag/version
+  validation stays in the workflow.
+- `.github/workflows/ci.yml` calls the reusable
+  `enginkirmaci/warp-suite/.github/workflows/app-ci.yml@main` for the shared
+  Linux/Windows Rust gate (version consistency, fmt, clippy, app and
+  `warp-scribe-core` tests, locked build of both bins; `core_crate:
+  warp-scribe-core`, `linux_extra_packages: cmake`,
+  `linux_env: WHISPER_DONT_GENERATE_BINDINGS=1`, `build_bins: true`,
+  `windows: true`, `windows_libclang: true`) and keeps the Linux-only fcitx5
+  addon job inline (fcitx5 5.1.x headers, CMake build and CTest).
 - Packaging assets: `packaging/linux/warp-scribe.desktop` keeps
   `Exec=__WARP_SUITE_BIN__/warp-scribe`, `Icon=warpscribe`,
   `StartupWMClass=warp-scribe`; icons are `packaging/linux/icons/warpscribe-*.png`
   and the scalable SVG. `packaging/windows/warp-scribe.ico` is referenced by
-  `build.rs`; `packaging/windows/warp-scribe.iss` is the optional per-user Inno
-  Setup script and `packaging/windows/README.txt` is the portable ZIP's usage
+  `build.rs` and is the setup icon for the engine-generated installer;
+  `windows_app_id` and `windows_installer_code` in `app.toml` configure that
+  installer, and `packaging/windows/README.txt` is the portable ZIP's usage
   and unsigned-build note. The Windows slice is implemented in this repository
   (native Windows backends, `warp-scribe.exe` GUI and `warp-scribe-cli.exe`
   console), with no published Windows release yet; T45 gates the first Windows
   tag. The icon/UX assets are T08's Studio Mic; never reuse the old app's icon.
-- The suite assembler merges every app's `share/` subtree; the per-user
-  installer installs all bins, desktop entry, icons and `share/warp-scribe/`
-  payload to `~/.local/share/warp-scribe/`, records every path, and its
-  `--uninstall` (and `deploy.sh --uninstall`) removes exactly recorded files;
-  `~/.warp` and unrecorded user files are preserved. No root/system fcitx5
-  writes. `~/.local/share/warp-suite/installed.txt` is the install record.
+- Suites are assembled by `warp-installer suite assemble`; the combined installer is
+  `warp-installer`-driven and a standalone app release ships no `warp-installer` or registration
+  script. Linux
+  bundles ship `bundle-install.sh`, a shim that calls
+  `bin/warp-installer install --bundle .`; `bundle-install.sh --uninstall` calls
+  `uninstall --bundle`. Windows bundles ship `install.cmd`/`uninstall.cmd`,
+  shims that call `warp-installer.exe install --bundle`/`uninstall --bundle`. The
+  `warp-installer` installs every bin, desktop entry, icon and `share/warp-scribe/`
+  payload under `~/.local` (Windows:
+  `%LOCALAPPDATA%\Programs\warp-suite`), registers the apps and records the
+  installed files and registry entries in `~/.warp/bundle-install.json`;
+  `uninstall --bundle` removes exactly those recorded files and matching
+  registry entries, leaving other `~/.warp` data and unrecorded user files
+  alone. No root or system fcitx5 writes. The team channel is published with
+  `warp-installer channel publish <channel>` and consumed on team machines with
+  `warp-installer update --channel <channel>`; the channel repository URL is local
+  configuration (`~/.warp/channels.json`).
 
 ## Tests and tools
 
@@ -477,16 +509,20 @@ cmake -S addon -B .build/addon -DCMAKE_BUILD_TYPE=Release
 cmake --build .build/addon
 ctest --test-dir .build/addon --output-on-failure
 lua examples/hyprland/test_warp_scribe.lua
-scripts/stage-release            # local release dry run (dist/ + SHA256SUMS)
+# local release packaging from a warp-suite checkout with `warp-installer` built:
+#   warp-installer build --standalone --root ../warp-scribe
+#   (--no-installer gives a portable-only Windows ZIP; --allow-dirty allows a
+#   dirty checkout); the engine writes flat assets under ../warp-scribe/dist/
 ```
 
-Suite-side checks (when working in `../warp-suite`): `scripts/build/build.sh
---app warp-scribe`, `scripts/deploy/deploy.sh --local` (scratch HOME for
-verification), `scripts/meta/check-manifests.py`, `check-icons.py`,
-`check-docs.py` (the full check-docs can hit a pre-existing linked-app issue in
-warp-notes), and the release fixture tests under `tests/`. The suite build
-requires CMake + fcitx5 5.1 headers for the hook; a clean kit-only/CI build
-does not run the hook, and a requested bundle never silently omits it.
+Suite-side checks (when working in `../warp-suite`): `warp-installer build --app
+warp-scribe` (suite-local build) and `warp-installer build --standalone --root
+../warp-scribe` (release packaging; `--no-installer`, `--allow-dirty`),
+`python3 scripts/meta/check-manifests.py`, `check-icons.py`, `check-docs.py`
+(the full check-docs can hit a pre-existing linked-app issue in warp-notes),
+and `warp-installer`'s tests (`cargo test -p warp-installer`). The suite build requires
+CMake + fcitx5 5.1 headers for the hook; a clean kit-only/CI build does not run
+the hook, and a requested bundle never silently omits it.
 
 Never hand-edit version numbers, generated assets or build output; the
 pre-commit hook bumps the version and syncs the manifests/lock. Do not commit

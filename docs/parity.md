@@ -40,6 +40,15 @@ named evidence); **landed** = in the 0.1.26/0.1.27/0.1.30/0.1.34 baseline, with
 owner-assisted desktop checks remaining where the task card records them;
 **pending** = later release/audit task (or owner check).
 
+> **Historical status rows.** Rows below record each named task's state and
+> evidence at the time it was verified. The former in-repo staging and suite
+> build/deploy scripts were removed when packaging moved to the reusable
+> `app-release.yml` workflow and the `warp-installer` engine's standalone build,
+> with `warp-installer`-driven combined-suite install/uninstall; current commands are in
+> [README](../README.md#install) and
+> [AGENTS](../AGENTS.md#suite-packaging-and-release). Recorded outcomes are
+> unchanged.
+
 | Area | Task | Current state | Evidence / remaining |
 |---|---|---|---|
 | MIT scaffold, two bins, headless core | T01 | verified | Cargo package `warp-scribe` + `crates/warp-scribe-core`; locked build/test; version script |
@@ -77,14 +86,14 @@ owner-assisted desktop checks remaining where the task card records them;
 | First-run/onboarding | T32 | **landed in 0.1.30** — onboarding page: privacy/cost disclosure, masked key verify/save or env key (env wins, not copied), addon status/install (never restarts fcitx5), generated Right Alt snippet with CLI path/layout variants/load line/manual check, diagnostics, autostart, finish/skip; `onboarding.json` marker, Continue setup/Open setup route; non-blocking; `PanelServices` off foreground; tests `onboarding_probe` | `src/ui/onboarding.rs`, `src/ui/window.rs`, `src/host.rs`, `crates/warp-scribe-core/src/onboarding.rs`, `tests/onboarding_probe.rs`, `tests/panel_support/mod.rs` |
 | CLI parity A (offline) | T33 | **landed in 0.1.26** — `config path|check`, `history [--json] [--limit]`, `history search`, `usage [--json]`, `copy-last [--id]`, `media status|resume`, `transcribe --file` (batch/realtime), doctor/verify-key | `src/bin/warp-scribe-cli.rs`, `transcribe.rs`, `tests/cli_parity_a_probe.rs` |
 | CLI parity B (live) | T34 | **landed in 0.1.27** — `settings`/`settings get`/`settings set`, `retry-last`, `history clear [--yes]` (count/confirm through the door), and `paste-last [--id]` (token-verified insert with one clipboard-copy fallback) all implemented and tested; History UI/re-paste action landed in 0.1.34 | `src/bin/warp-scribe-cli.rs`, `door.rs`, `control.rs`, `inject.rs`, `tests/cli_parity_b_probe.rs`, `crates/warp-scribe-core/tests/paste_history.rs`, `tests/history_probe.rs` |
-| App release pipeline | T35 | verified locally and remotely; `v0.1.42` published from the tag push under owner approval; safe `workflow_dispatch` dry-run path and earlier dry-runs 49659695296 and 49668531487 stay recorded | `.github/workflows/release.yml`, `scripts/stage-release`; GitHub release `v0.1.42`; Linux tarball + `SHA256SUMS`. The T44 Windows job and `scripts/stage-release.ps1` are added to the workflow but no Windows asset is published yet |
-| Suite build knobs/payload/hook | T36 | verified (suite commit 5215037a) | `app.toml`: `gui_bin`, `linux_extra_build` (Warp Scribe is Windows-capable and no longer sets `windows_skip`; T44); suite `manifest.py`/`build.sh`/`build.ps1`; fixture tests |
-| Suite assembly/install support | T37 | verified (suite commit 5215037a) | `suite-assemble.sh` share merge; `bundle-install.sh` payload install + exact uninstall; scratch-HOME double install/locator check |
+| App release pipeline | T35 | verified locally and remotely; `v0.1.42` published from the tag push under owner approval; safe `workflow_dispatch` dry-run path and earlier dry-runs 49659695296 and 49668531487 stay recorded | `.github/workflows/release.yml` (at T35 the app staged itself; it is now a thin caller of the reusable `app-release.yml` with the engine's `build --standalone`); GitHub release `v0.1.42`; Linux tarball + `SHA256SUMS`. The T44 Windows job is now part of the same reusable workflow; no Windows asset is published yet |
+| Suite build knobs/payload/hook | T36 | verified (suite commit 5215037a) | `app.toml`: `gui_bin`, `linux_extra_build` (Warp Scribe is Windows-capable and no longer sets `windows_skip`; T44), plus today's `display_name`/`windows_extra`; suite `manifest.py` and the engine's build/package code (the former suite build scripts were replaced); fixture tests |
+| Suite assembly/install support | T37 | verified (suite commit 5215037a) | share merge (now `warp-installer suite assemble`); `bundle-install.sh` payload install + exact uninstall (now a shim over `warp-installer`'s `install --bundle`/`uninstall --bundle`); scratch-HOME double install/locator check |
 | App asset source | baseline 0.1.26 | **landed** — app-local `src/assets.rs` `EmbedAssets` loads app assets first with `gpui-kit::assets::AllAssets` fallback; `warpui-kit-platform` `assets` feature removed so the CLI stays GPUI-free | `src/assets.rs`, `Cargo.toml` |
 | Documentation and AGENTS | T38 | **final read-through updated for the 0.1.42 release**; import/migration and watchdog docs updated; all implementation docs verified; T39/T40 recorded | README, AGENTS, docs/configuration, privacy, troubleshooting, cli, parity |
 | Parity audit | T39 | **complete** — owner acceptance recorded; T24 watchdog implemented and T11 import removed by owner direction; remaining documented differences accepted | `warp-suite/tasks/warp-scribe-parity.md`, `warp-suite/tasks/warp-scribe-t39-candidate.md` |
 | v0.1 release/pin | T40 | **complete for the app release and suite pin** — `v0.1.42` published; `[apps.warp-scribe]` pin added at `v0.1.42`; suite build/assembly/install verification recorded | Combined suite release dispatch remains separate owner approval |
-| Windows slice | T41–T45 | implemented and **owner accepted 2026-12-17**; app source committed as **0.1.44** with suite version 0.2.198. T44 adds the `windows-latest` Rust gate, portable ZIP staging, per-user Inno Setup script and suite multi-bin Windows staging/shortcut. Local 0.1.43 ZIP and installer were rebuilt and verified; the owner confirmed real-profile Right Alt tap/hold dictation works. Not yet publicly released: first Windows tag/GitHub release and suite pin remain separate publishing actions; remote Linux CI and a separate clean VM were not executed here | No Windows asset in the published Linux `v0.1.42` release; `packaging/windows/` carries `.ico`, portable `README.txt` and `warp-scribe.iss`; see [ADR 0007](adr/0007-windows-platform.md) and [Windows parity](windows-parity.md) for evidence and caveats |
+| Windows slice | T41–T45 | implemented and **owner accepted 2026-12-17**; app source committed as **0.1.44** with suite version 0.2.198. T44 adds the `windows-latest` Rust gate, portable ZIP staging, per-user Inno Setup installer and suite multi-bin Windows staging/shortcut. Local 0.1.43 ZIP and installer were rebuilt and verified; the owner confirmed real-profile Right Alt tap/hold dictation works. Not yet publicly released: first Windows tag/GitHub release and suite pin remain separate publishing actions; remote Linux CI and a separate clean VM were not executed here | No Windows asset in the published Linux `v0.1.42` release; `packaging/windows/` carries `.ico` and portable `README.txt` (the suite engine now generates the installer from `app.toml`); see [ADR 0007](adr/0007-windows-platform.md) and [Windows parity](windows-parity.md) for evidence and caveats |
 
 ## Documented deliberate differences
 
@@ -115,7 +124,8 @@ behavioural choices remain part of the v0.1.42 release, not hidden by the docs:
    `language` check id is emitted (see [CLI reference](cli.md#doctor)).
 5. **Standalone app release tarball has no installer script.** The app release
    is a suite-compatible bundle (`bin/`, `applications/`, `icons/`, `share/`,
-   `LICENSE`/`NOTICE`, `SHA256SUMS`); the suite's `bundle-install.sh` is the
+   `LICENSE`/`NOTICE`, `SHA256SUMS`); the combined suite's `bundle-install.sh`
+   shim (over `warp-installer`'s `install --bundle` / `uninstall --bundle`) is the
    per-user installer and resolves the desktop `Exec=` placeholder. A user
    extracting the app tarball alone runs `bin/warp-scribe` directly and can use
    `bin/warp-scribe-cli addon install` (payload found via
@@ -189,9 +199,10 @@ checkout, no release yet):
   covered by `tests/settings_probe.rs` (10) and `tests/onboarding_probe.rs` (6)
   with the panel fakes in `tests/panel_support/`.
 - The release workflow dry-run path is in `.github/workflows/release.yml`
-  (commit d11c5ca); GitHub dry-run runs 49659695296 and 49668531487 (`006cb29`)
-  succeeded on main; the v0.1.42 release publishes from tag `v0.1.42` under the
-  owner's T39/T40 approval.
+  (commit d11c5ca; now a thin caller of the reusable `app-release.yml`); GitHub
+  dry-run runs 49659695296 and 49668531487 (`006cb29`) succeeded on main; the
+  v0.1.42 release publishes from tag `v0.1.42` under the owner's T39/T40
+  approval.
 - Local-engine documentation pass (current checkout): the model path, pin URL,
   size and SHA-256, `.part` download/verification flow, live constants, key
   handling, retry fallback, 29 editable settings keys, `whisper-medium`

@@ -45,7 +45,7 @@ tests. A manual release-binary smoke is listed separately below.
 | CLI surface | Shared lifecycle/history/settings/media etc + Linux `addon` install/uninstall/status | Shared names/JSON/exit codes; `addon` on Windows fails clearly (`--json`: `ok:false,supported:false`), `addon --help` succeeds; Windows help describes Win32 methods | Real binary/version/json/help test + Windows-only cli_client probe. Stale endpoint reports not running. |
 | Doctor | Linux addon/PipeWire/Wayland/keybinding checks | Native checks: config/language/key/paths, DPAPI/ACL warnings, `wasapi_capture`, `foreground_input`, `no_old_app_import`, HKCU autostart; no Linux-only ids; read-only/no hardware open | Core lib Windows doctor unit tests pass; real release `doctor --json` on scratch profile produced native checks and exited 1 only for expected missing key. |
 | Logs/privacy | Daily shared logs; no keys/transcripts | Same privacy rules; control characters flattened before stop logs/notifications, generic failure headlines, bounded details, no secret values | Static audit completed; tests cover redaction/control handling. The user-invoked tray tooltip/status and explicit CLI outputs remain documented UI surfaces. |
-| Packaging/release | Linux tarball v0.1.42, fcitx5 addon, suite pin | Committed Windows 0.1.44 slice: portable ZIP with both exes + LICENSE/NOTICE/README/icon and checksums; optional unsigned per-user Inno Setup installer; suite PowerShell stages all bins + notices | Pre-commit development snapshots were 0.1.42. After owner acceptance and commit version hooks, final **0.1.44** artifacts were rebuilt and verified: `warp-scribe-0.1.44-windows-x64.zip` 15,117,240 bytes SHA256 `0c047ae76e4a6f07350caae5f576c74ea79c75c76c2b4a3b83c64e966eb52077`; `warp-scribe-0.1.44-setup-x64.exe` 11,918,635 bytes SHA256 `6a4a0e1ef2806698a15bde24b73b68eb14321e335341a4fa864f73fdbcfe3e3f`. Extracted CLI: `Warp Scribe 0.1.44 (ab2d8df) · windows-port`. Final installer silently installed/uninstalled on this host: installed hash/ProductVersion verified, installed GUI created exact autostart, uninstaller removed it and files. New app packaging invariants + suite Windows tests pass. Separate clean VM and public GitHub release remain unexecuted; artifacts unsigned. |
+| Packaging/release | Linux tarball v0.1.42, fcitx5 addon, suite pin | Committed Windows 0.1.44 slice: portable ZIP with both exes + LICENSE/NOTICE/README/icon and checksums; optional unsigned per-user Inno Setup installer; the suite engine packages all bins, extras and notices | Pre-commit development snapshots were 0.1.42. After owner acceptance and commit version hooks, final **0.1.44** artifacts were rebuilt and verified: `warp-scribe-0.1.44-windows-x64.zip` 15,117,240 bytes SHA256 `0c047ae76e4a6f07350caae5f576c74ea79c75c76c2b4a3b83c64e966eb52077`; `warp-scribe-0.1.44-setup-x64.exe` 11,918,635 bytes SHA256 `6a4a0e1ef2806698a15bde24b73b68eb14321e335341a4fa864f73fdbcfe3e3f`. Extracted CLI: `Warp Scribe 0.1.44 (ab2d8df) · windows-port`. Final installer silently installed/uninstalled on this host: installed hash/ProductVersion verified, installed GUI created exact autostart, uninstaller removed it and files. New app packaging invariants + suite Windows tests pass. Separate clean VM and public GitHub release remain unexecuted; artifacts unsigned. |
 
 ## Explicitly out of scope for this slice
 
@@ -81,10 +81,11 @@ Run from `C:\Repos\warp-suite` on the Windows x64 host unless noted:
   `doctor_cli_probe`, `cli_probe`, `lifecycle_probe`) remain Linux-only.
 - `cargo build --release --locked --bins -p warp-scribe` — both binaries built;
   the GUI PE subsystem is 2 (Windows GUI) and the CLI subsystem is 3 (console).
-- Real `scripts/stage-release.ps1 -BinDir .build\target\release -NoInstaller`
-  produced the portable ZIP with both final exes, MIT LICENSE/NOTICE, README
-  and icon. Independently extracted CLI/hash verification matched the portable
-  SHA256 `0c047ae76e4a6f07350caae5f576c74ea79c75c76c2b4a3b83c64e966eb52077`.
+- A real packaging dry run on the then-current Windows staging path (since
+  replaced by the `warp-installer` engine's `build --standalone`) produced the
+  portable ZIP with both final exes, MIT LICENSE/NOTICE, README and icon.
+  Independently extracted CLI/hash verification matched the portable SHA256
+  `0c047ae76e4a6f07350caae5f576c74ea79c75c76c2b4a3b83c64e966eb52077`.
   The same real stage invocation found a signed local Inno Setup 6.7.3 on the
   user's PATH-prepend, compiled the per-user installer and listed both hashes.
   Real silent install/uninstall and the autostart dangling-value regression are
@@ -98,9 +99,10 @@ Run from `C:\Repos\warp-suite` on the Windows x64 host unless noted:
   `docs/evidence/windows/onboarding-release-smoke.png`.
 
 Linux CI was not executed from this Windows host. Linux branches were kept
-cfg-isolated and the suite Linux workflow scripts were left unchanged apart from
-the separately gated release additions; a Linux runner remains the authority
-for the Linux gate.
+cfg-isolated and the suite's Linux workflows were left unchanged for that slice
+apart from the separately gated release additions; a Linux runner remains the
+authority for the Linux gate. Release packaging has since moved to the reusable
+`app-release.yml` workflow and the `warp-installer` engine's standalone build.
 
 ## Acceptance status and non-claims
 

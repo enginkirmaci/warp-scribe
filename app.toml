@@ -1,10 +1,26 @@
 # Build and packaging facts read by the app's own build and release tooling.
 [app]
 package = "warp-scribe"
+display_name = "Warp Scribe"
 gui_bin = "warp-scribe"
 icon_prefix = "warpscribe"
 scalable_svg = "packaging/linux/icons/warpscribe.svg"
 linux_extra_build = "scripts/build-addon"
+windows_app_id = "38C4E2B5-E78B-47BE-8243-65CB710D75AA"
+windows_extra = [
+    "packaging/windows/warp-scribe.ico",
+    "packaging/windows/README.txt",
+]
+windows_installer_code = '''
+[Code]
+// Autostart is owned by the running app (HKCU Run\WarpScribe, quoted installed
+// GUI + --background). Remove it only during uninstall, never install it here.
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usUninstall then
+    RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'WarpScribe');
+end;
+'''
 notes = """
 Tray-first dictation app for Linux and Windows with a headless core and a
 console client. It owns ~/.warp/scribe (%USERPROFILE%\\.warp\\scribe on

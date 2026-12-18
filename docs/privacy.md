@@ -234,15 +234,22 @@ because the next run uses a fresh token.
 
 ## Deleting local data
 
-The suite's per-user uninstall removes exactly the files it installed (both
-binaries, desktop entry, icons and the `share/warp-scribe` payload, including
-its `LICENSE`/`NOTICE`) and leaves `~/.warp` alone:
+The combined suite's `warp-installer`-driven per-user uninstall removes exactly the files
+it installed (both binaries, desktop entry, icons and the `share/warp-scribe`
+payload, including its `LICENSE`/`NOTICE`) plus its
+`~/.warp/bundle-install.json` record and matching registry entries; other
+`~/.warp` data is left alone:
 
 ```sh
-warp-suite's bundle-install.sh --uninstall
-# or from a suite checkout:
-scripts/deploy/deploy.sh --uninstall
+# from the extracted combined suite bundle:
+./bundle-install.sh --uninstall          # the shim runs `warp-installer`'s uninstall --bundle
+# or, with the installed `warp-installer`:
+warp-installer uninstall --bundle
 ```
+
+On Windows use `uninstall.cmd` from the extracted combined suite ZIP (or
+`warp-installer.exe uninstall --bundle`). A standalone app tarball has no installer
+or uninstaller; delete its extracted folder.
 
 To remove Warp Scribe's own state as well, delete `~/.warp/scribe` (this
 includes settings, key, history, recordings, the downloaded Whisper model in
