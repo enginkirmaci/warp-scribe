@@ -30,16 +30,6 @@ api-key and transient recordings). It never reads or imports old
 omarchy-scribe data. No settings file is seeded here, so an upgrade never
 overwrites your settings or API key.
 
-Optional installer
-------------------
-
-When a release includes warp-scribe-<version>-setup-x64.exe, the Inno Setup
-installer installs for the current user only, under
-%LOCALAPPDATA%\Programs\Warp Scribe, adds a Warp Scribe shortcut to the Start
-Menu and installs the same two executables, notices and icon. It needs no
-administrator rights. Uninstall it from Windows Settings > Apps, or use the
-Start Menu uninstall shortcut.
-
 Linux-only pieces
 -----------------
 
@@ -50,5 +40,5 @@ input, audio, tray, overlay and notification backends.
 Unsigned builds
 ---------------
 
-The executables and installer are not code-signed unless a release notes
-otherwise, so Windows SmartScreen may warn when you first run them.
+The executables are not code-signed unless a release notes otherwise, so
+Windows SmartScreen may warn when you first run them.

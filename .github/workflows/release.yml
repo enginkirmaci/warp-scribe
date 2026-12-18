@@ -5,8 +5,8 @@ name: release
 # ref carrying the unreleased reusable workflow); this release becomes runnable
 # once those suite changes are pushed. It checks the tag and version, runs the
 # same Rust gate as ci.yml on both platforms, and builds/packages this
-# repository alone through the warp-installer engine's standalone build (including
-# the Linux addon hook and the Windows Inno Setup installer). Triggers,
+# repository alone through the warp-installer engine's standalone build
+# (including the Linux addon hook). Triggers,
 # permissions and concurrency stay here.
 #
 # Safe dry run: workflow_dispatch defaults to `dry_run: true`. Both platform
@@ -65,10 +65,8 @@ jobs:
 
         Windows release: the portable ZIP with `warp-scribe.exe` (GUI) and
         `warp-scribe-cli.exe` (console), the MIT `LICENSE` and `NOTICE`,
-        the app icon and `README.txt`. The release also carries the per-user
-        installer `warp-scribe-<version>-setup-x64.exe`, which needs no
-        administrator rights. Windows builds are unsigned unless a signing
-        certificate is supplied.
+        the app icon and `README.txt`. Windows builds are unsigned unless a
+        signing certificate is supplied.
 
         `SHA256SUMS` covers every attached file. The fcitx5 addon and the
         Hyprland snippet are Linux-only and are not part of the Windows

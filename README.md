@@ -26,7 +26,7 @@ implemented in this repository behind the same headless core, with a
 `windows-latest` CI gate and Windows release packaging. The owner accepted the
 Windows slice and its D1–D9 decisions on 2026-12-17; the implementation is
 committed as app **0.1.44** (suite version 0.2.198) with verified local
-portable ZIP and per-user installer artifacts. It is **not publicly released
+portable ZIP artifacts (the earlier per-app setup exe was retired). It is **not publicly released
 yet**: the Linux v0.1.42 release and earlier have no Windows asset, and the
 first Windows tag/GitHub release and suite pin remain an explicit publishing
 step. See
@@ -186,7 +186,7 @@ for it yet. See [Status and coverage](docs/parity.md) for the current state.
   input/focus, tray, overlay, media, cues, notifications and autostart behind
   the shared headless core. It builds `warp-scribe.exe` (GUI) and
   `warp-scribe-cli.exe` (console) and does not use or install the fcitx5 addon
-  or the Hyprland snippet. No v0.1 tag, release asset, installer or suite pin
+  or the Hyprland snippet. No v0.1 tag, release asset or suite pin
   contains the Windows slice yet; T45 gates the first Windows release. The
   Windows artifacts are unsigned unless a signing certificate is supplied, so
   SmartScreen may warn on first run.
@@ -221,8 +221,7 @@ for it yet. See [Status and coverage](docs/parity.md) for the current state.
   either release format.
 - For the Windows slice: Windows 11 x64. No fcitx5, PipeWire, wl-clipboard,
   Hyprland or CMake addon prerequisites apply; packaging uses `warp-installer`
-  from a suite checkout, with Inno Setup 6 (`iscc`) only for the
-  optional installer.
+  from a suite checkout.
 - To build the Linux app from source: the Rust channel pinned in
   `rust-toolchain.toml` (currently 1.100) and, for the addon, CMake plus fcitx5
   5.1.x development headers (for example `cmake g++ fcitx5-modules-dev
@@ -237,7 +236,7 @@ for it yet. See [Status and coverage](docs/parity.md) for the current state.
 
 ## Install
 
-The suite owns packaging and the per-user installers for both platforms; the
+The suite owns packaging and per-user installation for both platforms; the
 app repository owns its source, version, manifest and packaging assets. The
 Linux deliverables use the same bundle layout:
 
@@ -253,8 +252,7 @@ warp-scribe-<version>-linux/
   share/warp-scribe/LICENSE, share/warp-scribe/NOTICE
 ```
 
-The Windows deliverable is a portable ZIP (plus an optional per-user Inno
-Setup installer):
+The Windows deliverable is a portable ZIP:
 
 ```text
 warp-scribe-<version>-windows-x64.zip
@@ -265,8 +263,10 @@ warp-scribe-<version>-windows-x64.zip
   README.txt             portable use, unsigned-build and Linux-only boundaries
 ```
 
-The ZIP is complete without an installer; nothing is installed system-wide and
-no administrator rights are needed. There is no settings seed: Warp Scribe
+The ZIP runs without installing; nothing is installed system-wide and no
+administrator rights are needed. For Start Menu shortcuts, registry
+integration and updates, install it through the combined suite, team channel
+or `warp-installer install --local`. There is no settings seed: Warp Scribe
 creates its own `%USERPROFILE%\.warp\scribe` state on first run.
 
 None of these deliverables contains the Whisper Medium model. The binaries are
@@ -284,8 +284,6 @@ warp-installer`; the binary is `.build/target/release/warp-installer`, on PATH a
 ```sh
 # local release packaging: flat assets for this host under the app's dist/
 warp-installer build --standalone --root ../warp-scribe
-# portable-only Windows ZIP (skips the optional Inno Setup installer):
-warp-installer build --standalone --root ../warp-scribe --no-installer
 # suite-local build into the suite's dist/linux-x64/warp-scribe/:
 warp-installer build --app warp-scribe
 ```
@@ -293,8 +291,7 @@ warp-installer build --app warp-scribe
 In standalone mode the engine builds both bins with `--locked`, stamps the
 version facts, calls `scripts/build-addon` on Linux (and stages the declared
 Windows extras) and writes `dist/warp-scribe-<version>-linux.tar.gz` or
-`dist/warp-scribe-<version>-windows-x64.zip`, plus the Inno Setup installer on
-Windows when `iscc` is available. It requires a clean app checkout unless
+`dist/warp-scribe-<version>-windows-x64.zip`. It requires a clean app checkout unless
 `--allow-dirty` is passed.
 
 The combined suite installer is `warp-installer`-driven. On Linux, extract
@@ -361,19 +358,15 @@ desktop entry keeps the suite `Exec=__WARP_SUITE_BIN__/warp-scribe` placeholder;
 use the suite installer for desktop integration, or copy the entry and replace
 the placeholder with the absolute `bin/warp-scribe` path yourself.
 
-### From the app release ZIP or installer (Windows)
+### From the app release ZIP (Windows)
 
 The release workflow's Windows job runs through the same reusable workflow,
 which builds with the engine's standalone build and produces
 `warp-scribe-<version>-windows-x64.zip` with both executables, `LICENSE`,
 `NOTICE`, the icon and `README.txt`; the reusable workflow writes one
-`SHA256SUMS` covering exactly the attached Linux tarball, Windows ZIP and
-installer. The workflow installs Inno Setup on the Windows runner and also
-builds the per-user installer `warp-scribe-<version>-setup-x64.exe`; passing
-`installer: false` to the reusable workflow (or `--no-installer` locally)
-skips it, and the portable ZIP stays complete. The installer requires no
-administrator rights: it installs under `%LOCALAPPDATA%\Programs\Warp Scribe`,
-adds a Start Menu shortcut to the GUI and puts the console client beside it.
+`SHA256SUMS` covering exactly the attached Linux tarball and Windows ZIP.
+There is no per-app setup exe; desktop integration and uninstall on Windows go
+through `warp-installer` (combined suite, team channel or `install --local`).
 
 No Windows tag or published Windows asset exists yet; T45 gates the first one.
 For a local dry run on Windows use `warp-installer build --standalone --root
@@ -828,9 +821,8 @@ Release packaging and local dry run (from a warp-suite checkout with
 
 ```sh
 # package this app alone for the host platform; writes flat assets under
-# ../warp-scribe/dist/ (Linux tarball or Windows ZIP, plus the Inno Setup
-# installer on Windows when iscc is available). Add --no-installer for a
-# portable-only Windows package and --allow-dirty for a dirty checkout.
+# ../warp-scribe/dist/ (Linux tarball or Windows ZIP).
+# Add --allow-dirty for a dirty checkout.
 warp-installer build --standalone --root ../warp-scribe
 
 # the same from the suite checkout without `warp-installer` on PATH:
@@ -844,8 +836,7 @@ the Windows extras (icon and portable README) and writes the host platform's
 archive under the app's `dist/`; a missing declared hook or extra asset fails
 the build. The reusable `app-release.yml` workflow runs the same standalone
 build on Linux and Windows, writes one `SHA256SUMS` over exactly the attached
-files and publishes unless it is a dry run; it installs Inno Setup on the
-Windows runner itself.
+files and publishes unless it is a dry run.
 
 `.github/workflows/ci.yml` calls the reusable `app-ci.yml` workflow for the
 shared Linux/Windows Rust gate (version consistency, fmt, clippy, app and
@@ -855,10 +846,10 @@ reusable `app-release.yml` workflow: `push` of tag `v<version>` and manual
 `workflow_dispatch` remain local triggers. The workflow validates the tag
 against `version.toml` (a dispatch on a non-tag ref skips that check only for a
 dry run), runs the gate on both platforms, builds and packages with the engine
-and writes one `SHA256SUMS` covering the attached Linux tarball, Windows ZIP
-and installer. The safe `workflow_dispatch` input `dry_run` (default `true`)
-runs both platform builds, uploads their artifacts plus the combined
-`SHA256SUMS` and creates no release; publishing from a dispatch requires
+and writes one `SHA256SUMS` covering the attached Linux tarball and Windows
+ZIP. The safe `workflow_dispatch` input `dry_run` (default `true`) runs both
+platform builds, uploads their artifacts plus the combined `SHA256SUMS` and
+creates no release; publishing from a dispatch requires
 `dry_run=false` on a `v<version>` tag ref, and a tag push publishes. The
 v0.1.42 Linux release was published from tag `v0.1.42` under the owner's
 T39/T40 approval; no Windows tag or asset has been published.
@@ -876,8 +867,7 @@ The app's `app.toml` declares `display_name = "Warp Scribe"`,
 `gui_bin = "warp-scribe"`, `linux_extra_build = "scripts/build-addon"`,
 `windows_extra = ["packaging/windows/warp-scribe.ico",
 "packaging/windows/README.txt"]`, `icon_prefix = "warpscribe"`,
-`windows_app_id`, `windows_installer_code`, `scalable_svg = ...`; it is
-Windows-capable and no longer sets `windows_skip`.
+`scalable_svg = ...`; it is Windows-capable and no longer sets `windows_skip`.
 
 Tests never call the live API, the microphone, the user's fcitx5, the
 compositor or real media players, and local-engine tests never download the
@@ -903,9 +893,9 @@ packaging contract.
 | `src/bin/warp-scribe-cli.rs` | Console client and CLI commands |
 | `crates/warp-scribe-core/` | Headless core: settings, key, paths, audio, spool, provider (`provider/`), local Whisper engine (`whisper/`), session, inject, fcitx/addon install, control/door/instance, history/usage, recovery, media, notify, tones, autostart, snippet, onboarding, transcribe, doctor |
 | `addon/` | C++ fcitx5 addon (`warp_scribe_commit`), CMake and CTest/D-Bus tests |
-| `packaging/linux/`, `packaging/windows/` | Desktop entry, `warpscribe` hicolor icons + SVG; Windows `.ico` setup icon and portable `README.txt` (the Inno Setup installer is generated by the suite engine from `app.toml`) |
+| `packaging/linux/`, `packaging/windows/` | Desktop entry, `warpscribe` hicolor icons + SVG; Windows `.ico` and portable `README.txt` |
 | `scripts/` | `version.py`, `build-addon` hook (Linux; stages the fcitx5 payload under a bundle root) |
-| `build.rs`, `app.toml`, `assets/`, `src/assets.rs` | Windows resource embedding; suite build facts (`display_name`, `gui_bin`, `linux_extra_build`, `windows_extra`, `windows_app_id`, `windows_installer_code`, icon prefix; no `windows_skip`); app-local `EmbedAssets` loads embedded app/tray icons and family marks first, with `gpui-kit` `AllAssets` as the fallback so the CLI stays GPUI-free |
+| `build.rs`, `app.toml`, `assets/`, `src/assets.rs` | Windows resource embedding; suite build facts (`display_name`, `gui_bin`, `linux_extra_build`, `windows_extra`, icon prefix; no `windows_skip`); app-local `EmbedAssets` loads embedded app/tray icons and family marks first, with `gpui-kit` `AllAssets` as the fallback so the CLI stays GPUI-free |
 | `examples/hyprland/` | Native Right Alt snippet seed and its stub test |
 | `docs/` | Configuration, CLI, privacy, troubleshooting, parity/status and ADRs |
 | `tests/` | Headless probes for CLI, host/lifecycle, surfaces, history (4), settings (8), onboarding (6), panel support fakes, version, doctor |
