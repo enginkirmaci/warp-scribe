@@ -32,6 +32,7 @@ use warp_scribe_core::doctor::{Level, Report};
 use warp_scribe_core::key;
 use warp_scribe_core::settings as core_settings;
 use warp_scribe_core::settings::{Engine, Settings};
+use warp_scribe_core::shortcut::Shortcut;
 use warpui_kit_core::palette;
 use warpui_kit_core::settings as kit;
 use warpui_kit_core::shell;
@@ -219,6 +220,9 @@ pub struct SettingsUi {
     pub key_verified: Option<String>,
     pub key_error: Option<String>,
     pub key_notice: Option<String>,
+    // selectable dictation shortcut (press-and-record control)
+    pub shortcut_capturing: bool,
+    pub shortcut_error: Option<String>,
     // local Whisper Medium model card
     pub model_card: ModelCardUi,
     pub host_was_in_settings: bool,
@@ -382,6 +386,9 @@ impl SettingsUi {
             "verify_current_key",
             "verify_save_key",
             "continue_setup",
+            "shortcut_capture",
+            "shortcut_record",
+            "shortcut_reset",
         ] {
             focus.insert(key, cx.focus_handle());
         }
@@ -419,6 +426,8 @@ impl SettingsUi {
             key_verified: None,
             key_error: None,
             key_notice: None,
+            shortcut_capturing: false,
+            shortcut_error: None,
             model_card: ModelCardUi::default(),
             host_was_in_settings: true,
             doctor: DoctorUi::default(),
@@ -470,6 +479,7 @@ pub fn validate_setting(key: &str, raw: &str) -> Result<String, String> {
         "engine" => core_settings::validate_engine(raw),
         "model" => core_settings::validate_model(raw),
         "language" => core_settings::validate_language(raw),
+        "shortcut" => core_settings::validate_shortcut(raw),
         "commit" => core_settings::validate_commit(raw),
         "vad_silence_threshold_secs" => {
             let number: f64 = raw
@@ -1804,6 +1814,7 @@ impl MainWindow {
             first,
         ));
 
+        push!(self.settings_shortcut_row(first, cx));
         rows.push(kit::subhead("Setup and diagnostics"));
         let open_onboarding = self.settings_action_button(
             "settings-open-onboarding",
@@ -1825,6 +1836,194 @@ impl MainWindow {
         ));
         let _ = first;
         rows
+    }
+
+    /// Selectable dictation shortcut: shows the current value, captures a new
+    /// one on a focused key handler, and keeps the idle/validation/refusal
+    /// path identical to every other Settings edit. Recording is deliberately
+    /// not a text field: the stored string is canonical and the UI displays
+    /// the friendly modifier/key names.
+    fn settings_shortcut_row(&mut self, first: bool, cx: &mut Context<Self>) -> AnyElement {
+        use warpui_kit_core::controls::BtnKind;
+
+        let current = Shortcut::parse(&self.host.read(cx).settings().shortcut).unwrap_or_default();
+        let capturing = self.settings_ui.shortcut_capturing;
+        let error = self
+            .settings_ui
+            .shortcut_error
+            .clone()
+            .or_else(|| self.settings_ui.errors.get("shortcut").cloned());
+        let capture_focus = self
+            .settings_ui
+            .focus
+            .get("shortcut_capture")
+            .cloned()
+            .unwrap_or_else(|| cx.focus_handle());
+        let record_focus = self
+            .settings_ui
+            .focus
+            .get("shortcut_record")
+            .cloned()
+            .unwrap_or_else(|| cx.focus_handle());
+        let reset_focus = self
+            .settings_ui
+            .focus
+            .get("shortcut_reset")
+            .cloned()
+            .unwrap_or_else(|| cx.focus_handle());
+
+        let record_entity = cx.entity();
+        let capture_focus_for_click = capture_focus.clone();
+        let record = keyboard_button(
+            "settings-shortcut-record",
+            if capturing {
+                "Cancel"
+            } else {
+                "Record shortcut"
+            },
+            BtnKind::Chip,
+            true,
+            &record_focus,
+            move |window, cx| {
+                let start = !capturing;
+                record_entity.update(cx, |this, cx| {
+                    this.settings_ui.shortcut_capturing = start;
+                    this.settings_ui.shortcut_error = None;
+                    cx.notify();
+                });
+                if start {
+                    window.focus(&capture_focus_for_click, cx);
+                }
+            },
+        );
+
+        let reset_entity = cx.entity();
+        let reset = keyboard_button(
+            "settings-shortcut-reset",
+            "Reset to Right Alt",
+            BtnKind::Chip,
+            true,
+            &reset_focus,
+            move |_window, cx| {
+                reset_entity.update(cx, |this, cx| {
+                    this.settings_ui.shortcut_capturing = false;
+                    this.settings_ui.shortcut_error = None;
+                    this.settings_apply_value("shortcut", "right-alt".to_string(), cx);
+                });
+            },
+        );
+
+        let capture_entity = cx.entity();
+        let capture = div()
+            .id("settings-shortcut-capture")
+            .debug_selector(|| "settings-shortcut-capture".into())
+            .track_focus(&capture_focus)
+            .rounded(px(6.))
+            .border_1()
+            .border_color(if capturing {
+                palette::accent_ink()
+            } else {
+                theme::border_light()
+            })
+            .bg(theme::well())
+            .px_2()
+            .py_1()
+            .min_w(px(220.))
+            .text_size(px(theme::font_body()))
+            .text_color(theme::text())
+            .focus(|style| style.border_color(palette::accent_ink()))
+            .on_key_down(move |event: &KeyDownEvent, _window, cx| {
+                if !capture_entity.read(cx).settings_ui.shortcut_capturing {
+                    return;
+                }
+                capture_entity.update(cx, |this, cx| {
+                    this.settings_capture_shortcut(event, cx);
+                });
+                cx.stop_propagation();
+            })
+            .child(if capturing {
+                "Press a shortcut… (Esc to cancel)".to_string()
+            } else {
+                current.display()
+            });
+
+        #[cfg(windows)]
+        let shortcut_desc = "One global hold-to-talk shortcut: a function/navigation key (F9) or modifiers plus one key (Ctrl+Shift+Space). Right Alt keeps its existing hold/tap behavior and never consumes AltGr; other shortcuts consume their trigger key and stop on release. Applies when idle.";
+        #[cfg(not(windows))]
+        let shortcut_desc = "One global hold-to-talk shortcut: a function/navigation key (F9) or modifiers plus one key (Ctrl+Shift+Space). The generated Hyprland snippet is updated; reload Hyprland to apply it. Right Alt keeps its layout-aware, non-consuming path; other shortcuts consume their trigger key. A combination already grabbed by Hyprland cannot be captured here; choose a free one.";
+
+        let mut control = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .w_full()
+            .min_w_0()
+            .child(
+                div()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_size(px(theme::font_meta()))
+                    .text_color(theme::text_dim())
+                    .child(shortcut_desc),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(capture)
+                    .child(record)
+                    .child(reset),
+            );
+        if let Some(caution) = current.caution()
+            && !capturing
+        {
+            control = control.child(message_line(
+                "settings-shortcut-caution".into(),
+                caution.to_string(),
+                palette::WARN,
+            ));
+        }
+        if let Some(error) = error {
+            control = control.child(message_line(
+                settings_error_selector("shortcut"),
+                error,
+                palette::DANGER,
+            ));
+        }
+        kit::stack_row(row_id("shortcut"), "Dictation shortcut", control, first)
+    }
+
+    fn settings_capture_shortcut(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        if !self.settings_ui.shortcut_capturing {
+            return;
+        }
+        let modifiers = &event.keystroke.modifiers;
+        if event.keystroke.key == "escape" && !modifiers.modified() {
+            self.settings_ui.shortcut_capturing = false;
+            self.settings_ui.shortcut_error = None;
+            cx.notify();
+            return;
+        }
+        match Shortcut::from_gpui_event(
+            &event.keystroke.key,
+            modifiers.control,
+            modifiers.alt,
+            modifiers.shift,
+            modifiers.platform,
+        ) {
+            Ok(shortcut) => {
+                self.settings_ui.shortcut_capturing = false;
+                self.settings_ui.shortcut_error = None;
+                self.settings_apply_value("shortcut", shortcut.as_str(), cx);
+            }
+            Err(error) => {
+                self.settings_ui.shortcut_error = Some(error);
+                cx.notify();
+            }
+        }
     }
 
     fn settings_dictation_rows(
@@ -2492,6 +2691,13 @@ impl MainWindow {
     #[doc(hidden)]
     pub fn settings_section_key(&self) -> &'static str {
         self.settings_ui.section.key()
+    }
+
+    #[doc(hidden)]
+    pub fn settings_shortcut_display(&self, cx: &App) -> String {
+        Shortcut::parse(&self.host.read(cx).settings().shortcut)
+            .unwrap_or_default()
+            .display()
     }
 
     #[doc(hidden)]

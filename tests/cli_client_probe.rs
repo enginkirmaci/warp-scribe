@@ -892,7 +892,7 @@ mod addon_cli_windows {
         let dir = scratch();
         let home = dir.path().join("profile");
         fs::create_dir_all(&home).unwrap();
-        let expected = "the fcitx5 addon commands are Linux-only; Windows uses the built-in Right Alt input engine";
+        let expected = "the fcitx5 addon commands are Linux-only; Windows uses the built-in dictation shortcut input engine";
 
         for args in [
             &["addon"][..],

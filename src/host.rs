@@ -48,6 +48,13 @@ use warp_scribe_core::onboarding;
 use warp_scribe_core::paths::{Env, Paths};
 use warp_scribe_core::session::Phase;
 use warp_scribe_core::settings::{Settings, SettingsSnapshot, WindowBox};
+use warp_scribe_core::shortcut;
+#[cfg(windows)]
+use warp_scribe_core::shortcut::Shortcut;
+#[cfg(target_os = "linux")]
+use warp_scribe_core::snippet;
+#[cfg(windows)]
+use warp_scribe_core::windows_input::{RightAltHook, RightAltHookConfig, RightAltSignal};
 
 use crate::core_host::{
     CoreBackend, CoreCommand, CoreSnapshot, CoreUpdate, FinishOutcome, HeldPlayer,
@@ -265,6 +272,15 @@ pub struct Host {
     /// and does not need this switch.
     #[cfg(windows)]
     autostart_enabled: bool,
+    /// The production Windows low-level input hook. Headless probes never
+    /// enable it, so a test cannot install a real global hook. The owning
+    /// host restarts it when the idle `shortcut` setting changes.
+    #[cfg(windows)]
+    keyboard_hook: Option<RightAltHook>,
+    #[cfg(windows)]
+    keyboard_hook_shortcut: Option<Shortcut>,
+    #[cfg(windows)]
+    keyboard_hook_enabled: bool,
     settings: Settings,
     settings_snapshot: Option<SettingsSnapshot>,
     settings_notice: Option<String>,
@@ -357,6 +373,12 @@ impl Host {
             environment,
             #[cfg(windows)]
             autostart_enabled: false,
+            #[cfg(windows)]
+            keyboard_hook: None,
+            #[cfg(windows)]
+            keyboard_hook_shortcut: None,
+            #[cfg(windows)]
+            keyboard_hook_enabled: false,
             settings: Settings::default(),
             settings_snapshot: None,
             settings_notice: None,
@@ -1221,6 +1243,11 @@ impl Host {
         if let Some(mut tray) = self.tray.take() {
             tray.shutdown();
         }
+        #[cfg(windows)]
+        if let Some(mut hook) = self.keyboard_hook.take() {
+            hook.stop();
+            self.keyboard_hook_shortcut = None;
+        }
         self.core.shutdown();
         tracing::info!("shutdown complete; exiting");
         cx.quit();
@@ -1669,10 +1696,18 @@ impl Host {
     }
 
     fn apply_settings_snapshot(&mut self, snapshot: SettingsSnapshot, cx: &mut Context<Self>) {
+        #[cfg(target_os = "linux")]
+        let first = self.settings_snapshot.is_none();
         let previous = self.settings.clone();
         self.settings = snapshot.settings.clone();
         self.settings_snapshot = Some(snapshot);
         self.overlay_failed_mode = None;
+        #[cfg(windows)]
+        self.sync_keyboard_hook();
+        #[cfg(target_os = "linux")]
+        if first || previous.shortcut != self.settings.shortcut {
+            self.sync_hyprland_snippet();
+        }
         // The autostart entry follows `start_at_login` live (first run with
         // the default true creates it; turning it off removes it).
         self.reconcile_autostart();
@@ -1690,6 +1725,70 @@ impl Host {
             cx.notify();
         }
         cx.notify();
+    }
+
+    /// The production Windows hook follows the idle `shortcut` setting: the
+    /// default keeps the existing Right Alt/AltGr path, any other shortcut
+    /// uses the generalized hold trigger. A no-op in headless probes because
+    /// `enable_system_keyboard_hook` was never called.
+    #[cfg(windows)]
+    fn sync_keyboard_hook(&mut self) {
+        if !self.keyboard_hook_enabled || self.quitting {
+            return;
+        }
+        let shortcut = shortcut::parse_or_default(&self.settings.shortcut);
+        if self.keyboard_hook.is_some() && self.keyboard_hook_shortcut == Some(shortcut) {
+            return;
+        }
+        if let Some(mut hook) = self.keyboard_hook.take() {
+            hook.stop();
+        }
+        self.keyboard_hook_shortcut = None;
+        let events = self.events_tx.clone();
+        let config = RightAltHookConfig::default().with_shortcut(shortcut);
+        match RightAltHook::start(config, move |signal| {
+            let event = match signal {
+                RightAltSignal::Start => HostEvent::Start,
+                RightAltSignal::Stop => HostEvent::Stop,
+                RightAltSignal::Toggle => HostEvent::Toggle,
+            };
+            let _ = events.send(event);
+        }) {
+            Ok(hook) => {
+                self.keyboard_hook = Some(hook);
+                self.keyboard_hook_shortcut = Some(shortcut);
+                tracing::info!(
+                    shortcut = shortcut.as_str(),
+                    "global dictation input hook started"
+                );
+            }
+            Err(error) => {
+                tracing::warn!("global dictation input hook unavailable: {error}");
+            }
+        }
+    }
+
+    /// Keep the app's own generated Hyprland snippet in step with the selected
+    /// shortcut. This never touches the owner's config and never reloads
+    /// Hyprland; the Settings copy tells the owner to reload. A default
+    /// shortcut does not create a snippet that was never generated.
+    #[cfg(target_os = "linux")]
+    fn sync_hyprland_snippet(&self) {
+        let Some(environment) = self.environment.as_ref() else {
+            return;
+        };
+        let shortcut = shortcut::parse_or_default(&self.settings.shortcut);
+        if shortcut.is_right_alt() && !environment.paths.hyprland_snippet_file.exists() {
+            return;
+        }
+        match snippet::write_with_shortcut(
+            &environment.paths,
+            &snippet::installed_cli_path(),
+            &shortcut,
+        ) {
+            Ok(outcome) => tracing::info!("Hyprland snippet: {outcome:?}"),
+            Err(error) => tracing::warn!("could not regenerate the Hyprland snippet: {error}"),
+        }
     }
 
     fn reconcile_autostart(&self) {
@@ -1716,6 +1815,13 @@ impl Host {
     #[cfg(windows)]
     pub fn enable_system_autostart(&mut self, enabled: bool) {
         self.autostart_enabled = enabled;
+    }
+
+    /// Opt this host into the production Windows input hook. Headless probes
+    /// never call it, so they cannot install a real global keyboard hook.
+    #[cfg(windows)]
+    pub fn enable_system_keyboard_hook(&mut self, enabled: bool) {
+        self.keyboard_hook_enabled = enabled;
     }
 
     fn current_history_signature(&self) -> Option<(usize, Option<String>)> {

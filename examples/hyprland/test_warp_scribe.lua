@@ -118,7 +118,21 @@ local function new_harness(options)
             end,
         },
     }
-    assert(loadfile(snippet_path, "t", env))()
+    if options.shortcut then
+        local source_file = io.open(snippet_path, "r")
+        assert(source_file, "cannot read the snippet")
+        local source = source_file:read("*a")
+        source_file:close()
+        local marker = 'local custom_shortcut = "" -- WARP_SCRIBE_SHORTCUT'
+        assert(source:find(marker, 1, true), "snippet has the generated-shortcut marker")
+        source = source:gsub(
+            "local custom_shortcut = \"\" %-%- WARP_SCRIBE_SHORTCUT",
+            'local custom_shortcut = "' .. options.shortcut .. '" -- WARP_SCRIBE_SHORTCUT',
+            1)
+        assert(load(source, "@" .. snippet_path, "t", env))()
+    else
+        assert(loadfile(snippet_path, "t", env))()
+    end
     h.env = env
     return h
 end
@@ -260,6 +274,39 @@ local function test_mixed_layout_leading_us()
     check(h.files[marker] == nil, "mixed us,tr release removes the marker")
 end
 
+local function test_custom_shortcut_variant()
+    local h = new_harness({
+        cli = "/opt/warp scribe/warp-scribe-cli",
+        shortcut = "CTRL + SHIFT + Space",
+    })
+    check(#h.unbinds == 0,
+        "a custom shortcut leaves Right Alt and the stock bindings untouched")
+    check(#h.binds == 2, "custom shortcut registers exactly press and release")
+    local press, release = find_bind(h, 1), find_bind(h, 2)
+    check(press.key == "CTRL + SHIFT + Space" and release.key == "CTRL + SHIFT + Space",
+        "custom shortcut uses the generated Hyprland key string")
+    check(press.opts.description == "Warp Scribe shortcut: CTRL + SHIFT + Space",
+        "custom press carries a description")
+    check(press.opts.ignore_mods == nil and press.opts.non_consuming == nil
+        and press.opts.long_press == nil,
+        "custom press requires its modifiers and consumes the trigger")
+    check(release.opts.release == true and release.opts.ignore_mods == true
+        and release.opts.transparent == false and release.opts.non_consuming == false
+        and release.opts.long_press == nil,
+        "custom release consumes the trigger and fires even if modifiers changed")
+    check(#h.execs == 0, "custom shortcut loading runs no command")
+    press.callback()
+    check(#h.execs == 1 and h.execs[1] == "'/opt/warp scribe/warp-scribe-cli' start",
+        "custom press runs start once")
+    press.callback()
+    check(#h.execs == 1, "custom duplicate press does not start twice")
+    release.callback()
+    check(#h.execs == 2 and h.execs[2] == "'/opt/warp scribe/warp-scribe-cli' stop",
+        "custom release runs stop once")
+    release.callback()
+    check(#h.execs == 2, "custom second release without press does not stop twice")
+end
+
 local function test_mixed_layout_leading_altgr()
     -- "tr,us" with AltGr leading: the AltGr branch is correct, and the
     -- leading layout is what decides it.
@@ -323,6 +370,7 @@ test_us_variant()
 test_reload_mid_hold()
 test_altgr_variant()
 test_mixed_layout_leading_us()
+test_custom_shortcut_variant()
 test_mixed_layout_leading_altgr()
 test_mixed_layout_without_altgr_uses_us_branch()
 test_multiple_keyboards_prefer_main_leading_layout()

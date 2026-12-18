@@ -55,6 +55,7 @@ reported. Writes are private and atomic.
   "start_at_login": true,
   "close_to_tray": true,
   "reduce_motion": false,
+  "shortcut": "right-alt",
   "window_box": null
 }
 ```
@@ -91,6 +92,7 @@ reported. Writes are private and atomic.
 | `start_at_login` | `true` | boolean | Write/remove the FreeDesktop autostart entry at `$XDG_CONFIG_HOME/autostart/warp-scribe.desktop`, which starts the GUI with `--background`. Takes effect live when changed through the app. |
 | `close_to_tray` | `true` | boolean | Closing the main window leaves the tray and core running. `false` makes closing it take the explicit quit path. |
 | `reduce_motion` | `false` | boolean | Shared family motion switch: the overlay skips animation and snaps to the current state. |
+| `shortcut` | `"right-alt"` | `right-alt`, a bare `f1`–`f24`/navigation key, or `ctrl`/`alt`/`shift`/`super` plus one key (`ctrl+shift+space`, `f9`, `alt+space`) | Selectable global dictation shortcut. `right-alt` keeps the existing platform-specific hold/tap/AltGr-safe behavior; every other value is hold-to-talk and consumes its trigger key on Windows/Linux. Single printable keys (letters, digits, space, tab, enter, escape, backspace) and modifier-only shortcuts other than `right-alt` are refused. The stored value is normalized lowercase in `ctrl`, `alt`, `shift`, `super` order. On Windows the hook restarts when the idle value changes; on Linux the app's generated Hyprland snippet is regenerated and the owner reloads Hyprland. Settings → General → Dictation shortcut records a combination and resets to `right-alt`. |
 | `window_box` | `null` | `{ "x": int, "y": int, "w": int, "h": int }` or `null` | Remembered main-window box. A box below the suite's 640×480 floor is dropped; origins are clamped to ±65536 and sides to 16384. Internal window state, not part of the editable settings list. |
 
 The editable fields (also accepted by the settings API and
@@ -101,7 +103,7 @@ The editable fields (also accepted by the settings API and
 and `pause_media` — plus `live_preedit`, `hold_live`, `commit_timeout_ms`,
 `clipboard`, `paste_settle_ms`, `max_session_secs`, `history`,
 `history_retention_days`, `history_retention_entries`, `start_at_login`,
-`close_to_tray`, `reduce_motion`, `engine` and `fallback_to_local`: 28 keys in
+`close_to_tray`, `reduce_motion`, `shortcut`, `engine` and `fallback_to_local`: 29 keys in
 total (`FIELDS`). `keep_audio`, `key_file` and the old `osd` name are not
 settings here.
 
@@ -276,7 +278,9 @@ engine and retry fallback; model/language/commit/VAD/keyterms/reconnect affect
 the next cloud take; `inject`, `live_preedit`, `hold_live`, `commit_timeout_ms`, `clipboard`
 and `paste_settle_ms` affect the router; history retention affects the next
 history write; `tones`, `pause_media`, `show_popup`, `reduce_motion` and
-`start_at_login` take effect live through the controller/host. During a take
+`start_at_login` take effect live through the controller/host; `shortcut`
+restarts the Windows hook or regenerates the Linux snippet (the owner reloads
+Hyprland). During a take
 only `keyterms` is accepted and forwarded to the live session; every other key
 is refused with a sentence and leaves the running configuration and file
 unchanged. A rejected value changes nothing.

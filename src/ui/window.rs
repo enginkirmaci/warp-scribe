@@ -434,7 +434,7 @@ fn onboarding_banner_copy() -> &'static str {
     }
     #[cfg(not(windows))]
     {
-        "Setup is not finished. Continue setup to finish the API key, fcitx5 addon and Right Alt keybinding."
+        "Setup is not finished. Continue setup to finish the API key, fcitx5 addon and dictation shortcut."
     }
 }
 

@@ -846,14 +846,14 @@ fn wasapi_capture_check() -> Check {
     )
 }
 
-/// Windows input: low-level Right Alt hook plus guarded Unicode insertion,
+/// Windows input: low-level dictation shortcut hook (Right Alt by default) plus guarded Unicode insertion,
 /// with the non-injectable target safety boundary. Doctor never installs a
 /// hook or sends input; live hook behavior remains an owner-assisted check.
 #[cfg(windows)]
 fn foreground_input_check() -> Check {
     Check::ok(
         ids::FOREGROUND_INPUT,
-        "Windows foreground input uses the native low-level Right Alt hook and guarded Unicode insertion; elevated/UIPI targets and Warp Scribe's own windows are never injection targets, and a refusal copies to the clipboard once without a synthetic paste chord",
+        "Windows foreground input uses the native low-level dictation shortcut hook (Right Alt by default) and guarded Unicode insertion; elevated/UIPI targets and Warp Scribe's own windows are never injection targets, and a refusal copies to the clipboard once without a synthetic paste chord",
         "live hook behavior, AltGr chords and elevated/UIPI targets need an owner-assisted desktop check; doctor never installs a hook, injects input or touches the clipboard",
     )
 }
@@ -995,11 +995,11 @@ fn keybinding_check(paths: &Paths) -> Check {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Check::warn(
             ids::KEYBINDING,
             format!(
-                "no generated Right Alt keybinding snippet at {}",
+                "no generated dictation shortcut snippet at {}",
                 path.display()
             ),
             format!(
-                "run first-run setup in Warp Scribe to generate the snippet, then add this load line to your own Hyprland config: {}; the app never edits your compositor config",
+                "run first-run setup in Warp Scribe to generate the snippet for the selected shortcut, then add this load line to your own Hyprland config: {}; the app never edits your compositor config",
                 snippet::HYPRLAND_LOAD_LINE
             ),
         ),
@@ -1009,12 +1009,12 @@ fn keybinding_check(paths: &Paths) -> Check {
                 "cannot read the keybinding snippet at {}: {error}",
                 path.display()
             ),
-            "regenerate it in Warp Scribe onboarding/settings; doctor never writes it",
+            "regenerate it in Warp Scribe onboarding/settings for the selected shortcut; doctor never writes it",
         ),
         Ok(text) if text.contains("warp-scribe-cli") && text.contains("hl.bind") => Check::ok(
             ids::KEYBINDING,
             format!(
-                "generated Right Alt keybinding snippet present at {}",
+                "generated dictation shortcut snippet present at {}",
                 path.display()
             ),
             format!(

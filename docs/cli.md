@@ -102,11 +102,12 @@ Unknown commands/flags exit 2.
 | `media resume` | `[--json]` (ignored) | no | Give held players back and retire the ticket; works with the app stopped. |
 | `transcribe --file <wav>` | `[--mode batch\|realtime] [--json] [--events] [--pace realtime\|none]` | no | Transcribe a 16 kHz mono 16-bit WAV with the selected engine (default realtime): Scribe cloud or local Whisper Medium. |
 | `settings` / `settings get` | `[--json]` | yes | Read the full settings snapshot through the running app (path + values + key presence; never the key). |
-| `settings set <key> <value> ...` | `[--json]` | yes | Validate, write atomically and apply settings live through the running app (28 keys, including `engine` and `fallback_to_local`). |
+| `settings set <key> <value> ...` | `[--json]` | yes | Validate, write atomically and apply settings live through the running app (29 keys, including `engine`, `fallback_to_local` and `shortcut`). |
 | `retry-last` | none | yes | Ask the running app to transcribe and deliver the newest failed recording once, using the app's engine and retry-fallback logic. |
 
 `start`, `stop`, `toggle` and `quit` accept no arguments (an extra argument is
-a usage error, exit 2). They are the hold/toggle verbs used by the Right Alt
+a usage error, exit 2). They are the hold/toggle verbs used by the selected
+dictation shortcut (default Right Alt)
 snippet; hold commands never auto-launch the app. `quit` may print a warning
 note to stderr if stopping capture reported an error while the quit still
 succeeded.
@@ -217,7 +218,7 @@ The stable check ids emitted by the current code are:
 | `bin_pw_play` | `pw-play` on PATH (warn when `tones` is on; ok when tones are off). |
 | `bin_wl_copy` | `wl-copy` on PATH (fail unless `inject = live`, where missing is a warning because live never pastes). |
 | `bin_wl_paste` | `wl-paste` on PATH (warn; only clipboard restore needs it, and restore is inert in the v0.1 route). |
-| `keybinding` | Generated Right Alt snippet exists and looks complete (warn if missing/incomplete); hint prints the one owner load line. |
+| `keybinding` | Generated dictation shortcut snippet (default Right Alt) exists and looks complete (warn if missing/incomplete); hint prints the one owner load line. |
 | `wayland_protocols` | Advertised `wl_seat`, wlr foreign-toplevel and virtual-keyboard protocols; missing protocols are a warn because the T06 fallback is clipboard-only. |
 | `fcitx5_service` | fcitx5 running; missing is warn for `auto`/`deferred` and fail for `live`. |
 | `addon_loader` | Discovered systemd user drop-in current; warn if missing/stale or route unavailable with manual fallback. |
@@ -423,7 +424,7 @@ arguments exit 2.
   every field (lists as
   comma-separated or `none`, `window_box` as `x=… y=… w=… h=…` or `none`), and
   `key: present|missing`. `--json` may appear anywhere in the arguments.
-- `settings set <key> <value> [<key> <value> ...]`: keys are the 28 editable
+- `settings set <key> <value> [<key> <value> ...]`: keys are the 29 editable
   fields listed in [Configuration](configuration.md#keys) (`engine`,
   `fallback_to_local`, `model`, `language`,
   `commit`, `vad_silence_threshold_secs`, `keyterms`,

@@ -17,7 +17,7 @@ Turkish-lenient search, selectable detail with metadata, Copy, target-verified
 Paste, Delete, two-step clear with exact count and usage), the T30–T32
 Settings panes, key verify/store flow, doctor display, Feedback
 held-player/Resume, explicit T06 inert clipboard labels, first-run onboarding
-with its `onboarding.json` marker, generated Right Alt snippet and production
+with its `onboarding.json` marker, generated dictation shortcut snippet and production
 `PanelServices`. The T01–T38 code baseline remains 0.1.36 (commit `006cb29`);
 0.1.39–0.1.42 carry the titlebar/close-to-tray, overlay live-text and
 overlay-watchdog fixes. The old-app importer was removed by owner direction on
@@ -92,7 +92,7 @@ for it yet. See [Status and coverage](docs/parity.md) for the current state.
   key entry for the cloud engine with in-memory verification before an
   optional `0600` save (or an existing environment key), the local model card
   for Whisper (status, explicit download, retry on failure), user-local fcitx5
-  addon status/install (never restarting fcitx5), the generated Right Alt
+  addon status/install (never restarting fcitx5), the generated dictation shortcut
   snippet with its one load line and manual check, read-only diagnostics and
   the autostart default. Finishing marks `~/.warp/scribe/onboarding.json`
   complete; skipping never does and leaves a Continue setup route in History/
@@ -178,7 +178,7 @@ for it yet. See [Status and coverage](docs/parity.md) for the current state.
 
 - **Linux (released, v0.1):** supported target Linux with a Wayland desktop and
   fcitx5 5.1.x.
-  The provided Right Alt snippet and overlay target a Hyprland session with
+  The provided dictation shortcut snippet (default Right Alt) and overlay target a Hyprland session with
   wlroots layer-shell and foreign-toplevel support; the tray needs a
   StatusNotifierItem host; media pause uses generic MPRIS.
 - **Windows (slice implemented; no release published yet):** targets Windows 11
@@ -191,7 +191,7 @@ for it yet. See [Status and coverage](docs/parity.md) for the current state.
   Windows artifacts are unsigned unless a signing certificate is supplied, so
   SmartScreen may warn on first run.
 - The app never edits `~/.config/hypr/*`, never restarts fcitx5 on its own and
-  never writes root-owned fcitx5 directories. The Right Alt snippet is generated
+  never writes root-owned fcitx5 directories. The dictation shortcut snippet is generated
   for the owner to load; addon installation defaults to the user-local route.
 - Warp Scribe writes only its own `~/.warp` tree and never modifies another
   app's files, addon or service.
@@ -390,10 +390,12 @@ has **Open setup** to reopen it. Onboarding covers:
   `systemctl --user daemon-reload` when the drop-in changes and never restarts
   fcitx5. A restart-needed state is shown for the owner to restart fcitx5;
   unavailable routes show the manual fallback steps.
-- **Right Alt keybinding:** generates the snippet with the installed CLI path,
-  shows its path and layout variant handling, the one load line to add at the
-  end of `~/.config/hypr/hyprland.lua`, and the manual hold/release check. It
-  writes only under `~/.warp/scribe/hyprland/`.
+- **Dictation shortcut:** Settings → General records a function/navigation
+  key or modifiers plus one key (default Right Alt) and resets to Right Alt;
+  onboarding generates the Hyprland snippet for that selection with the
+  installed CLI path, shows its path and layout variant handling, the one load
+  line to add at the end of `~/.config/hypr/hyprland.lua`, and the manual
+  hold/release check. It writes only under `~/.warp/scribe/hyprland/`.
 - **Diagnostics and autostart:** read-only doctor results with hints;
   `start_at_login` defaults on and its row takes effect live.
 - **Finish/skip:** **Finish setup** requires the cloud key, addon (loaded or
@@ -487,10 +489,10 @@ applies to the next take; during a take only `keyterms` may change.
   so the core picks it up. The local model stays under
   `~/.warp/scribe/models/` until you delete it.
 
-### Right Alt binding
+### Dictation shortcut and Right Alt binding
 
 The app generates a standalone native Hyprland Lua snippet at
-`~/.warp/scribe/hyprland/warp-scribe.lua` (onboarding's Right Alt keybinding
+`~/.warp/scribe/hyprland/warp-scribe.lua` (onboarding's dictation shortcut
 card generates it, and Settings → General → Open setup reopens that page; the
 seed is [`examples/hyprland/warp-scribe.lua`](examples/hyprland/warp-scribe.lua)). It
 unbinds the stock `ALT + Alt_R` dictation pair, binds physical Right Alt press
@@ -515,6 +517,20 @@ and refuses to write through a symlink. Doctor's `keybinding` check warns if
 the generated snippet is missing or incomplete and prints the load line; the
 seed can still be copied into place manually with the installed CLI path.
 Owner-assisted live Right Alt validation remains recorded per T05.
+
+The shortcut is selectable on both platforms through the `shortcut` setting
+(default `right-alt`): Settings → General → **Dictation shortcut** records a
+combination and offers **Reset to Right Alt**. `right-alt` retains the
+layout-aware, non-consuming Linux snippet above and the Windows Right Alt
+hook's hold/tap and AltGr safety. Any other value is hold-to-talk and consumes
+its trigger key: on Windows the built-in low-level hook follows the idle
+setting (a function/navigation key, or modifiers plus one key); on Linux the
+generated snippet writes the selected Hyprland key string as a consuming hold
+bind, and you reload Hyprland after changing it. Bare letters/digits and other
+modifier-only shortcuts are refused; a combination already grabbed by the
+desktop cannot be captured in the app. The one normalized setting is shared by
+both platforms, and the CLI accepts the same strings, e.g.
+`warp-scribe-cli settings set shortcut ctrl+shift+space`.
 
 ## Dictation, focus safety and recovery
 
@@ -643,7 +659,7 @@ Two binaries: `warp-scribe` (GUI/core/tray/overlay) and `warp-scribe-cli`
 | `warp-scribe-cli paste-last [--id <entry>]` | App-required target/token-verified re-paste of the newest/selected history entry: one focus-token commit (`Pasted N characters.`) or one clipboard copy fallback (`Copied to clipboard instead: <reason>.`); never both, never the transcript printed, busy take refused. |
 | `warp-scribe-cli media [status] [--json]` / `media resume` | Standalone passive MPRIS ticket view / release; works with the app stopped. |
 | `warp-scribe-cli transcribe --file <wav> [--mode batch\|realtime] [--json] [--events] [--pace realtime\|none]` | Standalone file transcription with the selected engine (default realtime): Scribe cloud (paid network request) or local Whisper Medium (no key, no network); never opens the mic/app. |
-| `warp-scribe-cli settings [--json]` / `settings get` / `settings set <key> <value> ...` | App-required full settings snapshot or validated atomic live edit; includes `engine` and `fallback_to_local` (28 editable keys); `keyterms`/`secondary_languages` are comma-separated; mid-take only `keyterms`. Implemented in T34. |
+| `warp-scribe-cli settings [--json]` / `settings get` / `settings set <key> <value> ...` | App-required full settings snapshot or validated atomic live edit; includes `engine`, `fallback_to_local` and `shortcut` (29 editable keys); `keyterms`/`secondary_languages` are comma-separated; mid-take only `keyterms`. Implemented in T34. |
 | `warp-scribe-cli retry-last` | App-required one-shot retry of the newest failed WAV; follows the app's engine and retry-fallback logic; prints the safe controller summary, never the transcript; implemented in T34. |
 | `warp-scribe-cli --version` / `--help` | Support line before any state / usage. |
 

@@ -71,8 +71,9 @@ the provenance rules that are easy to break.
   never in settings. `keep_audio`, `key_file` and `osd` do not exist here
   (`osd` → `show_popup`). The dictation-engine keys are `engine`
   (`elevenlabs` default, or `whisper`) and `fallback_to_local` (default
-  `false`); `FIELDS` is 28 editable keys and `Settings::display_model()`
-  returns `whisper-medium` for the local engine.
+  `false`); `shortcut` defaults to `right-alt`; `FIELDS` is 29 editable keys
+  and `Settings::display_model()` returns `whisper-medium` for the local
+  engine.
 
 ## Dictation engines (local Whisper Medium)
 
@@ -193,16 +194,37 @@ the provenance rules that are easy to break.
   order: `WARP_SCRIBE_ADDON_DIR` (authoritative if set), then
   `$XDG_DATA_HOME/warp-scribe/fcitx5`, then `<exe-dir>/../share/warp-scribe/fcitx5`.
 - **No Hyprland IPC, `hyprctl`, `o.bind`/`o.bind_hold` or Omarchy helper in app
-  code.** The Right Alt snippet is standalone native Hyprland Lua, generated
-  under `~/.warp/scribe/hyprland/warp-scribe.lua` with the installed CLI path
+  code.** The dictation shortcut snippet is standalone native Hyprland Lua,
+  generated for the selected `shortcut` (default Right Alt) under
+  `~/.warp/scribe/hyprland/warp-scribe.lua` with the installed CLI path
   (seed: [examples/hyprland/warp-scribe.lua](examples/hyprland/README.md)).
   The app never edits `~/.config/hypr/*` and never reloads Hyprland; the owner
   adds the one load line at the end of `hyprland.lua`. The snippet unbinds the
-  stock `ALT + Alt_R` pair, handles US/AltGr/mixed leading layouts and a reload
-  mid-hold. `Alt + Space` is not installed by default; the CLI `toggle` is for
-  a user-chosen binding. No app code may use Hyprland IPC for target tracking;
+  stock `ALT + Alt_R` pair and handles US/AltGr/mixed leading layouts and a
+  reload mid-hold when Right Alt is selected; any other shortcut is a
+  consuming hold bind. `Alt + Space` is not installed by default; the CLI
+  `toggle` is for a user-chosen binding. No app code may use Hyprland IPC for target tracking;
   the guarded wlroots protocols (if used) and fcitx5 focus token are the only
   input mechanisms, and the overlay must never take keyboard focus.
+- **Selectable dictation shortcut.** One normalized `shortcut` setting
+  (`right-alt`, a bare f1–f24/navigation key, or modifiers
+  `ctrl`/`alt`/`shift`/`super` plus one key) is edited in Settings → General →
+  "Dictation shortcut" with a press-and-record control (Esc cancels) and
+  "Reset to Right Alt"; a bare printable key, unknown key or modifier-only
+  shortcut other than Right Alt is refused, and the core validates the same
+  document before writing. The default `right-alt` keeps every platform's
+  existing behavior: Windows non-consuming hold/tap with the 350 ms threshold
+  and AltGr/chord safety; Linux's layout-aware snippet. Every other shortcut is
+  hold-only and consumes its trigger key; modifiers still reach the
+  foreground, injected events are ignored, a trigger already down at hook
+  startup is disarmed until release, and a second press while finalising is
+  still refused by the core. On Windows the host owns the low-level hook,
+  starts it only for the shipped GUI, and restarts it when the idle setting
+  changes; headless probes never install a real hook. On Linux changing the
+  setting regenerates the app's own snippet with the selected Hyprland key
+  string; the owner reloads Hyprland, and a combination already grabbed by
+  Hyprland cannot be captured in the app. No shortcut tension with
+  AltGr/Right Alt may regress the default path.
 - Overlay details: layer-shell `KeyboardInteractivity::None`, `focus: false`,
   transparent, bottom-centre, input region cleared, no `cx.activate`; a missing
   layer-shell capability means no overlay (never a focusable fallback), and

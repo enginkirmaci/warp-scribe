@@ -6,7 +6,7 @@ mod panel_support;
 
 use std::sync::Arc;
 
-use gpui::{Modifiers, Point};
+use gpui::{Modifiers, Point, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, point, px};
 use panel_support::{
     FakeCore, FakeServices, ProbeOptions, assert_stored_key, bounds_inside_viewport, click,
     fake_model_missing, fake_model_ready, field_focus, focus_and_type, get_field_value,
@@ -107,6 +107,21 @@ fn background_settings_probe_with(
         },
     );
     (probe, home, environment)
+}
+
+fn scroll_settings(view: &mut gpui::VisualTestContext, dy: f32) {
+    let bounds = view
+        .debug_bounds("scribe-settings-scroll")
+        .expect("the settings scroll container draws");
+    view.simulate_event(ScrollEvent {
+        position: bounds.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+        modifiers: Modifiers::default(),
+        touch_phase: TouchPhase::Moved,
+        source: ScrollSource::Pointer,
+    });
+    view.run_until_parked();
+    redraw(view);
 }
 
 #[gpui_kit::gpui::test]
@@ -223,6 +238,77 @@ fn settings_general_switches_and_shared_controls_apply_live(cx: &mut gpui::TestA
     pump(cx, Some(view));
     redraw(view);
     assert!(view.debug_bounds("settings-host-error").is_some());
+}
+
+#[gpui_kit::gpui::test]
+fn settings_shortcut_capture_validates_cancels_and_resets(cx: &mut gpui::TestAppContext) {
+    let (probe, _home, _environment) = settings_probe(cx, Settings::default());
+    let main = main_window(&probe, cx).expect("main window");
+    let view = visual(main, cx);
+    let root = root_entity(view, main);
+
+    scroll_settings(view, -600.);
+    assert!(view.debug_bounds("settings-row-shortcut").is_some());
+    assert!(view.debug_bounds("settings-shortcut-capture").is_some());
+    assert!(view.debug_bounds("settings-shortcut-record").is_some());
+    assert!(view.debug_bounds("settings-shortcut-reset").is_some());
+    assert_eq!(
+        view.read(|cx| root.read(cx).settings_shortcut_display(cx)),
+        "Right Alt"
+    );
+
+    // Record focuses the capture handler; the next combo is parsed through the
+    // same canonical validator as `settings set shortcut`.
+    click(view, "settings-shortcut-record");
+    redraw(view);
+    view.simulate_keystrokes("ctrl-shift-space");
+    pump(cx, Some(view));
+    redraw(view);
+    assert_eq!(
+        probe
+            .core
+            .settings_changes()
+            .last()
+            .and_then(|changes| changes.get("shortcut"))
+            .map(String::as_str),
+        Some("ctrl+shift+space")
+    );
+
+    // A bare printable key is refused inline and the control keeps capturing;
+    // Escape then cancels without writing another value.
+    click(view, "settings-shortcut-record");
+    redraw(view);
+    view.simulate_keystrokes("a");
+    pump(cx, Some(view));
+    redraw(view);
+    assert!(view.debug_bounds("settings-error-shortcut").is_some());
+    assert_eq!(
+        probe
+            .core
+            .settings_changes()
+            .last()
+            .and_then(|changes| changes.get("shortcut"))
+            .map(String::as_str),
+        Some("ctrl+shift+space")
+    );
+    view.simulate_keystrokes("escape");
+    pump(cx, Some(view));
+    redraw(view);
+    assert!(view.debug_bounds("settings-error-shortcut").is_none());
+
+    // Reset always returns to the documented default.
+    click(view, "settings-shortcut-reset");
+    pump(cx, Some(view));
+    redraw(view);
+    assert_eq!(
+        probe
+            .core
+            .settings_changes()
+            .last()
+            .and_then(|changes| changes.get("shortcut"))
+            .map(String::as_str),
+        Some("right-alt")
+    );
 }
 
 #[gpui_kit::gpui::test]

@@ -23,6 +23,7 @@ use thiserror::Error;
 use warpui_kit_platform::config::{Error as StoreError, Store};
 
 use crate::paths::prepare_private_file;
+pub use crate::shortcut::{DEFAULT_SHORTCUT, validate_shortcut};
 
 /// The only settings schema version this build reads or writes.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -202,6 +203,8 @@ pub struct Settings {
     pub close_to_tray: bool,
     /// Shared family motion switch: no animated overlay voice display.
     pub reduce_motion: bool,
+    /// The selectable dictation shortcut (default `right-alt`).
+    pub shortcut: String,
     /// The main window's last box, restored on the next launch.
     pub window_box: Option<WindowBox>,
 }
@@ -237,6 +240,7 @@ impl Default for Settings {
             start_at_login: true,
             close_to_tray: true,
             reduce_motion: false,
+            shortcut: DEFAULT_SHORTCUT.to_string(),
             window_box: None,
         }
     }
@@ -264,7 +268,7 @@ pub const PANEL_FIELDS: [&str; 14] = [
 /// Every app setting and switch, accepted by
 /// [`apply_changes`]. `keep_audio`, `key_file` and the old `osd` name are not
 /// settings in Warp Scribe.
-pub const FIELDS: [&str; 28] = [
+pub const FIELDS: [&str; 29] = [
     "engine",
     "fallback_to_local",
     "model",
@@ -293,6 +297,7 @@ pub const FIELDS: [&str; 28] = [
     "start_at_login",
     "close_to_tray",
     "reduce_motion",
+    "shortcut",
 ];
 
 /// One value as the CLI and the panel send it: always a string, parsed by key.
@@ -464,6 +469,14 @@ impl Settings {
             sanitize_languages(&label, &self.secondary_languages, &mut warnings);
         self.keepalive_interval_ms =
             sanitize_keepalive(&label, self.keepalive_interval_ms, &mut warnings);
+
+        match validate_shortcut(&self.shortcut) {
+            Ok(canonical) => self.shortcut = canonical,
+            Err(error) => {
+                warnings.push(format!("{label}: {error}; using `{DEFAULT_SHORTCUT}`"));
+                self.shortcut = DEFAULT_SHORTCUT.to_string();
+            }
+        }
 
         if !self.vad_silence_threshold_secs.is_finite() {
             warnings.push(format!(
@@ -963,6 +976,7 @@ fn apply_change(settings: &mut Settings, key: &str, raw: &str) -> Result<(), Set
         "start_at_login" => settings.start_at_login = parse_bool(key, raw)?,
         "close_to_tray" => settings.close_to_tray = parse_bool(key, raw)?,
         "reduce_motion" => settings.reduce_motion = parse_bool(key, raw)?,
+        "shortcut" => settings.shortcut = validate_shortcut(raw).map_err(invalid)?,
         other => {
             return Err(invalid(format!(
                 "unknown setting `{other}`; the panel edits {}",

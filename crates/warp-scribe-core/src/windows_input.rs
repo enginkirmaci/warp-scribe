@@ -5,10 +5,14 @@
 //! core seams:
 //!
 //! * [`RightAltHook`] owns a thread-local `WH_KEYBOARD_LL` hook with its own
-//!   message loop. It is **non-consuming** (every event is passed to
-//!   `CallNextHookEx`) and never synthesizes a key chord. The pure
-//!   [`RightAltMachine`] decides when Right Alt becomes a dictation signal;
-//!   [`RightAltHookConfig`] selects hold (push-to-talk) or toggle behaviour.
+//!   message loop and never synthesizes a key chord. With the default
+//!   `right-alt` shortcut the hook is **non-consuming** (every event is
+//!   passed to `CallNextHookEx`) and the pure [`RightAltMachine`] decides
+//!   when Right Alt becomes a dictation signal. Any other configured shortcut
+//!   uses the pure [`ShortcutMachine`]: it consumes its trigger key and
+//!   provides hold-to-talk only. [`RightAltHookConfig`] selects hold
+//!   (push-to-talk) or toggle behaviour for Right Alt and carries the
+//!   selected shortcut.
 //! * [`WindowsInput`] implements both [`crate::fcitx::AddonClient`] and
 //!   [`crate::inject::WindowProbe`]. Focus tokens are opaque and bound to one
 //!   verified external, injectable foreground window. Partials are volatile
@@ -45,6 +49,18 @@
 //!   so our own Unicode insertion and any other injected input can never
 //!   retrigger or cancel the hook.
 //!
+//! ## Other selectable shortcuts
+//!
+//! A non-`right-alt` shortcut is hold-to-talk with no timer and no toggle.
+//! It starts on a fresh physical trigger key-down only when exactly its
+//! required modifiers are down (Ctrl, Shift, Left Alt only and Win), Right
+//! Alt is up and no other physical key is held. The trigger press, its
+//! auto-repeats and its release are consumed (the hook returns `1`) through
+//! key-up even if the hold stops early because a required modifier was
+//! released or another non-modifier key was pressed. A trigger already down
+//! when the hook starts is disarmed until it has been released, and
+//! injected events are ignored and never consumed.
+//!
 //! ## Focus/target policy
 //!
 //! [`evaluate_target`] is pure and fail-closed over [`TargetObservation`]:
@@ -69,6 +85,7 @@
 //! No transcript, key or window title is logged or stored in an error here.
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher as _;
 use std::io;
@@ -121,6 +138,7 @@ use windows::core::PWSTR;
 use crate::fcitx::{AddonClient, AddonError, AddonFuture};
 use crate::inject::{InjectError, InjectSettings, PasteSink, Window, WindowProbe};
 use crate::paste_fallback::is_own_app_id;
+use crate::shortcut::Shortcut;
 
 /// The Warp Scribe app id reported for our own windows (recognised by
 /// [`crate::paste_fallback::is_own_app_id`]).
@@ -163,6 +181,10 @@ pub enum RightAltSignal {
 pub struct RightAltHookConfig {
     pub mode: RightAltMode,
     pub hold_threshold: Duration,
+    /// The selected dictation shortcut. `right-alt` (the default) keeps the
+    /// existing non-consuming Right Alt/AltGr path; every other shortcut uses
+    /// the consuming hold-to-talk combo path and ignores `mode`/threshold.
+    pub shortcut: Shortcut,
 }
 
 impl Default for RightAltHookConfig {
@@ -176,6 +198,7 @@ impl RightAltHookConfig {
         Self {
             mode: RightAltMode::Hold,
             hold_threshold: DEFAULT_HOLD_THRESHOLD,
+            shortcut: Shortcut::right_alt(),
         }
     }
 
@@ -183,6 +206,7 @@ impl RightAltHookConfig {
         Self {
             mode: RightAltMode::Toggle,
             hold_threshold: DEFAULT_HOLD_THRESHOLD,
+            shortcut: Shortcut::right_alt(),
         }
     }
 
@@ -193,6 +217,11 @@ impl RightAltHookConfig {
 
     pub fn with_threshold(mut self, hold_threshold: Duration) -> Self {
         self.hold_threshold = hold_threshold;
+        self
+    }
+
+    pub fn with_shortcut(mut self, shortcut: Shortcut) -> Self {
+        self.shortcut = shortcut;
         self
     }
 }
@@ -420,21 +449,379 @@ impl RightAltMachine {
 }
 
 // ---------------------------------------------------------------------------
-// Right Alt: production WH_KEYBOARD_LL hook thread
+// Non-Right-Alt shortcut: consuming hold-to-talk
 // ---------------------------------------------------------------------------
 
-struct HookRuntime {
+/// Physical modifier keys tracked for a non-Right-Alt shortcut. Generic
+/// `VK_CONTROL`/`VK_SHIFT` events stay distinct from the sided keys so a hook
+/// that reports either form tracks the matching release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ShortcutModifierKey {
+    CtrlLeft,
+    CtrlRight,
+    CtrlGeneric,
+    ShiftLeft,
+    ShiftRight,
+    ShiftGeneric,
+    AltLeft,
+    AltRight,
+    SuperLeft,
+    SuperRight,
+}
+
+impl ShortcutModifierKey {
+    fn is_ctrl(self) -> bool {
+        matches!(self, Self::CtrlLeft | Self::CtrlRight | Self::CtrlGeneric)
+    }
+
+    fn is_shift(self) -> bool {
+        matches!(
+            self,
+            Self::ShiftLeft | Self::ShiftRight | Self::ShiftGeneric
+        )
+    }
+
+    fn is_left_alt(self) -> bool {
+        self == Self::AltLeft
+    }
+
+    fn is_right_alt(self) -> bool {
+        self == Self::AltRight
+    }
+
+    fn is_super(self) -> bool {
+        matches!(self, Self::SuperLeft | Self::SuperRight)
+    }
+
+    /// Whether releasing this modifier key stops an active hold. Right Alt is
+    /// never a required modifier: it must be up for a shortcut to start.
+    fn is_required_by(self, shortcut: Shortcut) -> bool {
+        match self {
+            Self::CtrlLeft | Self::CtrlRight | Self::CtrlGeneric => shortcut.ctrl,
+            Self::ShiftLeft | Self::ShiftRight | Self::ShiftGeneric => shortcut.shift,
+            Self::AltLeft => shortcut.alt,
+            Self::AltRight => false,
+            Self::SuperLeft | Self::SuperRight => shortcut.super_key,
+        }
+    }
+}
+
+fn classify_shortcut_modifier(vk: u16, extended: bool) -> Option<ShortcutModifierKey> {
+    if vk == VK_LCONTROL.0 {
+        Some(ShortcutModifierKey::CtrlLeft)
+    } else if vk == VK_RCONTROL.0 {
+        Some(ShortcutModifierKey::CtrlRight)
+    } else if vk == VK_CONTROL.0 {
+        Some(ShortcutModifierKey::CtrlGeneric)
+    } else if vk == VK_LSHIFT.0 {
+        Some(ShortcutModifierKey::ShiftLeft)
+    } else if vk == VK_RSHIFT.0 {
+        Some(ShortcutModifierKey::ShiftRight)
+    } else if vk == VK_SHIFT.0 {
+        Some(ShortcutModifierKey::ShiftGeneric)
+    } else if vk == VK_LMENU.0 {
+        Some(ShortcutModifierKey::AltLeft)
+    } else if vk == VK_RMENU.0 {
+        Some(ShortcutModifierKey::AltRight)
+    } else if vk == VK_MENU.0 {
+        Some(if extended {
+            ShortcutModifierKey::AltRight
+        } else {
+            ShortcutModifierKey::AltLeft
+        })
+    } else if vk == VK_LWIN.0 {
+        Some(ShortcutModifierKey::SuperLeft)
+    } else if vk == VK_RWIN.0 {
+        Some(ShortcutModifierKey::SuperRight)
+    } else {
+        None
+    }
+}
+
+/// Physical keyboard state sampled before the hook starts for a non-Right-Alt
+/// shortcut. A trigger already held at startup is disarmed until it is
+/// released; already-held modifiers and other keys count toward the exact
+/// start rule.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ShortcutPhysicalState {
+    /// Modifier virtual keys reported down at startup.
+    pub modifier_vks: Vec<u16>,
+    /// Other non-modifier virtual keys reported down at startup.
+    pub other_vks: Vec<u16>,
+    /// Whether the configured trigger key itself is already down at startup.
+    pub trigger_down: bool,
+}
+
+/// One physical low-level keyboard event for [`ShortcutMachine`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShortcutInput {
+    pub vk: u16,
+    pub extended: bool,
+    pub pressed: bool,
+    pub injected: bool,
+}
+
+impl ShortcutInput {
+    pub fn key(vk: u16, pressed: bool) -> Self {
+        Self {
+            vk,
+            extended: false,
+            pressed,
+            injected: false,
+        }
+    }
+
+    pub fn extended_key(vk: u16, pressed: bool) -> Self {
+        Self {
+            extended: true,
+            ..Self::key(vk, pressed)
+        }
+    }
+
+    pub fn injected(mut self) -> Self {
+        self.injected = true;
+        self
+    }
+}
+
+/// Outcome of one [`ShortcutMachine::on_input`] step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ShortcutTransition {
+    /// The low-level hook must swallow this event (return 1) so the foreground
+    /// never sees the trigger key.
+    pub consumed: bool,
+    /// The Start/Stop signal to emit, if any. The combo path never toggles.
+    pub signal: Option<RightAltSignal>,
+}
+
+/// Deterministic hold-to-talk state machine for a non-Right-Alt shortcut.
+///
+/// Trigger events are matched by virtual-key code. Start requires a fresh
+/// physical trigger key-down with exactly the configured modifiers down and
+/// no other physical key held. Once a trigger press is consumed, its repeats
+/// and release are consumed through key-up even if the hold stopped earlier.
+/// There is no timer and no tap toggle.
+#[derive(Debug, Clone)]
+pub struct ShortcutMachine {
+    shortcut: Shortcut,
+    trigger_vk: u16,
+    modifiers_down: HashSet<ShortcutModifierKey>,
+    other_keys_down: HashSet<u16>,
+    trigger_down: bool,
+    trigger_consumed: bool,
+    holding: bool,
+}
+
+impl ShortcutMachine {
+    pub fn new(shortcut: Shortcut) -> Self {
+        Self::with_physical_state(shortcut, ShortcutPhysicalState::default())
+    }
+
+    pub fn with_physical_state(shortcut: Shortcut, physical: ShortcutPhysicalState) -> Self {
+        let trigger_vk = shortcut.key.windows_vk();
+        let mut modifiers_down = HashSet::new();
+        for vk in physical.modifier_vks {
+            if let Some(modifier) = classify_shortcut_modifier(vk, false) {
+                modifiers_down.insert(modifier);
+            }
+        }
+        let mut other_keys_down = HashSet::new();
+        for vk in physical.other_vks {
+            if vk != trigger_vk && classify_shortcut_modifier(vk, false).is_none() {
+                other_keys_down.insert(vk);
+            }
+        }
+        Self {
+            shortcut,
+            trigger_vk,
+            modifiers_down,
+            other_keys_down,
+            trigger_down: physical.trigger_down,
+            trigger_consumed: false,
+            holding: false,
+        }
+    }
+
+    pub fn shortcut(&self) -> Shortcut {
+        self.shortcut
+    }
+
+    pub fn trigger_vk(&self) -> u16 {
+        self.trigger_vk
+    }
+
+    pub fn is_holding(&self) -> bool {
+        self.holding
+    }
+
+    pub fn is_trigger_down(&self) -> bool {
+        self.trigger_down
+    }
+
+    fn ctrl_down(&self) -> bool {
+        self.modifiers_down
+            .iter()
+            .any(|modifier| modifier.is_ctrl())
+    }
+
+    fn shift_down(&self) -> bool {
+        self.modifiers_down
+            .iter()
+            .any(|modifier| modifier.is_shift())
+    }
+
+    fn left_alt_down(&self) -> bool {
+        self.modifiers_down
+            .iter()
+            .any(|modifier| modifier.is_left_alt())
+    }
+
+    fn right_alt_down(&self) -> bool {
+        self.modifiers_down
+            .iter()
+            .any(|modifier| modifier.is_right_alt())
+    }
+
+    fn super_down(&self) -> bool {
+        self.modifiers_down
+            .iter()
+            .any(|modifier| modifier.is_super())
+    }
+
+    fn modifiers_match_exact(&self) -> bool {
+        self.ctrl_down() == self.shortcut.ctrl
+            && self.shift_down() == self.shortcut.shift
+            && self.left_alt_down() == self.shortcut.alt
+            && !self.right_alt_down()
+            && self.super_down() == self.shortcut.super_key
+    }
+
+    /// Feed one physical low-level key event. Injected events are ignored and
+    /// never consumed. Returns whether the event must be swallowed and zero or
+    /// one Start/Stop signal.
+    pub fn on_input(&mut self, input: ShortcutInput) -> ShortcutTransition {
+        if input.injected {
+            return ShortcutTransition::default();
+        }
+        if input.vk == self.trigger_vk {
+            return self.on_trigger(input.pressed);
+        }
+        if let Some(modifier) = classify_shortcut_modifier(input.vk, input.extended) {
+            return self.on_modifier(modifier, input.pressed);
+        }
+        self.on_other_key(input.vk, input.pressed)
+    }
+
+    fn on_trigger(&mut self, pressed: bool) -> ShortcutTransition {
+        if pressed {
+            if self.trigger_down {
+                // Auto-repeat of the current press: only a press this machine
+                // already consumed is swallowed.
+                return ShortcutTransition {
+                    consumed: self.trigger_consumed,
+                    signal: None,
+                };
+            }
+            self.trigger_down = true;
+            if !self.holding && self.modifiers_match_exact() && self.other_keys_down.is_empty() {
+                self.holding = true;
+                self.trigger_consumed = true;
+                ShortcutTransition {
+                    consumed: true,
+                    signal: Some(RightAltSignal::Start),
+                }
+            } else {
+                self.trigger_consumed = false;
+                ShortcutTransition::default()
+            }
+        } else {
+            let consumed = self.trigger_consumed;
+            let signal = self.holding.then_some(RightAltSignal::Stop);
+            self.trigger_down = false;
+            self.trigger_consumed = false;
+            self.holding = false;
+            ShortcutTransition { consumed, signal }
+        }
+    }
+
+    fn on_modifier(&mut self, modifier: ShortcutModifierKey, pressed: bool) -> ShortcutTransition {
+        if pressed {
+            self.modifiers_down.insert(modifier);
+            ShortcutTransition::default()
+        } else {
+            self.modifiers_down.remove(&modifier);
+            let signal = if self.holding && modifier.is_required_by(self.shortcut) {
+                self.holding = false;
+                Some(RightAltSignal::Stop)
+            } else {
+                None
+            };
+            ShortcutTransition {
+                consumed: false,
+                signal,
+            }
+        }
+    }
+
+    fn on_other_key(&mut self, vk: u16, pressed: bool) -> ShortcutTransition {
+        if pressed {
+            self.other_keys_down.insert(vk);
+            let signal = if self.holding {
+                self.holding = false;
+                Some(RightAltSignal::Stop)
+            } else {
+                None
+            };
+            ShortcutTransition {
+                consumed: false,
+                signal,
+            }
+        } else {
+            self.other_keys_down.remove(&vk);
+            ShortcutTransition::default()
+        }
+    }
+
+    /// Hook shutdown: an active hold stops exactly once; the trigger's
+    /// consumption ends with the hook.
+    pub fn on_shutdown(&mut self) -> Option<RightAltSignal> {
+        let signal = self.holding.then_some(RightAltSignal::Stop);
+        self.holding = false;
+        self.trigger_down = false;
+        self.trigger_consumed = false;
+        signal
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Production WH_KEYBOARD_LL hook thread
+// ---------------------------------------------------------------------------
+
+struct RightAltState {
     machine: RightAltMachine,
-    started: Instant,
-    timer_id: Option<usize>,
-    stop: Arc<AtomicBool>,
-    on_signal: Box<dyn FnMut(RightAltSignal) + Send>,
     /// Ctrl state derived only from non-injected physical hook events (plus
     /// an initial snapshot before the hook starts). AltGr layouts may present
     /// Right Alt logically as Ctrl+Alt; polling Ctrl while Right Alt is down
     /// would misclassify a solo AltGr press as a chord, so the physical event
     /// stream is authoritative for this one modifier.
     ctrl_down: bool,
+}
+
+struct ShortcutState {
+    machine: ShortcutMachine,
+}
+
+enum HookEngine {
+    RightAlt(RightAltState),
+    Shortcut(ShortcutState),
+}
+
+struct HookRuntime {
+    engine: HookEngine,
+    started: Instant,
+    timer_id: Option<usize>,
+    stop: Arc<AtomicBool>,
+    on_signal: Box<dyn FnMut(RightAltSignal) + Send>,
     abort: bool,
 }
 
@@ -485,16 +872,124 @@ fn right_alt_physically_down() -> bool {
     async_key_down(VK_RMENU)
 }
 
+fn snapshot_shortcut_physical(shortcut: Shortcut) -> ShortcutPhysicalState {
+    let mut modifier_vks = Vec::new();
+    let ctrl_left = async_key_down(VK_LCONTROL);
+    let ctrl_right = async_key_down(VK_RCONTROL);
+    if ctrl_left {
+        modifier_vks.push(VK_LCONTROL.0);
+    }
+    if ctrl_right {
+        modifier_vks.push(VK_RCONTROL.0);
+    }
+    if !ctrl_left && !ctrl_right && async_key_down(VK_CONTROL) {
+        modifier_vks.push(VK_CONTROL.0);
+    }
+    let shift_left = async_key_down(VK_LSHIFT);
+    let shift_right = async_key_down(VK_RSHIFT);
+    if shift_left {
+        modifier_vks.push(VK_LSHIFT.0);
+    }
+    if shift_right {
+        modifier_vks.push(VK_RSHIFT.0);
+    }
+    if !shift_left && !shift_right && async_key_down(VK_SHIFT) {
+        modifier_vks.push(VK_SHIFT.0);
+    }
+    if async_key_down(VK_LMENU) {
+        modifier_vks.push(VK_LMENU.0);
+    }
+    if async_key_down(VK_RMENU) {
+        modifier_vks.push(VK_RMENU.0);
+    }
+    if async_key_down(VK_LWIN) {
+        modifier_vks.push(VK_LWIN.0);
+    }
+    if async_key_down(VK_RWIN) {
+        modifier_vks.push(VK_RWIN.0);
+    }
+
+    let trigger_vk = shortcut.key.windows_vk();
+    let mut other_vks = Vec::new();
+    for vk in 0x08u16..=0xFEu16 {
+        if vk == trigger_vk || is_modifier_or_mouse_key(vk) {
+            continue;
+        }
+        if async_key_down(VIRTUAL_KEY(vk)) {
+            other_vks.push(vk);
+        }
+    }
+    ShortcutPhysicalState {
+        modifier_vks,
+        other_vks,
+        trigger_down: async_key_down(VIRTUAL_KEY(trigger_vk)),
+    }
+}
+
+fn build_hook_engine(config: &RightAltHookConfig) -> HookEngine {
+    if config.shortcut.is_right_alt() {
+        let mut machine = RightAltMachine::new(config.mode, config.hold_threshold);
+        if right_alt_physically_down() {
+            // A press already in progress when the hook starts is disarmed
+            // until it is released, so merely launching Warp Scribe mid-hold
+            // cannot start dictation from an auto-repeat.
+            let held = ModifierState {
+                other_key_down: true,
+                ..ModifierState::default()
+            };
+            let _ = machine.on_input(0, HookInput::right_alt(true).with_modifiers(held));
+        }
+        let ctrl_down = async_key_down(VK_LCONTROL)
+            || async_key_down(VK_RCONTROL)
+            || async_key_down(VK_CONTROL);
+        HookEngine::RightAlt(RightAltState { machine, ctrl_down })
+    } else {
+        let physical = snapshot_shortcut_physical(config.shortcut);
+        HookEngine::Shortcut(ShortcutState {
+            machine: ShortcutMachine::with_physical_state(config.shortcut, physical),
+        })
+    }
+}
+
+enum TimerChange {
+    None,
+    Arm(u32),
+    Disarm,
+}
+
+enum KeyOutcome {
+    RightAlt {
+        signals: Vec<RightAltSignal>,
+        timer: TimerChange,
+    },
+    Shortcut {
+        transition: ShortcutTransition,
+    },
+}
+
+fn timer_change(machine: &RightAltMachine, was_armed: bool) -> TimerChange {
+    let is_armed = machine.timer_armed();
+    if !was_armed && is_armed {
+        TimerChange::Arm(
+            u32::try_from(machine.threshold_ms)
+                .unwrap_or(u32::MAX)
+                .max(1),
+        )
+    } else if was_armed && !is_armed {
+        TimerChange::Disarm
+    } else {
+        TimerChange::None
+    }
+}
+
 impl HookRuntime {
     fn now_ms(&self) -> u64 {
         u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
-    fn arm_timer(&mut self) {
+    fn arm_timer(&mut self, interval: u32) {
         self.disarm_timer();
-        let interval = u32::try_from(self.machine.threshold_ms)
-            .unwrap_or(u32::MAX)
-            .max(1);
+        let interval = interval.max(1);
         let id = unsafe { SetTimer(None, 0, interval, None) };
         if id == 0 {
             // Without a timer the deferred start cannot be observed; fail
@@ -503,7 +998,9 @@ impl HookRuntime {
                 interval_ms = interval,
                 "Right Alt hook could not arm its hold timer; cancelling this press"
             );
-            self.machine.cancel_pending();
+            if let HookEngine::RightAlt(state) = &mut self.engine {
+                state.machine.cancel_pending();
+            }
         } else {
             self.timer_id = Some(id);
         }
@@ -516,11 +1013,15 @@ impl HookRuntime {
     }
 
     fn emit(&mut self, signals: Vec<RightAltSignal>) {
+        let message = match &self.engine {
+            HookEngine::RightAlt(_) => "Right Alt hook emitted a trigger signal",
+            HookEngine::Shortcut(_) => "Shortcut hook emitted a trigger signal",
+        };
         for signal in signals {
             if self.abort {
                 return;
             }
-            tracing::info!(?signal, "Right Alt hook emitted a trigger signal");
+            tracing::info!(?signal, "{message}");
             let callback = &mut self.on_signal;
             let outcome =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(signal)));
@@ -535,124 +1036,172 @@ impl HookRuntime {
         }
     }
 
-    fn finish_step(&mut self, signals: Vec<RightAltSignal>, was_armed: bool) {
-        let is_armed = self.machine.timer_armed();
-        if !was_armed && is_armed {
-            self.arm_timer();
-        } else if was_armed && !is_armed {
-            self.disarm_timer();
+    fn apply_right_alt_step(&mut self, signals: Vec<RightAltSignal>, timer: TimerChange) {
+        match timer {
+            TimerChange::None => {}
+            TimerChange::Arm(interval) => self.arm_timer(interval),
+            TimerChange::Disarm => self.disarm_timer(),
         }
         self.emit(signals);
     }
 
-    fn handle_key(&mut self, wparam: WPARAM, lparam: LPARAM) {
+    /// Feed one low-level hook event. Returns whether the hook must consume
+    /// (suppress from the foreground) the event.
+    fn handle_key(&mut self, wparam: WPARAM, lparam: LPARAM) -> bool {
         if self.abort || self.stop.load(Ordering::Acquire) {
-            return;
+            return false;
         }
         let message = u32::try_from(wparam.0).unwrap_or(0);
         let pressed = match message {
             WM_KEYDOWN | WM_SYSKEYDOWN => true,
             WM_KEYUP | WM_SYSKEYUP => false,
-            _ => return,
+            _ => return false,
         };
         let pointer = lparam.0 as *const KBDLLHOOKSTRUCT;
         if pointer.is_null() {
-            return;
+            return false;
         }
         let data = unsafe { &*pointer };
         let injected =
             data.flags.contains(LLKHF_INJECTED) || data.flags.contains(LLKHF_LOWER_IL_INJECTED);
-        if !injected
-            && (data.vkCode == u32::from(VK_CONTROL.0)
-                || data.vkCode == u32::from(VK_LCONTROL.0)
-                || data.vkCode == u32::from(VK_RCONTROL.0))
-        {
-            self.ctrl_down = pressed;
-        }
-        let key = classify_hook_key(data.vkCode, data.flags.contains(LLKHF_EXTENDED));
-        if key == HookKey::RightAlt {
-            // Diagnostic privacy: log only the trigger key's own virtual-key,
-            // scan code, flags, physical-down snapshot and state phase. Never
-            // log characters typed by the user or any other key's identity.
-            tracing::debug!(
-                vk = data.vkCode,
-                scan = data.scanCode,
-                flags = data.flags.0,
-                injected,
-                pressed,
-                async_rmenu_down = right_alt_physically_down(),
-                ctrl_down = self.ctrl_down,
-                "Right Alt hook received a Right Alt key event"
-            );
-        }
-        let modifiers = if key == HookKey::RightAlt && pressed && !injected {
-            snapshot_modifiers(self.ctrl_down)
-        } else {
-            ModifierState::default()
-        };
-        let input = HookInput {
-            key,
-            pressed,
-            injected,
-            modifiers,
-        };
-        let was_armed = self.machine.timer_armed();
+        let extended = data.flags.contains(LLKHF_EXTENDED);
         let now = self.now_ms();
-        let signals = self.machine.on_input(now, input);
-        if key == HookKey::RightAlt {
-            tracing::debug!(
-                pressed,
-                injected,
-                phase = ?self.machine.phase,
-                other_key_down = modifiers.other_key_down,
-                shift = modifiers.shift,
-                left_alt = modifiers.left_alt,
-                win = modifiers.win,
-                "Right Alt hook state after key event"
-            );
+        let outcome = match &mut self.engine {
+            HookEngine::RightAlt(state) => {
+                if !injected
+                    && (data.vkCode == u32::from(VK_CONTROL.0)
+                        || data.vkCode == u32::from(VK_LCONTROL.0)
+                        || data.vkCode == u32::from(VK_RCONTROL.0))
+                {
+                    state.ctrl_down = pressed;
+                }
+                let key = classify_hook_key(data.vkCode, extended);
+                if key == HookKey::RightAlt {
+                    // Diagnostic privacy: log only the trigger key's own
+                    // virtual-key, scan code, flags, physical-down snapshot
+                    // and state phase. Never log characters typed by the user
+                    // or any other key's identity.
+                    tracing::debug!(
+                        vk = data.vkCode,
+                        scan = data.scanCode,
+                        flags = data.flags.0,
+                        injected,
+                        pressed,
+                        async_rmenu_down = right_alt_physically_down(),
+                        ctrl_down = state.ctrl_down,
+                        "Right Alt hook received a Right Alt key event"
+                    );
+                }
+                let modifiers = if key == HookKey::RightAlt && pressed && !injected {
+                    snapshot_modifiers(state.ctrl_down)
+                } else {
+                    ModifierState::default()
+                };
+                let input = HookInput {
+                    key,
+                    pressed,
+                    injected,
+                    modifiers,
+                };
+                let was_armed = state.machine.timer_armed();
+                let signals = state.machine.on_input(now, input);
+                if key == HookKey::RightAlt {
+                    tracing::debug!(
+                        pressed,
+                        injected,
+                        phase = ?state.machine.phase,
+                        other_key_down = modifiers.other_key_down,
+                        shift = modifiers.shift,
+                        left_alt = modifiers.left_alt,
+                        win = modifiers.win,
+                        "Right Alt hook state after key event"
+                    );
+                }
+                let timer = timer_change(&state.machine, was_armed);
+                KeyOutcome::RightAlt { signals, timer }
+            }
+            HookEngine::Shortcut(state) => {
+                let input = ShortcutInput {
+                    vk: u16::try_from(data.vkCode).unwrap_or(0),
+                    extended,
+                    pressed,
+                    injected,
+                };
+                let transition = state.machine.on_input(input);
+                // Diagnostic privacy: log only the configured shortcut and
+                // its trigger virtual-key, never an unrelated key's identity
+                // or any character the user typed.
+                tracing::debug!(
+                    shortcut = %state.machine.shortcut().as_str(),
+                    trigger_vk = state.machine.trigger_vk(),
+                    pressed,
+                    injected,
+                    consumed = transition.consumed,
+                    holding = state.machine.is_holding(),
+                    "Shortcut hook state after key event"
+                );
+                KeyOutcome::Shortcut { transition }
+            }
+        };
+        match outcome {
+            KeyOutcome::RightAlt { signals, timer } => {
+                self.apply_right_alt_step(signals, timer);
+                false
+            }
+            KeyOutcome::Shortcut { transition } => {
+                if let Some(signal) = transition.signal {
+                    self.emit(vec![signal]);
+                }
+                transition.consumed
+            }
         }
-        self.finish_step(signals, was_armed);
     }
 
     fn handle_timer(&mut self) {
         if self.abort {
             return;
         }
-        // A hold can outlive a lost key-up (for example after a desktop
-        // switch). While the timer is armed, a physically released Right Alt
-        // is treated as the missing release. In Toggle mode a lost key-up
-        // discards the pending tap instead of producing a delayed Toggle.
-        if matches!(self.machine.phase, Phase::Pending | Phase::ActiveHold)
-            && !right_alt_physically_down()
-        {
-            let was_armed = self.machine.timer_armed();
-            tracing::debug!(
-                phase = ?self.machine.phase,
-                "Right Alt hook timer observed the physical key released; closing the pending hold"
-            );
-            let signals = match self.machine.mode {
-                RightAltMode::Hold => self
-                    .machine
-                    .on_input(self.now_ms(), HookInput::right_alt(false)),
-                RightAltMode::Toggle => {
-                    self.machine.cancel_pending();
-                    Vec::new()
-                }
+        let now = self.now_ms();
+        let step = {
+            let HookEngine::RightAlt(state) = &mut self.engine else {
+                return;
             };
-            self.finish_step(signals, was_armed);
-            return;
-        }
-        let was_armed = self.machine.timer_armed();
-        let phase_before = self.machine.phase;
-        let signals = self.machine.on_tick(self.now_ms());
-        if signals.is_empty() && phase_before == Phase::Pending {
-            tracing::debug!(
-                elapsed_ms = self.now_ms().saturating_sub(self.machine.pressed_at_ms),
-                threshold_ms = self.machine.threshold_ms,
-                "Right Alt hook timer fired before the hold threshold"
-            );
-        }
-        self.finish_step(signals, was_armed);
+            // A hold can outlive a lost key-up (for example after a desktop
+            // switch). While the timer is armed, a physically released Right
+            // Alt is treated as the missing release. In Toggle mode a lost
+            // key-up discards the pending tap instead of producing a delayed
+            // Toggle.
+            if matches!(state.machine.phase, Phase::Pending | Phase::ActiveHold)
+                && !right_alt_physically_down()
+            {
+                let was_armed = state.machine.timer_armed();
+                tracing::debug!(
+                    phase = ?state.machine.phase,
+                    "Right Alt hook timer observed the physical key released; closing the pending hold"
+                );
+                let signals = match state.machine.mode {
+                    RightAltMode::Hold => state.machine.on_input(now, HookInput::right_alt(false)),
+                    RightAltMode::Toggle => {
+                        state.machine.cancel_pending();
+                        Vec::new()
+                    }
+                };
+                (signals, timer_change(&state.machine, was_armed))
+            } else {
+                let was_armed = state.machine.timer_armed();
+                let phase_before = state.machine.phase;
+                let signals = state.machine.on_tick(now);
+                if signals.is_empty() && phase_before == Phase::Pending {
+                    tracing::debug!(
+                        elapsed_ms = now.saturating_sub(state.machine.pressed_at_ms),
+                        threshold_ms = state.machine.threshold_ms,
+                        "Right Alt hook timer fired before the hold threshold"
+                    );
+                }
+                (signals, timer_change(&state.machine, was_armed))
+            }
+        };
+        self.apply_right_alt_step(step.0, step.1);
     }
 }
 
@@ -661,18 +1210,45 @@ unsafe extern "system" fn right_alt_hook_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if code >= 0 {
+    let consumed = if code >= 0 {
         // The callback must stay short and must never unwind across FFI.
-        let _ = HOOK_RUNTIME.try_with(|slot| {
-            if let Ok(mut slot) = slot.try_borrow_mut()
-                && let Some(runtime) = slot.as_mut()
-            {
-                runtime.handle_key(wparam, lparam);
-            }
-        });
+        HOOK_RUNTIME
+            .try_with(|slot| {
+                let Ok(mut slot) = slot.try_borrow_mut() else {
+                    return false;
+                };
+                let Some(runtime) = slot.as_mut() else {
+                    return false;
+                };
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    runtime.handle_key(wparam, lparam)
+                })) {
+                    Ok(consumed) => consumed,
+                    Err(_) => {
+                        runtime.abort = true;
+                        unsafe {
+                            let _ = PostThreadMessageW(
+                                GetCurrentThreadId(),
+                                WM_QUIT,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                        false
+                    }
+                }
+            })
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    if consumed {
+        // The trigger press/repeat/release was consumed so the foreground
+        // never sees a partial shortcut chord.
+        return LRESULT(1);
     }
-    // Non-consuming by construction: every event continues to the next hook
-    // and to the foreground application. The engine never returns 1 here.
+    // Every other event (including all Right Alt events and injected input)
+    // continues to the next hook and to the foreground application.
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
@@ -706,26 +1282,12 @@ fn run_hook_thread<F>(
 ) where
     F: FnMut(RightAltSignal) + Send + 'static,
 {
-    let mut machine = RightAltMachine::new(config.mode, config.hold_threshold);
-    if right_alt_physically_down() {
-        // A press already in progress when the hook starts is disarmed until
-        // it is released, so merely launching Warp Scribe mid-hold cannot
-        // start dictation from an auto-repeat.
-        let held = ModifierState {
-            other_key_down: true,
-            ..ModifierState::default()
-        };
-        let _ = machine.on_input(0, HookInput::right_alt(true).with_modifiers(held));
-    }
-    let ctrl_down =
-        async_key_down(VK_LCONTROL) || async_key_down(VK_RCONTROL) || async_key_down(VK_CONTROL);
     let runtime = HookRuntime {
-        machine,
+        engine: build_hook_engine(&config),
         started: Instant::now(),
         timer_id: None,
         stop: Arc::clone(&stop),
         on_signal: Box::new(on_signal),
-        ctrl_down,
         abort: false,
     };
     HOOK_RUNTIME.with(|slot| {
@@ -794,7 +1356,10 @@ fn run_hook_thread<F>(
     }
     let _ = unsafe { UnhookWindowsHookEx(hook) };
     if let Some(mut runtime) = runtime {
-        let signals = runtime.machine.on_shutdown();
+        let signals = match &mut runtime.engine {
+            HookEngine::RightAlt(state) => state.machine.on_shutdown(),
+            HookEngine::Shortcut(state) => state.machine.on_shutdown().into_iter().collect(),
+        };
         runtime.emit(signals);
     }
 }
@@ -2557,6 +3122,470 @@ mod tests {
         assert_eq!(classify_hook_key(0x41, false), HookKey::Other);
         // Synthesized Unicode is VK_PACKET, never Right Alt.
         assert_eq!(classify_hook_key(0xE7, false), HookKey::Other);
+    }
+
+    // ----- Non-Right-Alt consuming shortcut machine -----
+
+    fn shortcut_key(vk: u16, pressed: bool) -> ShortcutInput {
+        ShortcutInput::key(vk, pressed)
+    }
+
+    fn assert_start_and_consume(transition: ShortcutTransition) {
+        assert_eq!(
+            transition,
+            ShortcutTransition {
+                consumed: true,
+                signal: Some(RightAltSignal::Start),
+            }
+        );
+    }
+
+    #[test]
+    fn hook_config_defaults_to_right_alt_and_carries_selectable_shortcut() {
+        let default = RightAltHookConfig::default();
+        assert!(default.shortcut.is_right_alt());
+        assert_eq!(default.mode, RightAltMode::Hold);
+        assert_eq!(default.hold_threshold, DEFAULT_HOLD_THRESHOLD);
+        assert!(RightAltHookConfig::toggle().shortcut.is_right_alt());
+
+        let shortcut = Shortcut::parse("ctrl+shift+space").unwrap();
+        let config = RightAltHookConfig::hold()
+            .with_mode(RightAltMode::Toggle)
+            .with_threshold(Duration::from_millis(120))
+            .with_shortcut(shortcut);
+        assert_eq!(config.shortcut, shortcut);
+        assert_eq!(config.mode, RightAltMode::Toggle);
+        assert_eq!(config.hold_threshold, Duration::from_millis(120));
+    }
+
+    #[test]
+    fn combo_starts_only_with_exact_modifiers_and_consumes_press_repeat_release() {
+        let shortcut = Shortcut::parse("ctrl+shift+space").unwrap();
+        let trigger = shortcut.key.windows_vk();
+        let mut machine = ShortcutMachine::new(shortcut);
+
+        // Missing modifiers leave the trigger unconsumed and do not start.
+        assert_eq!(
+            machine.on_input(shortcut_key(VK_LCONTROL.0, true)),
+            ShortcutTransition::default()
+        );
+        assert_eq!(
+            machine.on_input(shortcut_key(trigger, true)),
+            ShortcutTransition::default()
+        );
+        assert_eq!(
+            machine.on_input(shortcut_key(trigger, false)),
+            ShortcutTransition::default(),
+            "a release without a consumed press is never consumed"
+        );
+
+        // Adding the missing, exact modifier arms the next fresh press.
+        assert_eq!(
+            machine.on_input(shortcut_key(VK_LSHIFT.0, true)),
+            ShortcutTransition::default()
+        );
+        assert_start_and_consume(machine.on_input(shortcut_key(trigger, true)));
+        assert!(machine.is_holding());
+
+        // Auto-repeat is consumed without another Start.
+        assert_eq!(
+            machine.on_input(shortcut_key(trigger, true)),
+            ShortcutTransition {
+                consumed: true,
+                signal: None,
+            }
+        );
+        assert_eq!(
+            machine.on_input(shortcut_key(trigger, true)),
+            ShortcutTransition {
+                consumed: true,
+                signal: None,
+            }
+        );
+
+        // Trigger release stops once and is consumed; a duplicate release is not.
+        assert_eq!(
+            machine.on_input(shortcut_key(trigger, false)),
+            ShortcutTransition {
+                consumed: true,
+                signal: Some(RightAltSignal::Stop),
+            }
+        );
+        assert!(!machine.is_holding());
+        assert_eq!(
+            machine.on_input(shortcut_key(trigger, false)),
+            ShortcutTransition::default()
+        );
+
+        // A fresh press can hold again; the modifiers are still down.
+        assert_start_and_consume(machine.on_input(shortcut_key(trigger, true)));
+        assert_eq!(
+            machine.on_input(shortcut_key(trigger, false)),
+            ShortcutTransition {
+                consumed: true,
+                signal: Some(RightAltSignal::Stop),
+            }
+        );
+    }
+
+    #[test]
+    fn combo_rejects_missing_extra_or_unexpected_modifiers_and_other_keys() {
+        let shortcut = Shortcut::parse("ctrl+space").unwrap();
+        let trigger = shortcut.key.windows_vk();
+
+        // Extra modifier at press does not start and is not consumed.
+        let mut machine = ShortcutMachine::new(shortcut);
+        machine.on_input(shortcut_key(VK_LCONTROL.0, true));
+        machine.on_input(shortcut_key(VK_LSHIFT.0, true));
+        assert_eq!(
+            machine.on_input(shortcut_key(trigger, true)),
+            ShortcutTransition::default()
+        );
+        assert_eq!(
+            machine.on_input(shortcut_key(trigger, false)),
+            ShortcutTransition::default()
+        );
+        machine.on_input(shortcut_key(VK_LSHIFT.0, false));
+        assert_start_and_consume(machine.on_input(shortcut_key(trigger, true)));
+        assert_eq!(
+            machine.on_input(shortcut_key(trigger, false)),
+            ShortcutTransition {
+                consumed: true,
+                signal: Some(RightAltSignal::Stop),
+            }
+        );
+
+        // Another physical key already held prevents start until released.
+        let mut machine = ShortcutMachine::new(shortcut);
+        machine.on_input(shortcut_key(VK_LCONTROL.0, true));
+        machine.on_input(shortcut_key('B' as u16, true));
+        assert_eq!(
+            machine.on_input(shortcut_key(trigger, true)),
+            ShortcutTransition::default()
+        );
+        assert_eq!(
+            machine.on_input(shortcut_key(trigger, false)),
+            ShortcutTransition::default()
+        );
+        machine.on_input(shortcut_key('B' as u16, false));
+        assert_start_and_consume(machine.on_input(shortcut_key(trigger, true)));
+
+        // A bare function key works with no modifiers, but not with extras.
+        let f9 = Shortcut::parse("f9").unwrap();
+        let trigger = f9.key.windows_vk();
+        let mut machine = ShortcutMachine::new(f9);
+        assert_start_and_consume(machine.on_input(shortcut_key(trigger, true)));
+        assert_eq!(
+            machine.on_input(shortcut_key(trigger, false)),
+            ShortcutTransition {
+                consumed: true,
+                signal: Some(RightAltSignal::Stop),
+            }
+        );
+        machine.on_input(shortcut_key(VK_LCONTROL.0, true));
+        assert_eq!(
+            machine.on_input(shortcut_key(trigger, true)),
+            ShortcutTransition::default()
+        );
+        assert_eq!(
+            machine.on_input(shortcut_key(trigger, false)),
+            ShortcutTransition::default()
+        );
+    }
+
+    #[test]
+    fn combo_requires_left_alt_and_refuses_right_alt_or_altgr() {
+        let alt_space = Shortcut::parse("alt+space").unwrap();
+        let trigger = alt_space.key.windows_vk();
+        let mut machine = ShortcutMachine::new(alt_space);
+
+        // Physical Right Alt (and generic extended Alt) must not count as Alt.
+        machine.on_input(shortcut_key(VK_RMENU.0, true));
+        assert_eq!(
+            machine.on_input(shortcut_key(trigger, true)),
+            ShortcutTransition::default()
+        );
+        assert_eq!(
+            machine.on_input(shortcut_key(trigger, false)),
+            ShortcutTransition::default()
+        );
+        machine.on_input(shortcut_key(VK_RMENU.0, false));
+
+        let mut machine = ShortcutMachine::new(alt_space);
+        machine.on_input(ShortcutInput::extended_key(VK_MENU.0, true));
+        assert_eq!(
+            machine.on_input(shortcut_key(trigger, true)),
+            ShortcutTransition::default()
+        );
+        assert_eq!(
+            machine.on_input(shortcut_key(trigger, false)),
+            ShortcutTransition::default()
+        );
+
+        // Physical Left Alt counts.
+        let mut machine = ShortcutMachine::new(alt_space);
+        machine.on_input(shortcut_key(VK_LMENU.0, true));
+        assert_start_and_consume(machine.on_input(shortcut_key(trigger, true)));
+        assert_eq!(
+            machine.on_input(shortcut_key(trigger, false)),
+            ShortcutTransition {
+                consumed: true,
+                signal: Some(RightAltSignal::Stop),
+            }
+        );
+        // Non-extended generic Alt is treated as Left Alt too.
+        let mut machine = ShortcutMachine::new(alt_space);
+        machine.on_input(shortcut_key(VK_MENU.0, true));
+        assert_start_and_consume(machine.on_input(shortcut_key(trigger, true)));
+
+        // Right Alt down also prevents a shortcut that does not require Alt.
+        let ctrl_space = Shortcut::parse("ctrl+space").unwrap();
+        let trigger = ctrl_space.key.windows_vk();
+        let mut machine = ShortcutMachine::new(ctrl_space);
+        machine.on_input(shortcut_key(VK_LCONTROL.0, true));
+        machine.on_input(shortcut_key(VK_RMENU.0, true));
+        assert_eq!(
+            machine.on_input(shortcut_key(trigger, true)),
+            ShortcutTransition::default()
+        );
+        assert_eq!(
+            machine.on_input(shortcut_key(trigger, false)),
+            ShortcutTransition::default()
+        );
+        machine.on_input(shortcut_key(VK_RMENU.0, false));
+        assert_start_and_consume(machine.on_input(shortcut_key(trigger, true)));
+    }
+
+    #[test]
+    fn combo_stops_on_required_modifier_release_and_other_key_while_consuming_trigger() {
+        // Releasing a required modifier stops the hold; the consumed trigger
+        // still swallows its repeat and release.
+        let shortcut = Shortcut::parse("ctrl+shift+a").unwrap();
+        let trigger = shortcut.key.windows_vk();
+        let mut machine = ShortcutMachine::new(shortcut);
+        machine.on_input(shortcut_key(VK_LCONTROL.0, true));
+        machine.on_input(shortcut_key(VK_LSHIFT.0, true));
+        assert_start_and_consume(machine.on_input(shortcut_key(trigger, true)));
+        assert_eq!(
+            machine.on_input(shortcut_key(VK_LSHIFT.0, false)),
+            ShortcutTransition {
+                consumed: false,
+                signal: Some(RightAltSignal::Stop),
+            }
+        );
+        assert!(!machine.is_holding());
+        assert_eq!(
+            machine.on_input(shortcut_key(trigger, true)),
+            ShortcutTransition {
+                consumed: true,
+                signal: None,
+            }
+        );
+        assert_eq!(
+            machine.on_input(shortcut_key(trigger, false)),
+            ShortcutTransition {
+                consumed: true,
+                signal: None,
+            }
+        );
+
+        // Another physical non-modifier key stops the hold immediately.
+        let mut machine = ShortcutMachine::new(shortcut);
+        machine.on_input(shortcut_key(VK_LCONTROL.0, true));
+        machine.on_input(shortcut_key(VK_LSHIFT.0, true));
+        assert_start_and_consume(machine.on_input(shortcut_key(trigger, true)));
+        assert_eq!(
+            machine.on_input(shortcut_key('B' as u16, true)),
+            ShortcutTransition {
+                consumed: false,
+                signal: Some(RightAltSignal::Stop),
+            }
+        );
+        assert!(!machine.is_holding());
+        // Repeats of the trigger and the other key's release add nothing.
+        assert_eq!(
+            machine.on_input(shortcut_key(trigger, true)),
+            ShortcutTransition {
+                consumed: true,
+                signal: None,
+            }
+        );
+        assert_eq!(
+            machine.on_input(shortcut_key('B' as u16, false)),
+            ShortcutTransition::default()
+        );
+        assert_eq!(
+            machine.on_input(shortcut_key(trigger, false)),
+            ShortcutTransition {
+                consumed: true,
+                signal: None,
+            }
+        );
+        assert_eq!(
+            machine.on_input(shortcut_key(trigger, false)),
+            ShortcutTransition::default()
+        );
+    }
+
+    #[test]
+    fn combo_startup_trigger_held_is_disarmed_until_released() {
+        let shortcut = Shortcut::parse("f9").unwrap();
+        let trigger = shortcut.key.windows_vk();
+        let mut machine = ShortcutMachine::with_physical_state(
+            shortcut,
+            ShortcutPhysicalState {
+                trigger_down: true,
+                ..ShortcutPhysicalState::default()
+            },
+        );
+        // Repeats of the press that predates the hook do not start and are
+        // not consumed; its release is not consumed either.
+        assert_eq!(
+            machine.on_input(shortcut_key(trigger, true)),
+            ShortcutTransition::default()
+        );
+        assert_eq!(
+            machine.on_input(shortcut_key(trigger, true)),
+            ShortcutTransition::default()
+        );
+        assert_eq!(
+            machine.on_input(shortcut_key(trigger, false)),
+            ShortcutTransition::default()
+        );
+        assert!(!machine.is_holding());
+        // The next fresh press is a normal trigger.
+        assert_start_and_consume(machine.on_input(shortcut_key(trigger, true)));
+        assert_eq!(
+            machine.on_input(shortcut_key(trigger, false)),
+            ShortcutTransition {
+                consumed: true,
+                signal: Some(RightAltSignal::Stop),
+            }
+        );
+    }
+
+    #[test]
+    fn combo_startup_snapshot_seeds_held_modifiers_and_other_keys() {
+        let shortcut = Shortcut::parse("ctrl+space").unwrap();
+        let trigger = shortcut.key.windows_vk();
+        let mut machine = ShortcutMachine::with_physical_state(
+            shortcut,
+            ShortcutPhysicalState {
+                modifier_vks: vec![VK_LCONTROL.0],
+                ..ShortcutPhysicalState::default()
+            },
+        );
+        assert_start_and_consume(machine.on_input(shortcut_key(trigger, true)));
+        assert_eq!(
+            machine.on_input(shortcut_key(trigger, false)),
+            ShortcutTransition {
+                consumed: true,
+                signal: Some(RightAltSignal::Stop),
+            }
+        );
+
+        let mut machine = ShortcutMachine::with_physical_state(
+            shortcut,
+            ShortcutPhysicalState {
+                modifier_vks: vec![VK_LCONTROL.0],
+                other_vks: vec!['B' as u16],
+                ..ShortcutPhysicalState::default()
+            },
+        );
+        assert_eq!(
+            machine.on_input(shortcut_key(trigger, true)),
+            ShortcutTransition::default()
+        );
+        assert_eq!(
+            machine.on_input(shortcut_key(trigger, false)),
+            ShortcutTransition::default()
+        );
+        machine.on_input(shortcut_key('B' as u16, false));
+        assert_start_and_consume(machine.on_input(shortcut_key(trigger, true)));
+    }
+
+    #[test]
+    fn combo_ignores_injected_events_and_never_consumes_them() {
+        let shortcut = Shortcut::parse("ctrl+a").unwrap();
+        let trigger = shortcut.key.windows_vk();
+
+        // An injected trigger press (even with the right modifiers) neither
+        // starts nor is consumed.
+        let mut machine = ShortcutMachine::new(shortcut);
+        machine.on_input(shortcut_key(VK_LCONTROL.0, true));
+        assert_eq!(
+            machine.on_input(shortcut_key(trigger, true).injected()),
+            ShortcutTransition::default()
+        );
+        assert_eq!(
+            machine.on_input(shortcut_key(trigger, false).injected()),
+            ShortcutTransition::default()
+        );
+
+        // Injected modifier events do not change the physical state.
+        let mut machine = ShortcutMachine::new(shortcut);
+        assert_eq!(
+            machine.on_input(shortcut_key(VK_LCONTROL.0, true).injected()),
+            ShortcutTransition::default()
+        );
+        assert_eq!(
+            machine.on_input(shortcut_key(trigger, true)),
+            ShortcutTransition::default()
+        );
+        assert_eq!(
+            machine.on_input(shortcut_key(trigger, false)),
+            ShortcutTransition::default()
+        );
+
+        // During a real hold, injected release/other-key events do not stop
+        // it and are not consumed.
+        machine.on_input(shortcut_key(VK_LCONTROL.0, true));
+        assert_start_and_consume(machine.on_input(shortcut_key(trigger, true)));
+        assert_eq!(
+            machine.on_input(shortcut_key(trigger, false).injected()),
+            ShortcutTransition::default()
+        );
+        assert_eq!(
+            machine.on_input(shortcut_key('B' as u16, true).injected()),
+            ShortcutTransition::default()
+        );
+        assert!(machine.is_holding());
+        // The real release still stops and is consumed.
+        assert_eq!(
+            machine.on_input(shortcut_key(trigger, false)),
+            ShortcutTransition {
+                consumed: true,
+                signal: Some(RightAltSignal::Stop),
+            }
+        );
+    }
+
+    #[test]
+    fn combo_has_no_toggle_and_shutdown_stops_an_active_hold() {
+        let f9 = Shortcut::parse("f9").unwrap();
+        let trigger = f9.key.windows_vk();
+
+        // A very short tap is Start then Stop, never Toggle.
+        let mut machine = ShortcutMachine::new(f9);
+        assert_start_and_consume(machine.on_input(shortcut_key(trigger, true)));
+        assert_eq!(
+            machine.on_input(shortcut_key(trigger, false)),
+            ShortcutTransition {
+                consumed: true,
+                signal: Some(RightAltSignal::Stop),
+            }
+        );
+        assert_eq!(machine.on_shutdown(), None);
+
+        assert_start_and_consume(machine.on_input(shortcut_key(trigger, true)));
+        assert_eq!(machine.on_shutdown(), Some(RightAltSignal::Stop));
+        assert!(!machine.is_holding());
+        assert_eq!(machine.on_shutdown(), None);
+        // After shutdown the old trigger release is not consumed.
+        assert_eq!(
+            machine.on_input(shortcut_key(trigger, false)),
+            ShortcutTransition::default()
+        );
     }
 
     // ----- Unicode SendInput -----

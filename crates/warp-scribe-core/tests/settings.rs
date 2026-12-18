@@ -75,6 +75,7 @@ fn defaults_match_the_old_configuration() {
     assert!(settings.start_at_login);
     assert!(settings.close_to_tray);
     assert!(!settings.reduce_motion);
+    assert_eq!(settings.shortcut, "right-alt");
     assert_eq!(settings.window_box, None);
     assert!(warnings.is_empty(), "{warnings:?}");
 }
@@ -90,6 +91,7 @@ fn the_saved_document_is_flat_snake_case_version_1_without_removed_keys() {
     assert_eq!(value["start_at_login"], true);
     assert_eq!(value["close_to_tray"], true);
     assert_eq!(value["reduce_motion"], false);
+    assert_eq!(value["shortcut"], "right-alt");
     assert!(value.get("window_box").is_some());
     assert_eq!(value["window_box"], serde_json::Value::Null);
     for absent in ["osd", "keep_audio", "key_file", "inject_mode"] {
@@ -113,6 +115,30 @@ fn a_typo_in_commit_falls_back_to_vad() {
         warnings.iter().any(|w| w.contains("turnpredict")),
         "{warnings:?}"
     );
+}
+
+#[test]
+fn an_invalid_shortcut_falls_back_to_right_alt_with_a_warning() {
+    let (_dir, paths) = temp_home();
+    write_settings(&paths, r#"{"schema_version":1,"shortcut":"ctrl+shift"}"#);
+    let (settings, warnings) = Settings::load(&paths.settings_file).unwrap();
+    assert_eq!(settings.shortcut, "right-alt");
+    assert!(
+        warnings.iter().any(|warning| warning.contains("no key")),
+        "{warnings:?}"
+    );
+}
+
+#[test]
+fn a_shortcut_is_canonicalized_and_written() {
+    let (_dir, paths) = temp_home();
+    write_settings(
+        &paths,
+        r#"{"schema_version":1,"shortcut":"Shift+Ctrl+Space"}"#,
+    );
+    let (settings, warnings) = Settings::load(&paths.settings_file).unwrap();
+    assert_eq!(settings.shortcut, "ctrl+shift+space");
+    assert!(warnings.is_empty(), "{warnings:?}");
 }
 
 #[test]
@@ -454,6 +480,9 @@ fn validation_accepts_the_documented_values() {
         ("start_at_login", "false"),
         ("close_to_tray", "false"),
         ("reduce_motion", "true"),
+        ("shortcut", "right-alt"),
+        ("shortcut", "Ctrl+Shift+Space"),
+        ("shortcut", "f9"),
         ("commit_timeout_ms", "100"),
         ("history_retention_days", "3650"),
         ("history_retention_entries", "100000"),
@@ -495,6 +524,9 @@ fn validation_rejects_bad_values_with_a_readable_message() {
         ("history_retention_days", "0"),
         ("history_retention_entries", "0"),
         ("max_session_secs", "0"),
+        ("shortcut", "a"),
+        ("shortcut", "ctrl+shift"),
+        ("shortcut", "ctrl+;"),
         ("unknown_key", "1"),
         ("osd", "true"),
         ("keep_audio", "true"),

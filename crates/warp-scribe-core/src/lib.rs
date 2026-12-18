@@ -29,6 +29,7 @@ pub mod provider;
 pub mod recovery;
 pub mod session;
 pub mod settings;
+pub mod shortcut;
 pub mod snippet;
 pub mod spool;
 pub mod tones;

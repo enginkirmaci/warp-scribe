@@ -17,6 +17,7 @@ use std::path::Path;
 use thiserror::Error;
 
 use crate::paths::{Paths, write_private_atomic};
+use crate::shortcut::Shortcut;
 
 /// The one line the owner adds at the end of `~/.config/hypr/hyprland.lua`.
 pub const HYPRLAND_LOAD_LINE: &str =
@@ -30,6 +31,11 @@ pub const SNIPPET_SEED: &str = include_str!("../../../examples/hyprland/warp-scr
 /// manual gate path.
 const SEED_FALLBACK: &str =
     "    cli = (os.getenv(\"HOME\") or \"\") .. \"/.local/bin/warp-scribe-cli\"";
+
+/// The seed's generated-shortcut marker. The default empty value keeps the
+/// existing layout-aware Right Alt path; a custom shortcut writes its
+/// Hyprland key string here.
+const SEED_SHORTCUT: &str = "local custom_shortcut = \"\" -- WARP_SCRIBE_SHORTCUT";
 
 /// What [`write`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,10 +74,17 @@ fn lua_quote(value: &str) -> String {
 /// Render the snippet with `cli_path` as the installed console client. The
 /// path is expected to be the installed absolute path; it is Lua-quoted.
 pub fn render(cli_path: &Path) -> String {
-    render_str(cli_path.to_string_lossy().as_ref())
+    render_with_shortcut(cli_path, &Shortcut::right_alt())
 }
 
-fn render_str(cli_path: &str) -> String {
+/// Render the snippet for a selected shortcut. `right-alt` produces exactly
+/// the existing layout-aware Right Alt/AltGr snippet; any other shortcut
+/// replaces the generated marker with its consuming Hyprland hold bind.
+pub fn render_with_shortcut(cli_path: &Path, shortcut: &Shortcut) -> String {
+    render_str(cli_path.to_string_lossy().as_ref(), shortcut)
+}
+
+fn render_str(cli_path: &str, shortcut: &Shortcut) -> String {
     if !SNIPPET_SEED.contains(SEED_FALLBACK) {
         // Keeping this fallible would make `render` return a Result for a
         // build-time invariant; the test below proves it and the marker is in
@@ -80,7 +93,15 @@ fn render_str(cli_path: &str) -> String {
         return SNIPPET_SEED.to_string();
     }
     let fallback = format!("    cli = {}", lua_quote(cli_path));
-    SNIPPET_SEED.replacen(SEED_FALLBACK, &fallback, 1)
+    let generated = SNIPPET_SEED.replacen(SEED_FALLBACK, &fallback, 1);
+    if shortcut.is_right_alt() || !generated.contains(SEED_SHORTCUT) {
+        return generated;
+    }
+    let custom = format!(
+        "local custom_shortcut = {} -- WARP_SCRIBE_SHORTCUT",
+        lua_quote(&shortcut.hyprland_bind())
+    );
+    generated.replacen(SEED_SHORTCUT, &custom, 1)
 }
 
 /// Write the generated snippet into the app's own Hyprland directory
@@ -88,8 +109,19 @@ fn render_str(cli_path: &str) -> String {
 /// touches the owner's configuration. Returns [`WriteOutcome`] so onboarding
 /// can report "generated" versus "already up to date".
 pub fn write(paths: &Paths, cli_path: &Path) -> Result<WriteOutcome, SnippetError> {
+    write_with_shortcut(paths, cli_path, &Shortcut::right_alt())
+}
+
+/// Like [`write`], but renders the owner's selected shortcut. Refuses to write
+/// through a symlink and returns [`WriteOutcome::Unchanged`] when the exact
+/// generated text is already there.
+pub fn write_with_shortcut(
+    paths: &Paths,
+    cli_path: &Path,
+    shortcut: &Shortcut,
+) -> Result<WriteOutcome, SnippetError> {
     let target = paths.hyprland_snippet_file.as_path();
-    let content = render(cli_path);
+    let content = render_with_shortcut(cli_path, shortcut);
     match fs::symlink_metadata(target) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
             return Err(SnippetError::Io(io::Error::new(
@@ -154,6 +186,24 @@ mod tests {
             SEED_FALLBACK,
         );
         assert_eq!(restored, SNIPPET_SEED);
+    }
+
+    #[test]
+    fn a_selected_shortcut_replaces_the_generated_marker() {
+        let cli = Path::new("/opt/warp-suite/bin/warp-scribe-cli");
+        let shortcut = Shortcut::parse("ctrl+shift+space").unwrap();
+        let generated = render_with_shortcut(cli, &shortcut);
+        assert!(
+            generated.contains(
+                "local custom_shortcut = \"CTRL + SHIFT + Space\" -- WARP_SCRIBE_SHORTCUT"
+            )
+        );
+        assert!(generated.contains("cli = \"/opt/warp-suite/bin/warp-scribe-cli\""));
+        assert_eq!(
+            render(cli),
+            render_with_shortcut(cli, &Shortcut::right_alt())
+        );
+        assert!(SNIPPET_SEED.contains(SEED_SHORTCUT));
     }
 
     #[test]

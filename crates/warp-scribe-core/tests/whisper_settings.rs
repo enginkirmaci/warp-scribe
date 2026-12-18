@@ -43,7 +43,8 @@ fn defaults_are_cloud_with_no_local_retry_fallback() {
     assert_eq!(settings.display_model(), settings.model);
     assert!(FIELDS.contains(&"engine"));
     assert!(FIELDS.contains(&"fallback_to_local"));
-    assert_eq!(FIELDS.len(), 28);
+    assert!(FIELDS.contains(&"shortcut"));
+    assert_eq!(FIELDS.len(), 29);
 }
 
 #[test]

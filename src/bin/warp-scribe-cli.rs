@@ -1430,7 +1430,7 @@ fn addon_command(rest: &[String]) -> ExitCode {
 
 #[cfg(windows)]
 fn addon_unsupported_on_windows(rest: &[String]) -> ExitCode {
-    const MESSAGE: &str = "the fcitx5 addon commands are Linux-only; Windows uses the built-in Right Alt input engine";
+    const MESSAGE: &str = "the fcitx5 addon commands are Linux-only; Windows uses the built-in dictation shortcut input engine";
     if rest
         .iter()
         .any(|arg| matches!(arg.as_str(), "--help" | "-h" | "help"))

@@ -37,6 +37,8 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use warp_scribe_core::doctor::Report;
 use warp_scribe_core::key;
 use warp_scribe_core::settings::Engine;
+#[cfg(not(windows))]
+use warp_scribe_core::shortcut::parse_or_default;
 use warp_scribe_core::snippet::WriteOutcome;
 #[cfg(not(windows))]
 use warp_scribe_core::snippet::{self, HYPRLAND_LOAD_LINE};
@@ -556,6 +558,8 @@ impl MainWindow {
             return;
         };
         let services = self.host.read(cx).panel_services();
+        #[cfg(not(windows))]
+        let shortcut = parse_or_default(&self.host.read(cx).settings().shortcut);
         self.onboarding_ui.loading = true;
         self.onboarding_ui.model.checking = true;
         cx.notify();
@@ -575,15 +579,16 @@ impl MainWindow {
                 {
                     let addon = services.addon_status(&environment.env);
                     let cli_path = services.cli_path(&environment.executable);
-                    let snippet = snippet::write(&environment.paths, &cli_path)
-                        .map(|outcome| {
-                            (
-                                outcome,
-                                environment.paths.hyprland_snippet_file.clone(),
-                                cli_path,
-                            )
-                        })
-                        .map_err(|error| error.to_string());
+                    let snippet =
+                        snippet::write_with_shortcut(&environment.paths, &cli_path, &shortcut)
+                            .map(|outcome| {
+                                (
+                                    outcome,
+                                    environment.paths.hyprland_snippet_file.clone(),
+                                    cli_path,
+                                )
+                            })
+                            .map_err(|error| error.to_string());
                     OnboardingLoad {
                         key,
                         model,
@@ -675,6 +680,8 @@ impl MainWindow {
             return;
         };
         let services = self.host.read(cx).panel_services();
+        #[cfg(not(windows))]
+        let shortcut = parse_or_default(&self.host.read(cx).settings().shortcut);
         self.onboarding_ui.snippet.busy = true;
         self.onboarding_ui.snippet.error = None;
         cx.notify();
@@ -682,7 +689,7 @@ impl MainWindow {
             cx,
             move || {
                 let cli_path = services.cli_path(&environment.executable);
-                snippet::write(&environment.paths, &cli_path)
+                snippet::write_with_shortcut(&environment.paths, &cli_path, &shortcut)
                     .map(|outcome| {
                         (
                             outcome,
@@ -1030,7 +1037,7 @@ impl MainWindow {
             missing.push("the fcitx5 addon");
         }
         if !self.onboarding_ui.snippet.generated {
-            missing.push("the Right Alt snippet file");
+            missing.push("the dictation shortcut snippet file");
         }
         missing
     }
@@ -1105,7 +1112,7 @@ impl AddonUi {
 // ---- Windows onboarding copy and pure requirement helpers ----------------
 
 #[cfg(windows)]
-const WINDOWS_INTRO: &str = "A short guided first run for Windows: privacy and cost, API key, microphone and capture readiness, Right Alt dictation, diagnostics and startup. You can skip and come back from Settings.";
+const WINDOWS_INTRO: &str = "A short guided first run for Windows: privacy and cost, API key, microphone and capture readiness, dictation shortcut, diagnostics and startup. You can skip and come back from Settings.";
 #[cfg(windows)]
 const WINDOWS_PRIVACY_COST: &str = "Warp Scribe turns speech into text in the focused app using ElevenLabs Scribe. While you dictate, your microphone audio is sent to ElevenLabs for transcription and may count against your ElevenLabs plan or credits; review your ElevenLabs usage and pricing before relying on it.";
 #[cfg(windows)]
@@ -1115,11 +1122,11 @@ const WINDOWS_PLATFORM_NOTE: &str = "On Windows, Warp Scribe uses native audio c
 #[cfg(windows)]
 const WINDOWS_KEY_HELP: &str = "A new key is verified in memory with the realtime handshake (no audio upload) before it is stored in Warp Scribe's private key file, protected for your Windows user account with DPAPI. It is never displayed after entry. If ELEVENLABS_API_KEY is set, it wins and is not copied.";
 #[cfg(windows)]
-const WINDOWS_CAPTURE_HELP: &str = "Warp Scribe records through native Windows audio capture when you hold Right Alt. Connect or enable a microphone, choose the input in Windows Sound settings, and allow microphone access for desktop apps before dictating. The readiness check below only asks Windows whether a default capture input exists; it does not open the microphone, record sound, or test your speech.";
+const WINDOWS_CAPTURE_HELP: &str = "Warp Scribe records through native Windows audio capture when you hold your dictation shortcut (default Right Alt). Connect or enable a microphone, choose the input in Windows Sound settings, and allow microphone access for desktop apps before dictating. The readiness check below only asks Windows whether a default capture input exists; it does not open the microphone, record sound, or test your speech.";
 #[cfg(windows)]
-const WINDOWS_RIGHT_ALT_HELP: &str = "Press and hold the physical Right Alt key by itself in a normal desktop text field to start dictating; release it to stop. No separate shortcut file needs to be generated or loaded. Other keys or modifiers cancel the trigger.";
+const WINDOWS_RIGHT_ALT_HELP: &str = "By default, press and hold the physical Right Alt key by itself in a normal desktop text field to start dictating; release it to stop. You can choose another hold-to-talk shortcut in Settings → General → Dictation shortcut: a function/navigation key or modifiers plus one key. Non-Right-Alt shortcuts consume their trigger key; Right Alt keeps its quick-tap toggle and never consumes AltGr. No separate shortcut file needs to be generated or loaded.";
 #[cfg(windows)]
-const WINDOWS_ALTGR_HELP: &str = "AltGr and keyboard-layout chords keep typing their characters and do not start a take; the key is never swallowed. An unusually slow chord pressed after Right Alt has already triggered a hold can still start and immediately cancel a take.";
+const WINDOWS_ALTGR_HELP: &str = "While Right Alt is the selected shortcut, AltGr and keyboard-layout chords keep typing their characters and do not start a take; the key is never swallowed. An unusually slow chord pressed after Right Alt has already triggered a hold can still start and immediately cancel a take. Other selected shortcuts consume only their trigger key; modifiers still reach the foreground.";
 #[cfg(windows)]
 const WINDOWS_INSERTION_HELP: &str = "Final committed segments are typed into the focused app as Unicode text with SendInput, independent of keyboard layout, so Turkish characters and emoji are supported. Insertion happens only while the original external target window still has focus.";
 #[cfg(windows)]
@@ -1430,10 +1437,10 @@ impl MainWindow {
         };
         let ready_text = if ready {
             if local {
-                "Setup ready: the Whisper Medium model, the fcitx5 addon and the Right Alt snippet file are in place."
+                "Setup ready: the Whisper Medium model, the fcitx5 addon and the dictation shortcut snippet file are in place."
                     .to_string()
             } else {
-                "Setup ready: the key, the fcitx5 addon and the Right Alt snippet file are in place."
+                "Setup ready: the key, the fcitx5 addon and the dictation shortcut snippet file are in place."
                     .to_string()
             }
         } else {
@@ -1445,7 +1452,7 @@ impl MainWindow {
                 steps.push("restart fcitx5 yourself to load the addon");
             }
             steps.push(
-                "add the Right Alt load line shown below to the end of ~/.config/hypr/hyprland.lua, then reload Hyprland",
+                "add the shortcut load line shown below to the end of ~/.config/hypr/hyprland.lua, then reload Hyprland",
             );
             Some(format!(
                 "Manual step{} remaining: {}.",
@@ -1503,9 +1510,9 @@ impl MainWindow {
                             .text_color(theme::text_dim())
                             .whitespace_normal()
                             .child(if local {
-                                "A short guided first run: disclosure, dictation engine, fcitx5 addon, Right Alt keybinding, diagnostics and autostart. You can skip and come back from History or Settings."
+                                "A short guided first run: disclosure, dictation engine, fcitx5 addon, dictation shortcut, diagnostics and autostart. You can skip and come back from History or Settings."
                             } else {
-                                "A short guided first run: disclosure, key, fcitx5 addon, Right Alt keybinding, diagnostics and autostart. You can skip and come back from History or Settings."
+                                "A short guided first run: disclosure, key, fcitx5 addon, dictation shortcut, diagnostics and autostart. You can skip and come back from History or Settings."
                             }),
                     ),
             )
@@ -1850,7 +1857,7 @@ impl MainWindow {
         }
         content = content.child(addon_card);
 
-        // 4. Right Alt keybinding snippet.
+        // 4. Dictation shortcut snippet (default Right Alt).
         let default_path = self
             .host
             .read(cx)
@@ -1890,13 +1897,13 @@ impl MainWindow {
             cx,
             |this, cx| this.onboarding_generate_snippet(cx),
         );
-        let mut snippet_card = card("onboarding-keybinding", "Right Alt keybinding")
+        let mut snippet_card = card("onboarding-keybinding", "Dictation shortcut snippet")
             .child(
                 div()
                     .whitespace_normal()
                     .text_size(px(theme::font_meta()))
                     .text_color(theme::text_dim())
-                    .child("Warp Scribe generates the standalone native Hyprland Lua snippet with the installed CLI path; it never edits ~/.config/hypr and never uses Hyprland IPC. The snippet unbinds the stock ALT + Alt_R pair and selects the right binding at load for US (Alt_R), AltGr (ISO_Level3_Shift) and mixed leading layouts."),
+                    .child("Warp Scribe generates the standalone native Hyprland Lua snippet for the shortcut selected in Settings → General → Dictation shortcut (default Right Alt), with the installed CLI path; it never edits ~/.config/hypr and never uses Hyprland IPC. The default Right Alt path unbinds the stock ALT + Alt_R pair and selects the right binding at load for US (Alt_R), AltGr (ISO_Level3_Shift) and mixed leading layouts. Any other shortcut is a consuming hold bind."),
             )
             .child(
                 div()
@@ -1941,7 +1948,7 @@ impl MainWindow {
                     .whitespace_normal()
                     .text_size(px(theme::font_meta()))
                     .text_color(theme::text_dim())
-                    .child("Then hold Right Alt in a text field and speak; release to commit. If you use altgr-intl or a mixed layout, verify the AltGr binding still accepts text."),
+                    .child("Then hold the selected shortcut (default Right Alt) in a text field and speak; release to commit. After changing the shortcut, regenerate the snippet and reload Hyprland. If you use altgr-intl or a mixed layout with Right Alt, verify the AltGr binding still accepts text."),
             );
         if let Some(path) = &snippet_path {
             snippet_card = snippet_card.child(
@@ -2209,7 +2216,7 @@ impl MainWindow {
                             .text_size(px(theme::font_body()))
                             .text_color(theme::text_dim())
                             .child(if local {
-                                "A short guided first run for Windows: privacy and cost, dictation engine, microphone and capture readiness, Right Alt dictation, diagnostics and startup. You can skip and come back from Settings."
+                                "A short guided first run for Windows: privacy and cost, dictation engine, microphone and capture readiness, dictation shortcut, diagnostics and startup. You can skip and come back from Settings."
                             } else {
                                 WINDOWS_INTRO
                             }),
@@ -2468,62 +2475,65 @@ impl MainWindow {
         capture_card = capture_card.child(div().flex().flex_row().child(platform_refresh));
         content = content.child(capture_card);
 
-        // 4. Built-in Right Alt trigger, guarded Unicode insertion and focus /
+        // 4. Built-in dictation trigger (default Right Alt), guarded Unicode insertion and focus /
         // clipboard limits.
-        let right_alt_card = card("onboarding-right-alt", "Right Alt and text insertion")
-            .child(
-                div()
-                    .text_size(px(theme::font_meta()))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme::text())
-                    .child("Hold physical Right Alt to dictate"),
-            )
-            .child(message_line(
-                "onboarding-right-alt-guidance".into(),
-                WINDOWS_RIGHT_ALT_HELP.to_string(),
-                theme::text_dim(),
-            ))
-            .child(
-                div()
-                    .text_size(px(theme::font_meta()))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme::text())
-                    .child("AltGr and layout chords"),
-            )
-            .child(message_line(
-                "onboarding-altgr-guidance".into(),
-                WINDOWS_ALTGR_HELP.to_string(),
-                theme::text_dim(),
-            ))
-            .child(
-                div()
-                    .text_size(px(theme::font_meta()))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme::text())
-                    .child("Final text and overlay previews"),
-            )
-            .child(message_line(
-                "onboarding-insertion-guidance".into(),
-                WINDOWS_INSERTION_HELP.to_string(),
-                theme::text_dim(),
-            ))
-            .child(message_line(
-                "onboarding-preedit-guidance".into(),
-                WINDOWS_PREEDIT_HELP.to_string(),
-                theme::text_dim(),
-            ))
-            .child(
-                div()
-                    .text_size(px(theme::font_meta()))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme::text())
-                    .child("Focus, elevation and clipboard fallback"),
-            )
-            .child(message_line(
-                "onboarding-focus-guidance".into(),
-                WINDOWS_FOCUS_HELP.to_string(),
-                theme::text_dim(),
-            ));
+        let right_alt_card = card(
+            "onboarding-right-alt",
+            "Dictation shortcut and text insertion",
+        )
+        .child(
+            div()
+                .text_size(px(theme::font_meta()))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::text())
+                .child("Hold the selected shortcut to dictate (default: physical Right Alt)"),
+        )
+        .child(message_line(
+            "onboarding-right-alt-guidance".into(),
+            WINDOWS_RIGHT_ALT_HELP.to_string(),
+            theme::text_dim(),
+        ))
+        .child(
+            div()
+                .text_size(px(theme::font_meta()))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::text())
+                .child("AltGr and layout chords"),
+        )
+        .child(message_line(
+            "onboarding-altgr-guidance".into(),
+            WINDOWS_ALTGR_HELP.to_string(),
+            theme::text_dim(),
+        ))
+        .child(
+            div()
+                .text_size(px(theme::font_meta()))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::text())
+                .child("Final text and overlay previews"),
+        )
+        .child(message_line(
+            "onboarding-insertion-guidance".into(),
+            WINDOWS_INSERTION_HELP.to_string(),
+            theme::text_dim(),
+        ))
+        .child(message_line(
+            "onboarding-preedit-guidance".into(),
+            WINDOWS_PREEDIT_HELP.to_string(),
+            theme::text_dim(),
+        ))
+        .child(
+            div()
+                .text_size(px(theme::font_meta()))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::text())
+                .child("Focus, elevation and clipboard fallback"),
+        )
+        .child(message_line(
+            "onboarding-focus-guidance".into(),
+            WINDOWS_FOCUS_HELP.to_string(),
+            theme::text_dim(),
+        ));
         content = content.child(right_alt_card);
 
         // 5. Diagnostics.
