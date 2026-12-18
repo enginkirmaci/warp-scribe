@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Instant;
 
 use async_channel::{Receiver, Sender, TryRecvError, bounded, unbounded};
 
@@ -120,8 +121,10 @@ impl WhisperProvider {
     }
 
     fn load_engine(&self) -> Result<Box<dyn LocalEngine>, String> {
-        let path = verify_model(&self.models_dir, &self.pin)
-            .map_err(|reason| model_not_ready_sentence(&reason))?;
+        let path = verify_model(&self.models_dir, &self.pin).map_err(|reason| {
+            tracing::warn!("local Whisper model is not ready: {reason}");
+            model_not_ready_sentence(&reason)
+        })?;
         (self.loader)(&path, self.threads)
     }
 }
@@ -225,11 +228,18 @@ impl Worker {
     fn run_final(&mut self, job: FinalJob) -> Result<(), ()> {
         let (prompt, language, threads) = self.prompt_and_language();
         let audio = samples_to_f32(&job.audio);
+        let audio_seconds = job.audio.len() as f64 / 16_000.0;
         let mut request = TranscribeRequest::new(language, FINAL_BEAM, threads);
         request.prompt = prompt;
+        let started = Instant::now();
         let result = self.engine.transcribe(&audio, &request);
         match result {
             Ok(text) => {
+                tracing::info!(
+                    "local Whisper final: {:.2}s audio in {:.2}s (beam {FINAL_BEAM}, {threads} threads)",
+                    audio_seconds,
+                    started.elapsed().as_secs_f64()
+                );
                 let text = text.trim().to_string();
                 if !text.is_empty() {
                     let words = context_words(&text, CONTEXT_WORDS);
@@ -248,6 +258,11 @@ impl Worker {
                 Ok(())
             }
             Err(message) => {
+                tracing::warn!(
+                    "local Whisper final failed: {:.2}s audio after {:.2}s: {message}",
+                    audio_seconds,
+                    started.elapsed().as_secs_f64()
+                );
                 let _ = self
                     .output
                     .send_blocking(WorkerEvent::Failed(ProviderError::Local(message)));
@@ -262,14 +277,30 @@ impl Worker {
         }
         let (prompt, language, threads) = self.prompt_and_language();
         let audio = samples_to_f32(&job.audio);
+        let audio_seconds = job.audio.len() as f64 / 16_000.0;
         let mut request = TranscribeRequest::new(language, PREVIEW_BEAM, threads);
         request.prompt = prompt;
         // A preview failure never fails the take; it only means the overlay
         // keeps the previous hypothesis until the next preview or final.
-        if let Ok(text) = self.engine.transcribe(&audio, &request) {
-            let text = text.trim().to_string();
-            if !text.is_empty() {
-                let _ = self.output.send_blocking(WorkerEvent::Partial(text));
+        let started = Instant::now();
+        match self.engine.transcribe(&audio, &request) {
+            Ok(text) => {
+                tracing::debug!(
+                    "local Whisper preview: {:.2}s audio in {:.2}s (beam {PREVIEW_BEAM}, {threads} threads)",
+                    audio_seconds,
+                    started.elapsed().as_secs_f64()
+                );
+                let text = text.trim().to_string();
+                if !text.is_empty() {
+                    let _ = self.output.send_blocking(WorkerEvent::Partial(text));
+                }
+            }
+            Err(message) => {
+                tracing::warn!(
+                    "local Whisper preview failed: {:.2}s audio after {:.2}s: {message}",
+                    audio_seconds,
+                    started.elapsed().as_secs_f64()
+                );
             }
         }
     }
@@ -315,9 +346,12 @@ impl WhisperLiveSession {
             output: output_tx,
             stop: Arc::clone(&stop),
         };
-        let _ = thread::Builder::new()
+        if let Err(error) = thread::Builder::new()
             .name("warp-scribe-whisper".to_string())
-            .spawn(move || worker.run());
+            .spawn(move || worker.run())
+        {
+            tracing::error!("could not spawn the local Whisper worker thread: {error}");
+        }
         Self {
             gate: LiveGate::new(),
             finals_tx,

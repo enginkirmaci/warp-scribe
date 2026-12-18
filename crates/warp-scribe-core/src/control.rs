@@ -738,6 +738,23 @@ async fn core_thread_main<S: SessionControl>(
     controller.run(listener_task, command_rx, shutdown_rx).await;
 }
 
+/// Flatten control characters in an error sentence for a log line so one
+/// failure cannot forge a second line. Only the error's own display text is
+/// used: no key, transcript, prompt or audio content is added here.
+fn loggable_error(error: &impl std::fmt::Display) -> String {
+    error
+        .to_string()
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect()
+}
+
 struct Controller<S: SessionControl> {
     env: Env,
     paths: Paths,
@@ -772,7 +789,7 @@ impl<S: SessionControl> Controller<S> {
         media_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         media_tick.tick().await;
         loop {
-            let recording = self.session.phase() == Phase::Recording;
+            let pumping = matches!(self.session.phase(), Phase::Recording | Phase::Finalising);
             enum Event {
                 Command(Option<DoorCommand>),
                 Pump(Result<Pump, SessionError>),
@@ -783,7 +800,7 @@ impl<S: SessionControl> Controller<S> {
                 biased;
                 _ = shutdown_rx.changed() => Event::Shutdown,
                 incoming = command_rx.recv() => Event::Command(incoming),
-                result = self.session.pump(), if recording => Event::Pump(result),
+                result = self.session.pump(), if pumping => Event::Pump(result),
                 _ = media_tick.tick(), if self.media.is_some() => Event::MediaTick,
             };
             match event {
@@ -814,31 +831,66 @@ impl<S: SessionControl> Controller<S> {
                     }
                 }
                 Event::Pump(Ok(Pump::Finished)) => {
-                    // Natural clean source end: the session already stopped,
-                    // deleted/kept its WAV and entered Idle.
+                    // A finalisation completed: commit/history/spool are done
+                    // and the session entered Idle (a failure arrives as
+                    // Event::Pump(Err) instead).
                     self.finish_take_feedback().await;
                     let _ = self.refresh_status();
+                }
+                Event::Pump(Ok(Pump::Finishing)) => {
+                    // The provider drain completed. Finish the commit/injector/
+                    // history/spool sequence outside the select loop so an
+                    // incoming command cannot cancel it midway; the window is
+                    // short (no provider wait remains).
+                    loop {
+                        match self.session.pump().await {
+                            Ok(Pump::Finished) => {
+                                self.finish_take_feedback().await;
+                                let _ = self.refresh_status();
+                                break;
+                            }
+                            Ok(Pump::Finishing | Pump::Continue) => continue,
+                            Ok(Pump::SourceEnded) => break,
+                            Err(error) => {
+                                tracing::warn!("dictation stopped: {}", loggable_error(&error));
+                                self.on_failure_feedback(&error.to_string()).await;
+                                break;
+                            }
+                        }
+                    }
+                }
+                Event::Pump(Ok(Pump::SourceEnded)) => {
+                    // The source ended on its own (max session or a closed
+                    // microphone). End capture outside the select loop so the
+                    // stop cue and source close cannot be cancelled by an
+                    // incoming command.
+                    match self.session.stop_capture().await {
+                        Ok(()) => {
+                            self.schedule_media_release();
+                            self.refresh_media_summaries().await;
+                            let _ = self.refresh_status();
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                "dictation could not finish: {}",
+                                loggable_error(&error)
+                            );
+                            self.schedule_media_release();
+                            self.prune_recordings();
+                            self.refresh_media_summaries().await;
+                            let status = self.refresh_status();
+                            self.maybe_notify_failure(&error.to_string(), &status);
+                        }
+                    }
                 }
                 Event::Pump(Ok(Pump::Continue)) => {
                     let _ = self.refresh_status();
                 }
                 Event::Pump(Err(error)) => {
                     // Provider/OS error sentences are untrusted text for logging
-                    // purposes: flatten control characters so one failure cannot forge a
-                    // second log line. The UI/toast paths apply their own bounded
+                    // purposes; the UI/toast paths apply their own bounded
                     // sanitization; no key or transcript is added here.
-                    let safe_error: String = error
-                        .to_string()
-                        .chars()
-                        .map(|character| {
-                            if character.is_control() {
-                                ' '
-                            } else {
-                                character
-                            }
-                        })
-                        .collect();
-                    tracing::warn!("dictation stopped: {safe_error}");
+                    tracing::warn!("dictation stopped: {}", loggable_error(&error));
                     self.on_failure_feedback(&error.to_string()).await;
                 }
                 Event::MediaTick => {
@@ -1085,6 +1137,9 @@ impl<S: SessionControl> Controller<S> {
             Ok(()) => door::Response::ok(self.refresh_status()),
             Err(error) => {
                 let benign = matches!(error, SessionError::Busy | SessionError::NotStarted);
+                if !benign {
+                    tracing::warn!("dictation could not start: {}", loggable_error(&error));
+                }
                 if starting && !benign {
                     self.schedule_media_release();
                     self.prune_recordings();
@@ -1108,17 +1163,22 @@ impl<S: SessionControl> Controller<S> {
             phase,
             Phase::Connecting | Phase::Recording | Phase::Finalising
         );
-        match self.session.stop().await {
-            Ok(_) => {
+        match self.session.stop_capture().await {
+            Ok(()) => {
                 if active {
                     self.schedule_media_release();
-                    self.prune_recordings();
-                    self.last_notified_failure = None;
                     self.refresh_media_summaries().await;
+                    // A background finalisation still owns the spool and
+                    // outcome; prune/reset when its completion event arrives.
+                    if self.session.phase() != Phase::Finalising {
+                        self.prune_recordings();
+                        self.last_notified_failure = None;
+                    }
                 }
                 door::Response::ok(self.refresh_status())
             }
             Err(error) => {
+                tracing::warn!("dictation could not finish: {}", loggable_error(&error));
                 if active {
                     self.schedule_media_release();
                     self.prune_recordings();
@@ -1146,7 +1206,9 @@ impl<S: SessionControl> Controller<S> {
         self.prune_recordings();
         let status = self.refresh_status();
         if result.action == RetryAction::Failed {
-            return door::Response::error(result.error.clone().unwrap_or_else(|| result.line()));
+            let message = result.error.clone().unwrap_or_else(|| result.line());
+            tracing::warn!("retry-last failed: {}", loggable_error(&message));
+            return door::Response::error(message);
         }
         door::Response::ok(status).with_note(result.line())
     }

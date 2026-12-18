@@ -108,10 +108,25 @@ the provenance rules that are easy to break.
   context words; no audio overlap. Previews update only the overlay/active
   segment and never enter the transcript; finals are `Committed` in order.
   `stop_and_drain` flushes the remaining buffer only when >= 0.5 s and the
-  speech gate passed. Silence/short audio is discarded. `language = auto` lets
+  speech gate passed. The session's stop-drain bound is 120 s for the local
+  engine (the cloud path keeps `DRAIN_TIMEOUT + DRAIN_GRACE`), because CPU
+  inference of the tail segment plus any queued preview/final normally takes
+  several seconds; exceeding it still fails the take and keeps its WAV.
+  Silence/short audio is discarded. `language = auto` lets
   Whisper detect; a fixed 2-3 letter code pins it. Do not claim streaming,
   audio overlap, a model ladder, an automatic download or a separate local-only
   mode.
+- Stopping ends capture promptly and finalises in the background. The phase
+  stays `Finalising` (overlay `Transcribing…`) while the provider drain runs;
+  the session emits its 2 s heartbeat during finalisation so the overlay
+  watchdog does not hide the card on a long local final. `Start`/`Toggle`
+  during `Finalising` are refused as `Busy` (the controller stays responsive,
+  so a second shortcut press never queues a new take) and `Stop` is idempotent.
+  Paused media is released 2 s after capture actually ends, independent of
+  transcription, on normal stop, natural source end and failure paths. The
+  finish steps (tail commit, injector stop, history, spool settle) run outside
+  the controller select loop so a command cannot cancel them; `Session::stop`
+  remains the blocking wrapper used by direct callers and quit.
 - The local route needs no API key and sends no dictation audio over the
   network; its only network action is the user-initiated pinned model download
   from Hugging Face. `transcribe --file` (both modes), `retry-last`,

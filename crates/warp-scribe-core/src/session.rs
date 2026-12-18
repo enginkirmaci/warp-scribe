@@ -30,7 +30,7 @@ use crate::provider::{
     ProviderError, ScribeProvider, TranscriptEvent, TranscriptionProvider,
 };
 use crate::recovery::{Delivery, RetryAction, RetryBackend, RetryOptions, RetryResult};
-use crate::settings::Settings;
+use crate::settings::{Engine, Settings};
 use crate::spool::{Spool, SpoolError, TakeOutcome, settle_path};
 use crate::tones::{Cue, TonePlayer};
 
@@ -48,6 +48,20 @@ pub const CONTEXT_CHARS: usize = crate::provider::RECONNECT_CONTEXT_CHARS;
 /// The extra second the session allows on top of the provider's own bounded
 /// drain before it declares the drain timed out and keeps the WAV for retry.
 pub const DRAIN_GRACE: Duration = Duration::from_secs(1);
+/// The local Whisper engine runs CPU inference on one worker: the final
+/// segment of a take (plus any preview or queued final ahead of it) normally
+/// takes several seconds, so the cloud-tuned drain bound would time out every
+/// local take. Leave generous room for the stop flush to finish; a timeout
+/// still fails the take and keeps its WAV for retry.
+pub const LOCAL_DRAIN_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The session's stop-drain bound for the selected engine.
+fn drain_timeout_for(settings: &Settings) -> Duration {
+    match settings.engine {
+        Engine::Whisper => LOCAL_DRAIN_TIMEOUT,
+        Engine::ElevenLabs => crate::provider::DRAIN_TIMEOUT + DRAIN_GRACE,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
@@ -94,6 +108,13 @@ pub struct Snapshot {
 pub enum Pump {
     Continue,
     Finished,
+    /// The provider drain completed and stored the tail; the next pump call
+    /// performs the finish steps (commit, injector stop, history, spool).
+    Finishing,
+    /// The capture source ended on its own (for example the max-session
+    /// limit). The controller ends capture outside its select loop so the
+    /// stop cue and source close cannot be cancelled by an incoming command.
+    SourceEnded,
 }
 
 #[derive(Debug, Error)]
@@ -114,6 +135,8 @@ pub enum SessionError {
     Closed,
     #[error("the realtime drain did not finish within {0:?}")]
     DrainTimeout(Duration),
+    #[error("the finalisation task failed: {0}")]
+    Finalisation(String),
 }
 
 #[derive(Debug, Clone)]
@@ -140,7 +163,7 @@ impl SessionConfig {
             reconnect_context: settings.reconnect_context,
             recordings_dir: paths.recordings_dir.clone(),
             heartbeat: Duration::from_secs(2),
-            drain_timeout: crate::provider::DRAIN_TIMEOUT + DRAIN_GRACE,
+            drain_timeout: drain_timeout_for(settings),
             cue_player: Some(TonePlayer::new(
                 paths,
                 settings.tones,
@@ -154,7 +177,7 @@ impl SessionConfig {
     pub fn apply_settings(&mut self, settings: &Settings) {
         self.model = settings.display_model();
         self.reconnect_context = settings.reconnect_context;
-        self.drain_timeout = crate::provider::DRAIN_TIMEOUT + DRAIN_GRACE;
+        self.drain_timeout = drain_timeout_for(settings);
         if let Some(player) = &mut self.cue_player {
             player.set_enabled(settings.tones);
         }
@@ -236,10 +259,16 @@ impl SourceFactory for WasapiFactory {
 }
 
 #[allow(async_fn_in_trait)]
-pub trait Transcriber {
+pub trait Transcriber: Send + 'static {
     async fn send_audio(&mut self, samples: &[i16]) -> Result<(), ProviderError>;
     async fn next_event(&mut self) -> Result<Option<TranscriptEvent>, ProviderError>;
-    async fn stop_and_drain(&mut self) -> Result<Vec<String>, ProviderError>;
+    /// Boxed so the drain can run in its own task while the controller keeps
+    /// answering commands (and so a slow local final never blocks `stop`).
+    fn stop_and_drain<'a>(
+        &'a mut self,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Vec<String>, ProviderError>> + Send + 'a>,
+    >;
     /// Replace the keyterm list of a live session, without reconnecting.
     async fn update_keyterms(&mut self, keyterms: &[String]) -> Result<(), ProviderError>;
     async fn close(&mut self);
@@ -254,8 +283,12 @@ impl Transcriber for Box<dyn LiveSession> {
         LiveSession::next_event(self.as_mut()).await
     }
 
-    async fn stop_and_drain(&mut self) -> Result<Vec<String>, ProviderError> {
-        LiveSession::stop_and_drain(self.as_mut()).await
+    fn stop_and_drain<'a>(
+        &'a mut self,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Vec<String>, ProviderError>> + Send + 'a>,
+    > {
+        LiveSession::stop_and_drain(self.as_mut())
     }
 
     async fn update_keyterms(&mut self, keyterms: &[String]) -> Result<(), ProviderError> {
@@ -513,6 +546,11 @@ pub trait SessionEffects {
 pub trait SessionControl {
     async fn start(&mut self, verb: DictationVerb) -> Result<(), SessionError>;
     async fn pump(&mut self) -> Result<Pump, SessionError>;
+    /// End capture and return while the take finalises in the background.
+    /// Fakes without a background task fall back to the synchronous `stop`.
+    async fn stop_capture(&mut self) -> Result<(), SessionError> {
+        self.stop().await.map(|_| ())
+    }
     async fn stop(&mut self) -> Result<Snapshot, SessionError>;
     async fn update_keyterms(&mut self, keyterms: &[String]) -> Result<(), SessionError>;
     async fn cancel(&mut self);
@@ -550,6 +588,7 @@ impl<F, C, I, E> SessionControl for Session<F, C, I, E>
 where
     F: SourceFactory,
     C: Connector,
+    C::Client: Send + 'static,
     I: SessionInjector,
     E: SessionEffects,
 {
@@ -563,6 +602,10 @@ where
 
     async fn stop(&mut self) -> Result<Snapshot, SessionError> {
         Session::stop(self).await
+    }
+
+    async fn stop_capture(&mut self) -> Result<(), SessionError> {
+        Session::stop_capture(self).await
     }
 
     async fn update_keyterms(&mut self, keyterms: &[String]) -> Result<(), SessionError> {
@@ -661,6 +704,12 @@ where
     source: Option<F::Source>,
     client: Option<C::Client>,
     spool: Option<Spool>,
+    /// The provider drain runs in its own task so commands can be answered
+    /// while a slow (local Whisper) final is draining. The task owns only the
+    /// live session; the finish steps stay in `pump_finalising`.
+    finalisation: Option<tokio::task::JoinHandle<Result<Vec<String>, SessionError>>>,
+    /// Drained tail text handed from the drain task to the finish stage.
+    finish_tail: Option<Vec<String>>,
     last_heartbeat: tokio::time::Instant,
     /// The uncommitted tail the server had shown; context for a reconnect.
     last_partial: Option<String>,
@@ -671,6 +720,7 @@ impl<F, C, I, E> Session<F, C, I, E>
 where
     F: SourceFactory,
     C: Connector,
+    C::Client: Send + 'static,
     I: SessionInjector,
     E: SessionEffects,
 {
@@ -691,10 +741,20 @@ where
             source: None,
             client: None,
             spool: None,
+            finalisation: None,
+            finish_tail: None,
             last_heartbeat: tokio::time::Instant::now(),
             last_partial: None,
             reconnects: 0,
         }
+    }
+
+    fn injector_mut(&mut self) -> &mut I {
+        &mut self.injector
+    }
+
+    fn effects_mut(&mut self) -> &mut E {
+        &mut self.effects
     }
 
     pub fn status(&self) -> Snapshot {
@@ -810,17 +870,17 @@ where
         self.set_phase(Phase::Connecting);
         self.started = Some(Instant::now());
         let snapshot = self.status();
-        self.effects.panel(&snapshot).await;
+        self.effects_mut().panel(&snapshot).await;
 
-        self.injector.start(verb).await?;
+        self.injector_mut().start(verb).await?;
 
         // Stop the media before capture begins, not after: a pause that lands
         // during the first chunks becomes a garbled first word.
-        self.effects.before_recording().await;
+        self.effects_mut().before_recording().await;
         let mut spool = Spool::create(&self.config.recordings_dir)?;
         self.spool_path = Some(spool.path().to_path_buf());
         let mut source = self.factory.open()?;
-        self.effects.listening().await;
+        self.effects_mut().listening().await;
         // Old start-cue point: the source is open and listening has begun,
         // before the provider connect (which may take a while).
         self.play_cue(Cue::Start).await;
@@ -874,7 +934,7 @@ where
         self.client = Some(client);
         self.set_phase(Phase::Recording);
         let snapshot = self.status();
-        self.effects.panel(&snapshot).await;
+        self.effects_mut().panel(&snapshot).await;
         self.last_heartbeat = tokio::time::Instant::now();
         Ok(())
     }
@@ -892,9 +952,14 @@ where
     }
 
     async fn pump_inner(&mut self) -> Result<Pump, SessionError> {
-        if self.phase != Phase::Recording {
-            return Ok(Pump::Finished);
+        match self.phase {
+            Phase::Recording => self.pump_recording().await,
+            Phase::Finalising => self.pump_finalising().await,
+            Phase::Idle | Phase::Error | Phase::Connecting => Ok(Pump::Finished),
         }
+    }
+
+    async fn pump_recording(&mut self) -> Result<Pump, SessionError> {
         enum Step {
             Source(Result<Option<Vec<i16>>, AudioError>),
             Event(Result<Option<TranscriptEvent>, ProviderError>),
@@ -920,16 +985,14 @@ where
                     .ok_or(SessionError::NotStarted)?
                     .send_audio(&chunk)
                     .await?;
-                self.effects.level(&chunk).await;
+                self.effects_mut().level(&chunk).await;
                 Ok(Pump::Continue)
             }
             Step::Source(Ok(None)) => {
-                // A clean source end stops like a key release, but a stop or
-                // drain failure must surface as an error (the outer `pump`
-                // records the failure once and keeps the WAV), not as a quiet
-                // `Finished` while the phase is Error.
-                self.stop_inner().await?;
-                Ok(Pump::Finished)
+                // The source ended without a stop command. The controller
+                // ends capture outside its select loop so the stop cue and
+                // source close cannot be cancelled by an incoming command.
+                Ok(Pump::SourceEnded)
             }
             Step::Source(Err(error)) => Err(SessionError::Audio(error)),
             Step::Event(Ok(Some(TranscriptEvent::Partial(text)))) => {
@@ -938,16 +1001,16 @@ where
                     return Ok(Pump::Continue);
                 }
                 self.last_partial = Some(text.clone());
-                self.effects.partial(&text).await;
-                self.injector.partial(&text).await?;
+                self.effects_mut().partial(&text).await;
+                self.injector_mut().partial(&text).await?;
                 Ok(Pump::Continue)
             }
             Step::Event(Ok(Some(TranscriptEvent::Committed(text)))) => {
                 self.last_partial = None;
-                self.injector.commit(&text).await?;
+                self.injector_mut().commit(&text).await?;
                 self.append_transcript(&text);
                 let snapshot = self.status();
-                self.effects.panel(&snapshot).await;
+                self.effects_mut().panel(&snapshot).await;
                 Ok(Pump::Continue)
             }
             Step::Event(Ok(Some(TranscriptEvent::SessionStarted { .. }))) => Ok(Pump::Continue),
@@ -961,54 +1024,46 @@ where
             }
             Step::Event(Err(error)) => Err(SessionError::Provider(error)),
             Step::Heartbeat => {
-                self.effects.heartbeat().await;
+                self.effects_mut().heartbeat().await;
                 self.last_heartbeat = tokio::time::Instant::now();
                 Ok(Pump::Continue)
             }
         }
     }
 
-    pub async fn stop(&mut self) -> Result<Snapshot, SessionError> {
-        match self.stop_inner().await {
-            Ok(()) => Ok(self.status()),
-            Err(error) => {
-                self.fail(&error).await;
-                Err(error)
-            }
-        }
-    }
-
-    async fn stop_inner(&mut self) -> Result<(), SessionError> {
-        if matches!(self.phase, Phase::Idle | Phase::Finalising | Phase::Error) {
-            return Ok(());
-        }
-        if self.phase == Phase::Connecting {
-            return Err(SessionError::NotStarted);
-        }
-        self.set_phase(Phase::Finalising);
-        let snapshot = self.status();
-        self.effects.panel(&snapshot).await;
-        self.effects.transcribing().await;
-        // Old stop-cue point: entering Finalising, before the drain (also for
-        // a natural source end, which calls stop_inner).
-        self.play_cue(Cue::Stop).await;
-
-        if let Some(source) = self.source.as_mut() {
-            source.stop().await;
-        }
-        self.source = None;
-
-        let drain_timeout = self.config.drain_timeout;
-        let tail = match self.client.as_mut() {
-            Some(client) => {
-                match tokio::time::timeout(drain_timeout, client.stop_and_drain()).await {
-                    Ok(result) => result?,
-                    Err(_) => return Err(SessionError::DrainTimeout(drain_timeout)),
+    async fn pump_finalising(&mut self) -> Result<Pump, SessionError> {
+        if let Some(handle) = self.finalisation.as_mut() {
+            let heartbeat = self.config.heartbeat.max(Duration::from_millis(1));
+            let joined = loop {
+                // The controller's select may drop this future between
+                // iterations (media ticks, refused commands); use the
+                // persisted timestamp so the overlay heartbeat is not reset
+                // by every wakeup.
+                let now = tokio::time::Instant::now();
+                if now >= self.last_heartbeat + heartbeat {
+                    self.effects.heartbeat().await;
+                    self.last_heartbeat = tokio::time::Instant::now();
                 }
-            }
-            None => Vec::new(),
+                let wait = (self.last_heartbeat + heartbeat)
+                    .saturating_duration_since(tokio::time::Instant::now());
+                tokio::select! {
+                    result = &mut *handle => break result,
+                    _ = tokio::time::sleep(wait) => {}
+                }
+            };
+            self.finalisation = None;
+            let drained = joined.map_err(|error| SessionError::Finalisation(error.to_string()))?;
+            self.finish_tail = Some(drained?);
+            // The remaining finish steps (commit, injector stop, history and
+            // spool settle) run on the next pump call, which the controller
+            // runs outside its select loop so a command cannot cancel them.
+            return Ok(Pump::Finishing);
+        }
+        let Some(tail) = self.finish_tail.take() else {
+            return Err(SessionError::Finalisation(
+                "the take has no running finalisation".to_string(),
+            ));
         };
-        self.client = None;
         for text in tail {
             self.injector.commit(&text).await?;
             self.append_transcript(&text);
@@ -1031,7 +1086,6 @@ where
         } else {
             self.effects.no_speech().await;
         }
-
         // Successful and empty takes delete their WAV; the old keep_audio
         // setting is gone and no sidecar is written for a successful take. A
         // failed take (see `fail`) keeps the spool for retry-last.
@@ -1049,8 +1103,80 @@ where
         self.set_phase(Phase::Idle);
         self.started = None;
         let snapshot = self.status();
-        self.effects.panel(&snapshot).await;
+        self.effects_mut().panel(&snapshot).await;
+        Ok(Pump::Finished)
+    }
+
+    /// End capture and start background finalisation. Returns as soon as the
+    /// source is closed and the finalisation task is running; the phase is
+    /// already `Finalising`, so the controller can publish it and refuse new
+    /// starts while the task drains, commits and records history.
+    pub async fn stop_capture(&mut self) -> Result<(), SessionError> {
+        match self.phase {
+            Phase::Idle | Phase::Error | Phase::Finalising => Ok(()),
+            Phase::Connecting => {
+                let error = SessionError::NotStarted;
+                self.fail(&error).await;
+                Err(error)
+            }
+            Phase::Recording => {
+                if let Err(error) = self.begin_finalisation().await {
+                    self.fail(&error).await;
+                    return Err(error);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    async fn begin_finalisation(&mut self) -> Result<(), SessionError> {
+        if self.phase == Phase::Finalising {
+            return Ok(());
+        }
+        if self.phase != Phase::Recording {
+            return Err(SessionError::NotStarted);
+        }
+        self.set_phase(Phase::Finalising);
+        self.last_heartbeat = tokio::time::Instant::now();
+        let snapshot = self.status();
+        self.effects_mut().panel(&snapshot).await;
+        self.effects_mut().transcribing().await;
+        // Stop-cue point: entering Finalising, before the source closes and
+        // the drain/flush begins, exactly like the synchronous path.
+        self.play_cue(Cue::Stop).await;
+
+        if let Some(source) = self.source.as_mut() {
+            source.stop().await;
+        }
+        self.source = None;
+
+        let drain_timeout = self.config.drain_timeout;
+        self.finish_tail = None;
+        if let Some(mut client) = self.client.take() {
+            self.finalisation = Some(tokio::spawn(async move {
+                match tokio::time::timeout(drain_timeout, client.stop_and_drain()).await {
+                    Ok(result) => result.map_err(SessionError::Provider),
+                    Err(_) => Err(SessionError::DrainTimeout(drain_timeout)),
+                }
+            }));
+        } else {
+            // A stop during an interrupted reconnect has no live client left;
+            // there is no drain, only the local finish steps.
+            self.finish_tail = Some(Vec::new());
+        }
         Ok(())
+    }
+
+    /// Blocking compatibility stop for direct callers and the quit path: end
+    /// capture, then wait until the background finalisation has delivered its
+    /// result. Controller commands use [`Session::stop_capture`] so new input
+    /// can be refused while the phase is `Finalising`.
+    pub async fn stop(&mut self) -> Result<Snapshot, SessionError> {
+        self.stop_capture().await?;
+        while self.phase == Phase::Finalising {
+            self.pump().await?;
+        }
+        Ok(self.status())
     }
 
     pub async fn cancel(&mut self) {
@@ -1058,6 +1184,13 @@ where
         // A failed take (Error) or an aborted connecting take (Idle with a
         // spool path) keeps its finalised WAV for retry-last: cancelling after
         // the failure must not delete that recovery copy.
+        // Let an in-flight finalisation finish first: its drain task still
+        // holds the live client and the spool is its responsibility.
+        while self.phase == Phase::Finalising {
+            if self.pump().await.is_err() {
+                break;
+            }
+        }
         let discard_audio = matches!(
             self.phase,
             Phase::Connecting | Phase::Recording | Phase::Finalising
@@ -1240,17 +1373,7 @@ where
     }
 
     fn append_transcript(&mut self, text: &str) {
-        let text = text.trim();
-        if text.is_empty() {
-            return;
-        }
-        match &mut self.last_transcript {
-            Some(existing) => {
-                existing.push(' ');
-                existing.push_str(text);
-            }
-            None => self.last_transcript = Some(text.to_string()),
-        }
+        append_transcript_text(&mut self.last_transcript, text);
     }
 
     fn reset_for_start(&mut self) {
@@ -1268,5 +1391,19 @@ where
     fn set_phase(&mut self, phase: Phase) {
         self.phase = phase;
         self.phase_started = Instant::now();
+    }
+}
+
+fn append_transcript_text(last_transcript: &mut Option<String>, text: &str) {
+    let text = text.trim();
+    if text.is_empty() {
+        return;
+    }
+    match last_transcript {
+        Some(existing) => {
+            existing.push(' ');
+            existing.push_str(text);
+        }
+        None => *last_transcript = Some(text.to_string()),
     }
 }

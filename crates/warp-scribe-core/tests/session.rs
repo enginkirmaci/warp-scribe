@@ -29,7 +29,7 @@ use warp_scribe_core::session::{
     Connector, Phase, Pump, PwRecordFactory, RealtimeConnector, Session, SessionConfig,
     SessionEffects, SessionError, SessionInjector, Snapshot, SourceFactory, Transcriber,
 };
-use warp_scribe_core::settings::{ClipboardMode, InjectMode, Settings};
+use warp_scribe_core::settings::{ClipboardMode, Engine, InjectMode, Settings};
 use warp_scribe_core::spool::Spool;
 use warp_scribe_core::tones::{PlayFuture, Playback as CuePlayback, TonePlayer};
 
@@ -101,14 +101,20 @@ impl Transcriber for FakeClient {
         }
     }
 
-    async fn stop_and_drain(&mut self) -> Result<Vec<String>, ProviderError> {
-        if let Some(started) = &self.drain_started {
-            let _ = started.send(());
-        }
-        if self.drain_hang {
-            std::future::pending::<()>().await;
-        }
-        Ok(std::mem::take(&mut self.drained))
+    fn stop_and_drain<'a>(
+        &'a mut self,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Vec<String>, ProviderError>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            if let Some(started) = &self.drain_started {
+                let _ = started.send(());
+            }
+            if self.drain_hang {
+                std::future::pending::<()>().await;
+            }
+            Ok(std::mem::take(&mut self.drained))
+        })
     }
 
     async fn update_keyterms(&mut self, keyterms: &[String]) -> Result<(), ProviderError> {
@@ -948,6 +954,104 @@ async fn start_while_finalizing_is_busy_without_aborting_the_take() {
 }
 
 #[tokio::test]
+async fn stop_capture_returns_while_the_drain_task_finishes_later() {
+    let harness = harness(Options::default());
+    started(&harness);
+    send_event(
+        &harness.events,
+        TranscriptEvent::Committed("metin".to_string()),
+    );
+    let mut session = harness.session;
+    session.start(DictationVerb::Toggle).await.unwrap();
+    session.pump().await.unwrap();
+
+    session.stop_capture().await.unwrap();
+    assert_eq!(session.phase(), Phase::Finalising);
+    assert_eq!(session.status().last_transcript.as_deref(), Some("metin"));
+
+    assert_eq!(session.pump().await.unwrap(), Pump::Finishing);
+    assert_eq!(session.phase(), Phase::Finalising);
+    assert_eq!(session.pump().await.unwrap(), Pump::Finished);
+    assert_eq!(session.phase(), Phase::Idle);
+    assert_eq!(session.status().last_transcript.as_deref(), Some("metin"));
+    assert!(harness.effects.calls().contains(&"done".to_string()));
+}
+
+#[tokio::test]
+async fn a_finalising_take_heartbeats_while_the_drain_waits() {
+    let harness = harness(Options {
+        drain_hang: true,
+        heartbeat: Duration::from_millis(20),
+        ..Options::default()
+    });
+    started(&harness);
+    let mut drain_started = harness.drain_started.unwrap();
+    let mut session = harness.session;
+    session.start(DictationVerb::Toggle).await.unwrap();
+
+    tokio::time::timeout(Duration::from_millis(100), session.stop_capture())
+        .await
+        .expect("stop_capture must not wait for the drain")
+        .unwrap();
+    assert_eq!(session.phase(), Phase::Finalising);
+    drain_started.recv().await;
+
+    {
+        let pump = session.pump();
+        tokio::pin!(pump);
+        tokio::select! {
+            result = &mut pump => panic!("the hanging drain should not finish: {result:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(90)) => {}
+        }
+    }
+    assert!(
+        harness
+            .effects
+            .calls()
+            .iter()
+            .any(|call| call == "heartbeat"),
+        "the overlay needs heartbeats while a local final is running"
+    );
+    assert_eq!(session.phase(), Phase::Finalising);
+    let error = session.start(DictationVerb::Toggle).await.unwrap_err();
+    assert!(matches!(error, SessionError::Busy), "{error:?}");
+}
+
+#[tokio::test]
+async fn finalising_heartbeats_survive_repeated_pump_cancellation() {
+    let harness = harness(Options {
+        drain_hang: true,
+        heartbeat: Duration::from_millis(40),
+        ..Options::default()
+    });
+    started(&harness);
+    let mut drain_started = harness.drain_started.unwrap();
+    let mut session = harness.session;
+    session.start(DictationVerb::Toggle).await.unwrap();
+    session.stop_capture().await.unwrap();
+    drain_started.recv().await;
+
+    // The controller drops the pump future on every media tick or command.
+    // Six 10 ms wakeups must not reset the 40 ms heartbeat deadline.
+    for _ in 0..6 {
+        let pump = session.pump();
+        tokio::pin!(pump);
+        tokio::select! {
+            result = &mut pump => panic!("the hanging drain should not finish: {result:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+        }
+    }
+    assert!(
+        harness
+            .effects
+            .calls()
+            .iter()
+            .any(|call| call == "heartbeat"),
+        "a cancelled/recreated pump must not postpone the finalising heartbeat forever"
+    );
+}
+
+#[tokio::test]
 async fn a_hanging_drain_is_bounded_and_keeps_the_spool() {
     let harness = harness(Options {
         drain_hang: true,
@@ -1005,7 +1109,8 @@ async fn a_source_end_with_a_failed_drain_reports_error_and_keeps_the_spool() {
     let spool = session.status().spool.unwrap();
     harness.chunks.send(Ok(None)).unwrap();
 
-    let error = session.pump().await.unwrap_err();
+    assert_eq!(session.pump().await.unwrap(), Pump::SourceEnded);
+    let error = session.stop().await.unwrap_err();
     assert!(
         matches!(error, SessionError::DrainTimeout(_)),
         "a failed drain at source end must not be reported as Finished: {error:?}"
@@ -1137,6 +1242,34 @@ async fn session_config_and_factories_come_from_settings() {
     assert!(config.reconnect_context);
     assert_eq!(config.recordings_dir, recordings_before);
     assert_eq!(config.heartbeat, Duration::from_secs(2));
+    assert_eq!(
+        config.drain_timeout,
+        warp_scribe_core::provider::DRAIN_TIMEOUT + warp_scribe_core::session::DRAIN_GRACE
+    );
+
+    // The local Whisper engine's CPU inference needs a longer stop drain than
+    // the cloud path, and an idle engine change swaps the bound both ways.
+    let local = Settings {
+        engine: Engine::Whisper,
+        ..settings.clone()
+    };
+    let local_config = SessionConfig::from_settings(&local, &paths);
+    assert_eq!(local_config.model, "whisper-medium");
+    assert_eq!(
+        local_config.drain_timeout,
+        warp_scribe_core::session::LOCAL_DRAIN_TIMEOUT
+    );
+    assert!(
+        local_config.drain_timeout
+            > warp_scribe_core::provider::DRAIN_TIMEOUT + warp_scribe_core::session::DRAIN_GRACE,
+        "local Whisper must not use the cloud-tuned stop drain"
+    );
+    config.apply_settings(&local);
+    assert_eq!(
+        config.drain_timeout,
+        warp_scribe_core::session::LOCAL_DRAIN_TIMEOUT
+    );
+    config.apply_settings(&settings);
     assert_eq!(
         config.drain_timeout,
         warp_scribe_core::provider::DRAIN_TIMEOUT + warp_scribe_core::session::DRAIN_GRACE
@@ -1596,13 +1729,16 @@ async fn natural_source_end_plays_stop_once_and_connect_failure_plays_error() {
     session.start(DictationVerb::Toggle).await.unwrap();
     assert_eq!(cues.recv().await.unwrap(), "start.wav");
     chunks.send(Ok(None)).unwrap();
-    assert_eq!(session.pump().await.unwrap(), Pump::Finished);
+    assert_eq!(session.pump().await.unwrap(), Pump::SourceEnded);
+    session.stop_capture().await.unwrap();
     assert_eq!(
         cues.recv().await.unwrap(),
         "stop.wav",
         "natural source end enters Finalising and plays the stop cue"
     );
-    assert_eq!(session.pump().await.unwrap(), Pump::Finished);
+    while session.phase() == Phase::Finalising {
+        session.pump().await.unwrap();
+    }
     assert!(cues.try_recv().is_err(), "the stop cue must not repeat");
 
     let harness2 = harness(Options {
@@ -1824,7 +1960,11 @@ async fn a_source_that_ends_cleanly_stops_and_reports_no_speech() {
     let spool = session.status().spool.unwrap();
     harness.chunks.send(Ok(None)).unwrap();
 
-    assert_eq!(session.pump().await.unwrap(), Pump::Finished);
+    assert_eq!(session.pump().await.unwrap(), Pump::SourceEnded);
+    session.stop_capture().await.unwrap();
+    while session.phase() == Phase::Finalising {
+        session.pump().await.unwrap();
+    }
     assert_eq!(session.phase(), Phase::Idle);
     assert!(!spool.exists());
     assert!(harness.effects.calls().contains(&"no_speech".to_string()));
@@ -2060,7 +2200,8 @@ mod scripted_process {
         let pid = wait_for_pid(&pid_file).await;
         tokio::time::sleep(Duration::from_millis(80)).await;
 
-        assert_eq!(harness.session.pump().await.unwrap(), Pump::Finished);
+        assert_eq!(harness.session.pump().await.unwrap(), Pump::SourceEnded);
+        harness.session.stop().await.unwrap();
         assert_eq!(harness.session.phase(), Phase::Idle);
         assert!(harness.session.status().last_error.is_none());
         assert!(harness.session.status().spool.is_none());

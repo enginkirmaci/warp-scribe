@@ -54,3 +54,28 @@ transcript text or API key is committed.
   `--test doctor` — settings shape/validation and the local doctor checks.
 - Headless settings/onboarding probes cover the UI cards and Finish rules
   with fake `PanelServices`; they never download or load the real model.
+
+## Follow-up: live stop drain (2026-12-18)
+
+An owner-reported local take failed at stop with no detail in the log. The
+session used the cloud-tuned `DRAIN_TIMEOUT + DRAIN_GRACE` (4 s) for every
+engine, but one Whisper Medium final segment on this host takes longer than
+that in release: batch runs took about 4.3 s (12 s audio) and 5.2 s (25 s
+audio), and `transcribe --mode realtime` of 3 s audio took about 8.4 s
+including pacing. The live worker had already recorded fine; the stop flush
+timed out, `cmd_stop` returned the error without logging it, and the WAV
+stayed in the recordings spool.
+
+Manual real-model check (scratch HOME, symlinked pinned model, a temporary
+`Session` harness with a scripted voiced source; removed after the run, no
+audio or transcript kept):
+
+- with the old 4 s session drain bound, `Session::stop` failed with
+  `DrainTimeout(4s)` after the full 4 s;
+- with `SessionConfig::from_settings` for `engine = whisper` (120 s local
+  drain bound), the same take drained in 4.8 s and produced non-empty text.
+
+The fix is engine-aware in `session.rs` (`LOCAL_DRAIN_TIMEOUT`); the cloud
+path keeps the 4 s bound. The controller now logs start/stop/retry failures,
+and the local engine logs model verification/load failures, inference
+failures and final-segment timings (no transcript, key or prompt).

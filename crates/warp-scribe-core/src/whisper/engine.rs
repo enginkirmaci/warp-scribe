@@ -10,7 +10,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::UNIX_EPOCH;
+use std::time::{Instant, UNIX_EPOCH};
 
 use whisper_rs::{
     FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState,
@@ -74,8 +74,11 @@ fn load_context(path: &Path) -> Result<WhisperContext, String> {
     install_logging_hooks();
     let mut parameters = WhisperContextParameters::new();
     parameters.use_gpu(false);
-    WhisperContext::new_with_params(path, parameters)
-        .map_err(|error| format!("cannot load the Whisper Medium model: {error}"))
+    WhisperContext::new_with_params(path, parameters).map_err(|error| {
+        let message = format!("cannot load the Whisper Medium model: {error}");
+        tracing::warn!("local Whisper model load failed: {message}");
+        message
+    })
 }
 
 fn model_stamp(path: &Path) -> Option<(u64, u128)> {
@@ -136,7 +139,13 @@ impl ModelCache {
             if reuse {
                 Arc::clone(&guard.as_ref().expect("cache entry exists").3)
             } else {
+                tracing::info!("loading the local Whisper Medium model");
+                let started = Instant::now();
                 let context = Arc::new(load_context(path)?);
+                tracing::info!(
+                    "loaded the local Whisper Medium model in {:.2}s",
+                    started.elapsed().as_secs_f64()
+                );
                 *guard = Some((path.to_path_buf(), stamp.0, stamp.1, Arc::clone(&context)));
                 context
             }
@@ -199,13 +208,18 @@ impl LocalEngine for WhisperEngine {
         // Cancel/close only detaches the worker; a running inference finishes
         // and the thread exits, so correctness never depends on aborting it.
         self.state.full(params, audio).map_err(|error| {
-            format!("the local Whisper engine could not transcribe the audio: {error}")
+            let message =
+                format!("the local Whisper engine could not transcribe the audio: {error}");
+            tracing::warn!("local Whisper inference failed: {message}");
+            message
         })?;
 
         let mut text = String::new();
         for segment in self.state.as_iter() {
             let piece = segment.to_str_lossy().map_err(|error| {
-                format!("the local Whisper engine returned invalid text: {error}")
+                let message = format!("the local Whisper engine returned invalid text: {error}");
+                tracing::warn!("local Whisper output could not be read: {message}");
+                message
             })?;
             let piece = piece.trim();
             if piece.is_empty() {

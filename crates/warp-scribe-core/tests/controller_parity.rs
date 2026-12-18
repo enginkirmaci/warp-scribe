@@ -48,6 +48,10 @@ struct Shared {
     retry_calls: Arc<AtomicUsize>,
     retry_remove: Arc<Mutex<Option<PathBuf>>>,
     applied: Arc<Mutex<Vec<Settings>>>,
+    /// Scripted async stop: `stop_capture` enters Finalising and `pump` waits
+    /// for this gate before finishing the take.
+    async_stop: Arc<AtomicBool>,
+    finish_gate: Arc<tokio::sync::Semaphore>,
 }
 
 impl Shared {
@@ -74,6 +78,8 @@ impl Shared {
             retry_calls: Arc::new(AtomicUsize::new(0)),
             retry_remove: Arc::new(Mutex::new(None)),
             applied: Arc::new(Mutex::new(Vec::new())),
+            async_stop: Arc::new(AtomicBool::new(false)),
+            finish_gate: Arc::new(tokio::sync::Semaphore::new(0)),
         }
     }
 
@@ -103,6 +109,9 @@ struct FakeSession {
 
 impl SessionControl for FakeSession {
     async fn start(&mut self, verb: DictationVerb) -> Result<(), SessionError> {
+        if *self.shared.phase.lock().unwrap() == Phase::Finalising {
+            return Err(SessionError::Busy);
+        }
         self.shared
             .calls
             .lock()
@@ -122,6 +131,15 @@ impl SessionControl for FakeSession {
     }
 
     async fn pump(&mut self) -> Result<Pump, SessionError> {
+        if *self.shared.phase.lock().unwrap() == Phase::Finalising {
+            let gate = self.shared.finish_gate.clone();
+            let _ = gate.acquire().await;
+            *self.shared.phase.lock().unwrap() = Phase::Idle;
+            let mut snapshot = self.shared.snapshot.lock().unwrap();
+            snapshot.phase = Phase::Idle;
+            snapshot.spool = None;
+            return Ok(Pump::Finished);
+        }
         if *self.shared.phase.lock().unwrap() != Phase::Recording {
             return Ok(Pump::Finished);
         }
@@ -155,6 +173,24 @@ impl SessionControl for FakeSession {
             .unwrap_or(StopOutcome::Committed);
         *self.shared.last_outcome.lock().unwrap() = Some(outcome);
         Ok(snapshot.clone())
+    }
+
+    async fn stop_capture(&mut self) -> Result<(), SessionError> {
+        if !self.shared.async_stop.load(Ordering::SeqCst) {
+            return self.stop().await.map(|_| ());
+        }
+        self.shared
+            .calls
+            .lock()
+            .unwrap()
+            .push("stop_capture".to_string());
+        let phase = *self.shared.phase.lock().unwrap();
+        if matches!(phase, Phase::Idle | Phase::Error | Phase::Finalising) {
+            return Ok(());
+        }
+        *self.shared.phase.lock().unwrap() = Phase::Finalising;
+        self.shared.snapshot.lock().unwrap().phase = Phase::Finalising;
+        Ok(())
     }
 
     async fn update_keyterms(&mut self, keyterms: &[String]) -> Result<(), SessionError> {
@@ -777,6 +813,54 @@ fn media_engages_before_capture_holds_status_and_releases_after_the_delay() {
             .iter()
             .any(|call| call == &format!("play:{BUS}"))
     );
+}
+
+#[test]
+fn a_finalising_take_releases_media_and_refuses_a_second_start() {
+    let running = start_fixture(|config, _, _| config);
+    running.state.async_stop.store(true, Ordering::SeqCst);
+    let client = client(&running);
+    assert!(client.start().unwrap().ok);
+    assert_eq!(running.media.state().playback, Playback::Paused);
+
+    let stopped = client.stop().unwrap();
+    assert!(stopped.ok, "{stopped:?}");
+    assert_eq!(
+        stopped.status.as_ref().unwrap().phase,
+        "finalising",
+        "stop returns as soon as capture ends, before transcription finishes"
+    );
+    wait_for_event(
+        &running.host,
+        |event| matches!(event, HostEvent::Status(status) if status.phase == "finalising"),
+    );
+
+    // Media returns after the configured delay while finalisation is still
+    // blocked on the finish gate.
+    wait_until("media release while finalising", || {
+        running.media.state().playback == Playback::Playing
+    });
+    assert_eq!(running.handle.snapshot().phase, "finalising");
+
+    // Right Alt again while the first take is finalising must not start a
+    // second recording.
+    let second = client.start().unwrap();
+    assert!(
+        !second.ok,
+        "a finalising take must refuse a new start: {second:?}"
+    );
+    assert_eq!(running.handle.snapshot().phase, "finalising");
+    let stop_again = client.stop().unwrap();
+    assert!(stop_again.ok);
+    assert_eq!(running.handle.snapshot().phase, "finalising");
+
+    // Let the finish steps complete; the phase becomes Idle and no queued
+    // second take starts.
+    running.state.finish_gate.add_permits(1);
+    wait_until("finalisation completes", || {
+        running.handle.snapshot().phase == "idle"
+    });
+    assert_eq!(running.media.state().playback, Playback::Playing);
 }
 
 #[test]
