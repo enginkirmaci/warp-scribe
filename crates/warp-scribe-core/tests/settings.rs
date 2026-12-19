@@ -8,7 +8,10 @@ use std::path::Path;
 
 use warp_scribe_core::key::{self, ApiKey, KeySource, load as load_key};
 use warp_scribe_core::paths::{Env, Paths};
-use warp_scribe_core::settings::{self, Changes, InjectMode, Settings, SettingsError, WindowBox};
+use warp_scribe_core::settings::{
+    self, BatchNumbersFormat, Changes, DictationMode, InjectMode, Settings, SettingsError,
+    WindowBox,
+};
 
 fn temp_home() -> (tempfile::TempDir, Paths) {
     let dir = tempfile::tempdir().unwrap();
@@ -77,6 +80,10 @@ fn defaults_match_the_old_configuration() {
     assert!(!settings.reduce_motion);
     assert_eq!(settings.shortcut, "right-alt");
     assert_eq!(settings.window_box, None);
+    assert_eq!(settings.dictation_mode, DictationMode::Live);
+    assert!(settings.batch_no_verbatim);
+    assert_eq!(settings.batch_numbers_format, BatchNumbersFormat::Digits);
+    assert!(!settings.batch_tag_audio_events);
     assert!(warnings.is_empty(), "{warnings:?}");
 }
 
@@ -846,4 +853,56 @@ fn validators_match_the_documented_limits() {
     assert!(settings::validate_retention_days(3651).is_err());
     assert!(settings::validate_retention_entries(100_000).is_ok());
     assert!(settings::validate_retention_entries(0).is_err());
+}
+
+#[test]
+fn batch_mode_settings_validate_and_round_trip() {
+    let (_dir, paths) = temp_home();
+    let updated = settings::apply_changes(
+        &paths.settings_file,
+        &changes(&[
+            ("dictation_mode", "batch"),
+            ("batch_no_verbatim", "false"),
+            ("batch_numbers_format", "words"),
+            ("batch_tag_audio_events", "true"),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(updated.dictation_mode, DictationMode::Batch);
+    assert!(!updated.batch_no_verbatim);
+    assert_eq!(updated.batch_numbers_format, BatchNumbersFormat::Words);
+    assert!(updated.batch_tag_audio_events);
+    let (reloaded, warnings) = Settings::load(&paths.settings_file).unwrap();
+    assert_eq!(reloaded, updated);
+    assert!(warnings.is_empty(), "{warnings:?}");
+
+    for (key, raw) in [
+        ("dictation_mode", "stream"),
+        ("batch_numbers_format", "roman"),
+        ("batch_no_verbatim", "maybe"),
+        ("batch_tag_audio_events", "maybe"),
+    ] {
+        let error =
+            settings::apply_changes(&paths.settings_file, &changes(&[(key, raw)])).unwrap_err();
+        assert!(
+            matches!(error, SettingsError::Invalid(_)),
+            "{key}={raw}: {error}"
+        );
+    }
+
+    let defaults = Settings::default();
+    assert_eq!(defaults.dictation_mode, DictationMode::Live);
+    assert!(
+        defaults.batch_no_verbatim,
+        "filler removal is on by default"
+    );
+    assert_eq!(
+        defaults.batch_numbers_format,
+        BatchNumbersFormat::Digits,
+        "digit numbers are on by default"
+    );
+    assert!(
+        !defaults.batch_tag_audio_events,
+        "audio-event tags stay off by default"
+    );
 }

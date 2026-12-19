@@ -16,15 +16,16 @@ use panel_support::{
 use warp_scribe::host::MainSection;
 use warp_scribe::panel::ModelStatusView;
 use warp_scribe::ui::settings::{
-    CLIPBOARD_NOTE, CLOUD_MISSING_KEY_HINT, ENGINE_ROW_DESC, FALLBACK_TO_LOCAL_DESC,
-    MODEL_CARD_DESC, PASTE_SETTLE_DESC, PROVIDER_NOTE, WHISPER_KEYTERMS_DESC,
+    BATCH_INJECT_NOTE, CLIPBOARD_NOTE, CLOUD_BATCH_NOTE, CLOUD_MISSING_KEY_HINT,
+    DICTATION_MODE_DESC, ENGINE_ROW_DESC, FALLBACK_TO_LOCAL_DESC, MODEL_CARD_DESC,
+    PASTE_SETTLE_DESC, PROVIDER_NOTE, WHISPER_BATCH_NOTE, WHISPER_KEYTERMS_DESC,
     WHISPER_LANGUAGE_DESC, validate_setting,
 };
 use warp_scribe_core::doctor::{Check, Report};
 use warp_scribe_core::onboarding;
 use warp_scribe_core::provider::KeyCheck;
 use warp_scribe_core::session::Phase;
-use warp_scribe_core::settings::{Engine, Settings};
+use warp_scribe_core::settings::{BatchNumbersFormat, DictationMode, Engine, Settings};
 
 const FAKE_GOOD_KEY: &str = "probe_fake_good_key_12345";
 const FAKE_BAD_KEY: &str = "probe_fake_bad_key_99999";
@@ -1227,6 +1228,44 @@ fn settings_injection_pane_fields_inert_note_validation_and_mid_take_refusal(
     assert!(view.debug_bounds("settings-refusal").is_some());
 }
 
+#[gpui_kit::gpui::test]
+fn settings_batch_injection_adapts_inject_row_and_hides_live_only_rows(
+    cx: &mut gpui::TestAppContext,
+) {
+    let batch = Settings {
+        dictation_mode: DictationMode::Batch,
+        ..Settings::default()
+    };
+    let (probe, _home, _environment) = background_settings_probe(cx, batch);
+    let main = open_panel_window(cx, &probe, 1200., 1600.);
+    let view = visual(main, cx);
+    redraw(view);
+
+    click(view, "settings-section-injection");
+    assert!(view.debug_bounds("settings-row-inject").is_some());
+    assert!(view.debug_bounds("settings-batch-inject-note").is_some());
+    assert!(view.debug_bounds("settings-row-live_preedit").is_none());
+    assert!(view.debug_bounds("settings-row-hold_live").is_none());
+    assert!(
+        view.debug_bounds("settings-row-commit_timeout_ms")
+            .is_some()
+    );
+    assert!(view.debug_bounds("settings-row-clipboard").is_some());
+    assert!(view.debug_bounds("settings-row-paste_settle_ms").is_some());
+
+    // The inject picker stays editable and writes the normal key.
+    click(view, "settings-inject-live");
+    assert_eq!(
+        probe
+            .core
+            .settings_changes()
+            .last()
+            .and_then(|changes| changes.get("inject"))
+            .map(String::as_str),
+        Some("live")
+    );
+}
+
 #[test]
 fn settings_segmented_rows_do_not_leak_keys_each_render() {
     let settings = include_str!("../src/ui/settings.rs");
@@ -1294,6 +1333,30 @@ fn settings_dictation_copy_describes_both_engines_honestly() {
     assert!(card.contains("q8_0"));
     assert!(card.contains("no model is bundled"));
     assert!(card.contains("only when you click"));
+
+    let mode = DICTATION_MODE_DESC.to_ascii_lowercase();
+    assert!(mode.contains("live"));
+    assert!(mode.contains("batch"));
+    assert!(mode.contains("once after stop"));
+    assert!(mode.contains("no live preview"));
+    assert!(mode.contains("batch options"));
+
+    let cloud_batch = CLOUD_BATCH_NOTE.to_ascii_lowercase();
+    assert!(cloud_batch.contains("scribe_v3"));
+    assert!(cloud_batch.contains("scribe_v2"));
+    assert!(cloud_batch.contains("falling back"));
+    assert!(cloud_batch.contains("on by default"));
+    assert!(cloud_batch.contains("filler words"));
+
+    let local_batch = WHISPER_BATCH_NOTE.to_ascii_lowercase();
+    assert!(local_batch.contains("whole recording once"));
+    assert!(local_batch.contains("final beam"));
+    assert!(local_batch.contains("scribe-only"));
+    assert!(local_batch.contains("do not apply"));
+
+    let inject_batch = BATCH_INJECT_NOTE.to_ascii_lowercase();
+    assert!(inject_batch.contains("live mode only"));
+    assert!(inject_batch.contains("once at stop"));
 
     let source = include_str!("../src/ui/settings.rs");
     assert!(
@@ -1454,6 +1517,229 @@ fn settings_engine_and_fallback_validation() {
         .expect_err("fallback_to_local only accepts booleans");
     assert!(invalid.contains("true"));
     assert!(invalid.contains("false"));
+}
+
+#[test]
+fn settings_batch_validation() {
+    assert_eq!(
+        validate_setting("dictation_mode", "batch"),
+        Ok("batch".to_string())
+    );
+    assert_eq!(
+        validate_setting("dictation_mode", " live "),
+        Ok("live".to_string())
+    );
+    let invalid = validate_setting("dictation_mode", "stream")
+        .expect_err("dictation_mode only accepts live or batch");
+    assert!(invalid.contains("live"));
+    assert!(invalid.contains("batch"));
+    assert!(invalid.contains("stream"));
+
+    assert_eq!(
+        validate_setting("batch_numbers_format", "words"),
+        Ok("words".to_string())
+    );
+    assert_eq!(
+        validate_setting("batch_numbers_format", " digits "),
+        Ok("digits".to_string())
+    );
+    let invalid = validate_setting("batch_numbers_format", "roman")
+        .expect_err("batch_numbers_format only accepts digits or words");
+    assert!(invalid.contains("digits"));
+    assert!(invalid.contains("words"));
+    assert!(invalid.contains("roman"));
+
+    for key in ["batch_no_verbatim", "batch_tag_audio_events"] {
+        assert_eq!(validate_setting(key, "true"), Ok("true".to_string()));
+        assert_eq!(validate_setting(key, " FALSE "), Ok("false".to_string()));
+        let invalid = validate_setting(key, "yes").expect_err("only booleans are accepted");
+        assert!(invalid.contains("true"));
+        assert!(invalid.contains("false"));
+    }
+}
+
+#[gpui_kit::gpui::test]
+fn settings_dictation_batch_mode_switches_rows_and_writes_batch_options(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (probe, _home, _environment) = background_settings_probe(cx, Settings::default());
+    let main = open_panel_window(cx, &probe, 1200., 2600.);
+    let view = visual(main, cx);
+
+    click(view, "settings-section-dictation");
+    assert!(view.debug_bounds("settings-row-dictation_mode").is_some());
+    assert!(
+        view.debug_bounds("settings-dictation_mode-segmented")
+            .is_some()
+    );
+    assert!(view.debug_bounds("settings-dictation_mode-live").is_some());
+    assert!(view.debug_bounds("settings-dictation_mode-batch").is_some());
+    assert!(view.debug_bounds("settings-batch-note").is_none());
+    assert!(
+        view.debug_bounds("settings-row-batch_no_verbatim")
+            .is_none()
+    );
+
+    // Batch is written through the normal settings apply path.
+    click(view, "settings-dictation_mode-batch");
+    assert_eq!(
+        probe
+            .core
+            .settings_changes()
+            .last()
+            .and_then(|changes| changes.get("dictation_mode"))
+            .map(String::as_str),
+        Some("batch")
+    );
+    let batch = Settings {
+        dictation_mode: DictationMode::Batch,
+        ..Settings::default()
+    };
+    probe.core.accept_settings(&batch);
+    pump(cx, Some(view));
+    redraw(view);
+
+    assert!(view.debug_bounds("settings-batch-note").is_some());
+    for selector in [
+        "settings-row-language",
+        "settings-row-batch_no_verbatim",
+        "settings-row-batch_numbers_format",
+        "settings-batch_numbers_format-segmented",
+        "settings-batch_numbers_format-digits",
+        "settings-batch_numbers_format-words",
+        "settings-row-batch_tag_audio_events",
+        "settings-row-keyterms",
+        "settings-row-fallback_to_local",
+        "settings-row-max_session_secs",
+    ] {
+        assert!(
+            view.debug_bounds(selector).is_some(),
+            "{selector} should show for cloud batch mode"
+        );
+    }
+    for selector in [
+        "settings-row-model",
+        "settings-row-commit",
+        "settings-row-vad_silence_threshold_secs",
+        "settings-row-secondary_languages",
+        "settings-row-filter_background_audio",
+        "settings-row-multilang_mode",
+        "settings-row-keepalive_interval_ms",
+        "settings-row-reconnect_context",
+    ] {
+        assert!(
+            view.debug_bounds(selector).is_none(),
+            "{selector} must hide in cloud batch mode"
+        );
+    }
+    assert!(view.debug_bounds("settings-batch-local-note").is_none());
+
+    // The batch options use their own switch labels and write the four new keys.
+    click(view, "switch-Remove filler words");
+    assert_eq!(
+        probe
+            .core
+            .settings_changes()
+            .last()
+            .and_then(|changes| changes.get("batch_no_verbatim"))
+            .map(String::as_str),
+        Some("false"),
+        "Remove filler words starts on by default"
+    );
+    click(view, "settings-batch_numbers_format-words");
+    assert_eq!(
+        probe
+            .core
+            .settings_changes()
+            .last()
+            .and_then(|changes| changes.get("batch_numbers_format"))
+            .map(String::as_str),
+        Some("words")
+    );
+    click(view, "switch-Tag audio events");
+    assert_eq!(
+        probe
+            .core
+            .settings_changes()
+            .last()
+            .and_then(|changes| changes.get("batch_tag_audio_events"))
+            .map(String::as_str),
+        Some("true"),
+        "Tag audio events starts off by default"
+    );
+
+    // Switching back to Live restores the live-only rows and hides batch options.
+    click(view, "settings-dictation_mode-live");
+    assert_eq!(
+        probe
+            .core
+            .settings_changes()
+            .last()
+            .and_then(|changes| changes.get("dictation_mode"))
+            .map(String::as_str),
+        Some("live")
+    );
+    probe.core.accept_settings(&Settings::default());
+    pump(cx, Some(view));
+    redraw(view);
+    assert!(view.debug_bounds("settings-batch-note").is_none());
+    assert!(
+        view.debug_bounds("settings-row-batch_no_verbatim")
+            .is_none()
+    );
+    assert!(view.debug_bounds("settings-row-model").is_some());
+    assert!(view.debug_bounds("settings-row-commit").is_some());
+}
+
+#[gpui_kit::gpui::test]
+fn settings_local_batch_shows_its_note_and_hides_scribe_batch_options(
+    cx: &mut gpui::TestAppContext,
+) {
+    let services = FakeServices::default();
+    services.set_model_status(fake_model_missing());
+    let local_batch = Settings {
+        engine: Engine::Whisper,
+        dictation_mode: DictationMode::Batch,
+        batch_numbers_format: BatchNumbersFormat::Words,
+        ..Settings::default()
+    };
+    let (probe, _home, _environment) = background_settings_probe_with(cx, local_batch, services);
+    let main = open_panel_window(cx, &probe, 1200., 2400.);
+    let view = visual(main, cx);
+    let root = root_entity(view, main);
+
+    click(view, "settings-section-dictation");
+    pump_until(cx, view, |view| {
+        view.read(|cx| root.read(cx).settings_model_card_state().0.is_some())
+    });
+    redraw(view);
+
+    assert!(view.debug_bounds("settings-batch-local-note").is_some());
+    assert!(view.debug_bounds("settings-batch-note").is_none());
+    for selector in [
+        "settings-model-card",
+        "settings-row-language",
+        "settings-row-keyterms",
+        "settings-row-max_session_secs",
+    ] {
+        assert!(
+            view.debug_bounds(selector).is_some(),
+            "{selector} should show for local batch mode"
+        );
+    }
+    for selector in [
+        "settings-row-batch_no_verbatim",
+        "settings-row-batch_numbers_format",
+        "settings-row-batch_tag_audio_events",
+        "settings-row-fallback_to_local",
+        "settings-row-model",
+        "settings-row-commit",
+    ] {
+        assert!(
+            view.debug_bounds(selector).is_none(),
+            "{selector} must hide for local batch mode"
+        );
+    }
 }
 
 #[gpui_kit::gpui::test]

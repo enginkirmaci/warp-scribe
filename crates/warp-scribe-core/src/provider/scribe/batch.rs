@@ -88,7 +88,14 @@ async fn post_batch(
     let mut form = Form::new()
         .part("file", file)
         .text("model_id", model.to_string())
-        .text("tag_audio_events", "false");
+        .text(
+            "tag_audio_events",
+            if options.tag_audio_events {
+                "true"
+            } else {
+                "false"
+            },
+        );
     if let Some(language) = &options.language {
         form = form.text("language_code", language.to_string());
     }

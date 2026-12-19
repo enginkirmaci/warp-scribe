@@ -13,8 +13,10 @@ Warp Scribe ships two binaries from the same package:
 > surfaces are all part of the release; T39 and T40 are recorded. See
 > [Status and coverage](parity.md). The local Whisper Medium engine
 > (`engine = "whisper"`, retry fallback, `whisper-medium` model string and the
-> doctor local checks) is implemented in the current checkout; it is not part
-> of the published v0.1.42 assets.
+> doctor local checks) and the selectable Live/Batch dictation mode
+> (`dictation_mode`, the Scribe batch options and their model strings) are
+> implemented in the current checkout; they are not part of the published
+> v0.1.42 assets.
 
 ## Conventions
 
@@ -102,7 +104,7 @@ Unknown commands/flags exit 2.
 | `media resume` | `[--json]` (ignored) | no | Give held players back and retire the ticket; works with the app stopped. |
 | `transcribe --file <wav>` | `[--mode batch\|realtime] [--json] [--events] [--pace realtime\|none]` | no | Transcribe a 16 kHz mono 16-bit WAV with the selected engine (default realtime): Scribe cloud or local Whisper Medium. |
 | `settings` / `settings get` | `[--json]` | yes | Read the full settings snapshot through the running app (path + values + key presence; never the key). |
-| `settings set <key> <value> ...` | `[--json]` | yes | Validate, write atomically and apply settings live through the running app (29 keys, including `engine`, `fallback_to_local` and `shortcut`). |
+| `settings set <key> <value> ...` | `[--json]` | yes | Validate, write atomically and apply settings live through the running app (33 keys, including `engine`, `fallback_to_local`, `dictation_mode`, the batch keys and `shortcut`). |
 | `retry-last` | none | yes | Ask the running app to transcribe and deliver the newest failed recording once, using the app's engine and retry-fallback logic. |
 
 `start`, `stop`, `toggle` and `quit` accept no arguments (an extra argument is
@@ -134,7 +136,7 @@ spool: ...
 |---|---|
 | `phase` | `idle`, `connecting`, `recording`, `finalising` or `error`. |
 | `elapsed_ms`, `phase_elapsed_ms` | Milliseconds since the take started / since the current phase began. |
-| `model` | Model for the current/next take. `whisper-medium` when the local engine is selected; otherwise the configured Scribe model. |
+| `model` | Model for the current/next take. `whisper-medium` when the local engine is selected (live or batch); otherwise the configured live Scribe `model`, or `scribe_v3` in cloud batch mode. |
 | `last_error` | Last state/error sentence, if any; never a transcript or key. |
 | `last_transcript` | Last completed transcript (intentional status field). |
 | `spool` | Path of the take's WAV while recording or a failed take kept for retry; absent otherwise. |
@@ -398,7 +400,11 @@ printing warnings to stderr.
   original WAV to Scribe batch and realtime streams 100 ms PCM16 chunks; for
   the local engine, batch transcribes the whole WAV once with the final beam
   and realtime runs the live silence/preview gate over the WAV (previews are
-  `partial:` events, finals are `committed:`).
+  `partial:` events, finals are `committed:`). Batch requests use the current
+  batch options from settings (`language`, `keyterms`, `batch_no_verbatim`,
+  `batch_numbers_format` and `batch_tag_audio_events`) and the Scribe
+  `scribe_v3` → `scribe_v2` model fallback; the local engine ignores the
+  three Scribe batch options.
 - `--pace realtime|none` (default `realtime`): realtime pacing or send as fast
   as possible (realtime mode).
 - `--events`: prints `partial:`/`committed:`/`error:` event lines as they
@@ -416,34 +422,45 @@ App-required (the running app must own the door; never launches it). `settings`
 and `settings get` show the full snapshot; `settings set` sends validated
 key/value changes through the door. Missing app prints `Warp Scribe is not
 running` (exit 1); invalid subcommand/odd or empty key/value pairs/extra
-arguments exit 2.
+arguments exit 2. `settings --help` lists the 33 keys, including the four
+dictation-mode/batch keys and `shortcut`.
 
-- Snapshot JSON (`--json`) is one compact object with the flattened 29 settings
-  fields (`window_box` included) plus `path` and `key_present`; the key value is
-  never present. Human output lists `config: <path>`, `engine`, `fallback_to_local`,
-  every field (lists as
+- Snapshot JSON (`--json`) is one compact object with the flattened schema
+  fields (the 33 editable keys plus `window_box`) plus `path` and
+  `key_present`; the key value is never present. Human output lists
+  `config: <path>`, `engine`, `fallback_to_local`, `dictation_mode`, the three
+  batch keys and `shortcut` in addition to every other field (lists as
   comma-separated or `none`, `window_box` as `x=… y=… w=… h=…` or `none`), and
   `key: present|missing`. `--json` may appear anywhere in the arguments.
-- `settings set <key> <value> [<key> <value> ...]`: keys are the 29 editable
+- `settings set <key> <value> [<key> <value> ...]`: keys are the 33 editable
   fields listed in [Configuration](configuration.md#keys) (`engine`,
-  `fallback_to_local`, `model`, `language`,
+  `fallback_to_local`, `dictation_mode`, `batch_no_verbatim`,
+  `batch_numbers_format`, `batch_tag_audio_events`, `model`, `language`,
   `commit`, `vad_silence_threshold_secs`, `keyterms`,
   `filter_background_audio`, `multilang_mode`, `secondary_languages`,
   `keepalive_interval_ms`, `reconnect_context`, `inject`, `live_preedit`,
   `hold_live`, `commit_timeout_ms`, `clipboard`, `paste_settle_ms`,
   `show_popup`, `tones`, `pause_media`, `max_session_secs`, `history`,
   `history_retention_days`, `history_retention_entries`, `start_at_login`,
-  `close_to_tray`, `reduce_motion`). `keyterms`/`secondary_languages` are
-  comma-separated lists; `engine` is `elevenlabs` or `whisper` and
-  `fallback_to_local` is `true` or `false`. Validation, atomic write and live apply happen in the
-  core; a rejected value leaves the running config and file untouched (exit 1
+  `close_to_tray`, `reduce_motion`, `shortcut`). `keyterms`/`secondary_languages`
+  are comma-separated lists; `engine` is `elevenlabs` or `whisper`;
+  `dictation_mode` is `live` or `batch`; `batch_numbers_format` is `digits` or
+  `words`; `fallback_to_local`, `batch_no_verbatim` and
+  `batch_tag_audio_events` are `true` or `false`. Validation, atomic write and
+  live apply happen in the core; a rejected value leaves the running config
+  and file untouched (exit 1
   with the core's sentence on stderr). `osd`, `keep_audio` and `key_file` are
-  not settings. During a take only `keyterms` is accepted (forwarded live);
-  other changes, including `engine` and `fallback_to_local`, are refused with
+  not settings. During a take only `keyterms` is accepted; live mode forwards
+  it to the running session, while batch mode saves it for the next take (a
+  batch take that has already started finalising keeps its snapshot and the
+  note says so). Other changes, including `engine`, `fallback_to_local` and
+  `dictation_mode`, are refused with
   `stop the current dictation before changing
-  settings`. An idle engine change applies to the next take. A successful `set` prints the updated snapshot on stdout and the
-  door note (`saved and applied`, or `saved and applied to the running take`)
-  to stderr prefixed with `warp-scribe-cli: `.
+  settings`. An idle engine/mode change applies to the next take. A successful
+  `set` prints the updated snapshot on stdout and the door note
+  (`saved and applied`, `saved and applied to the running take`, or
+  `saved; the batch take already started finalising`) to stderr prefixed with
+  `warp-scribe-cli: `.
 
 ### `retry-last`
 
@@ -455,7 +472,11 @@ engine is selected or `fallback_to_local` applies to this failed-take retry,
 write the empty `0600` `<take>.txt` metadata marker, deliver at most once,
 record the recovered text in history when history is enabled (once, with
 source `retry-last`; usage reflects the stored entries; model
-`whisper-medium` for a local retry), and delete the WAV on success. It never
+`whisper-medium` for a local retry), and delete the WAV on success. Cloud
+retries use the current batch options from settings (`language`, `keyterms`,
+`batch_no_verbatim`, `batch_numbers_format`, `batch_tag_audio_events`) and the
+`scribe_v3` → `scribe_v2` model fallback; the three Scribe batch options do
+not apply to a local retry. It never
 prints transcript text. If the local model is missing or invalid while
 `engine = "elevenlabs"`, retry keeps its cloud behaviour; if a local retry
 fails, the WAV stays spooled and no automatic cloud retry is attempted. On
@@ -474,9 +495,11 @@ v0.1.42 is the v0.1 Linux release: the T33/T34 CLI, T25 History view/re-paste,
 T30–T31 Settings panes and T32 onboarding (with the T39 parity audit and T40
 release/suite pin) are complete. The local Whisper Medium engine's CLI surface
 (`engine`/`fallback_to_local`, `whisper-medium` status model, local doctor
-checks, keyless local `transcribe`, and engine/fallback-aware `retry-last`) is
-implemented in the current checkout, not in the published v0.1.42 assets. See
-[Status and coverage](parity.md).
+checks, keyless local `transcribe`, and engine/fallback-aware `retry-last`) and
+the Live/Batch dictation mode's CLI surface (`dictation_mode`, the Scribe
+batch options, `scribe_v3` status model for cloud batch and the `settings`
+text output including `shortcut`) are implemented in the current checkout, not
+in the published v0.1.42 assets. See [Status and coverage](parity.md).
 
 ## App-required vs standalone behaviour
 

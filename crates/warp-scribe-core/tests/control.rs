@@ -174,7 +174,7 @@ impl SessionControl for FakeSession {
             .push(settings.clone());
         // Mirror the production SessionConfig: the snapshot model follows the
         // applied settings immediately.
-        self.state.snapshot.lock().unwrap().model = settings.model.clone();
+        self.state.snapshot.lock().unwrap().model = settings.display_model();
     }
 }
 
@@ -870,6 +870,10 @@ fn idle_settings_set_pushes_the_whole_document_into_the_session() {
     let mut changes = BTreeMap::new();
     for (key, value) in [
         ("model", "scribe_v2_realtime"),
+        ("dictation_mode", "batch"),
+        ("batch_no_verbatim", "false"),
+        ("batch_numbers_format", "words"),
+        ("batch_tag_audio_events", "true"),
         ("language", "tr"),
         ("commit", "manual"),
         ("inject", "deferred"),
@@ -900,6 +904,21 @@ fn idle_settings_set_pushes_the_whole_document_into_the_session() {
     assert_eq!(applied.len(), 1);
     let settings = &applied[0];
     assert_eq!(settings.model, "scribe_v2_realtime");
+    assert_eq!(
+        settings.dictation_mode,
+        warp_scribe_core::settings::DictationMode::Batch
+    );
+    assert!(!settings.batch_no_verbatim);
+    assert_eq!(
+        settings.batch_numbers_format,
+        warp_scribe_core::settings::BatchNumbersFormat::Words
+    );
+    assert!(settings.batch_tag_audio_events);
+    assert_eq!(
+        client.status().unwrap().status.unwrap().model,
+        "scribe_v3",
+        "batch status names the batch model"
+    );
     assert_eq!(settings.language, "tr");
     assert_eq!(settings.commit, "manual");
     assert_eq!(
@@ -922,10 +941,7 @@ fn idle_settings_set_pushes_the_whole_document_into_the_session() {
         .unwrap()
         .0;
     assert_eq!(&disk, settings);
-    assert_eq!(
-        client.status().unwrap().status.unwrap().model,
-        "scribe_v2_realtime"
-    );
+    assert_eq!(client.status().unwrap().status.unwrap().model, "scribe_v3");
 }
 
 #[test]

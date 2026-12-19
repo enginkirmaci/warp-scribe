@@ -1301,6 +1301,21 @@ fn inject_settings_come_from_core_settings() {
     assert_eq!(inject, InjectSettings::default());
 }
 
+#[test]
+fn batch_mode_forces_the_deferred_end_of_take_injection_path() {
+    let core = warp_scribe_core::settings::Settings {
+        dictation_mode: warp_scribe_core::settings::DictationMode::Batch,
+        inject: warp_scribe_core::settings::InjectMode::Live,
+        ..warp_scribe_core::settings::Settings::default()
+    };
+    let inject = InjectSettings::from(&core);
+    assert_eq!(
+        inject.mode,
+        warp_scribe_core::settings::InjectMode::Deferred,
+        "batch has no live transcript, so even inject=live inserts once at stop"
+    );
+}
+
 #[cfg(unix)]
 mod clipboard_tests {
     use super::*;

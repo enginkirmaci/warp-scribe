@@ -222,6 +222,8 @@ pub struct BatchOptions {
     pub keyterms: Vec<String>,
     pub no_verbatim: bool,
     pub numbers_format: Option<&'static str>,
+    /// Tag non-speech audio events such as `[laughter]` in the transcript.
+    pub tag_audio_events: bool,
     /// Which engine handles this batch request.
     pub engine: Engine,
     /// Only retries set this: when the engine is ElevenLabs and a verified
@@ -241,9 +243,28 @@ impl BatchOptions {
         Self {
             language,
             keyterms: settings.keyterms.clone(),
+            no_verbatim: settings.batch_no_verbatim,
+            numbers_format: Some(settings.batch_numbers_format.as_str()),
+            tag_audio_events: settings.batch_tag_audio_events,
+            engine: settings.engine,
+            local_fallback: false,
+        }
+    }
+
+    /// Batch options derived only from live options: the batch benefits are
+    /// enabled by default (`no_verbatim`, digits, no audio-event tags). Used by
+    /// connectors constructed without a settings document.
+    pub fn from_live_options(options: &LiveOptions) -> Self {
+        Self {
+            language: options.language.clone(),
+            keyterms: options.keyterms.clone(),
             no_verbatim: true,
             numbers_format: Some("digits"),
-            engine: settings.engine,
+            tag_audio_events: false,
+            engine: options.engine,
+            // Normal dictation never falls back to the local engine; only
+            // retry-last/retry of a failed take may, and that path sets the
+            // flag from its own options.
             local_fallback: false,
         }
     }

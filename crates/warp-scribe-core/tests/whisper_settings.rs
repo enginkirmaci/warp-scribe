@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use warp_scribe_core::paths::Paths;
 use warp_scribe_core::session::SessionConfig;
-use warp_scribe_core::settings::{self, Engine, FIELDS, Settings};
+use warp_scribe_core::settings::{self, DictationMode, Engine, FIELDS, Settings};
 
 fn temp_settings() -> (tempfile::TempDir, Paths) {
     let dir = tempfile::tempdir().unwrap();
@@ -44,11 +44,15 @@ fn defaults_are_cloud_with_no_local_retry_fallback() {
     assert!(FIELDS.contains(&"engine"));
     assert!(FIELDS.contains(&"fallback_to_local"));
     assert!(FIELDS.contains(&"shortcut"));
-    assert_eq!(FIELDS.len(), 29);
+    assert!(FIELDS.contains(&"dictation_mode"));
+    assert!(FIELDS.contains(&"batch_no_verbatim"));
+    assert!(FIELDS.contains(&"batch_numbers_format"));
+    assert!(FIELDS.contains(&"batch_tag_audio_events"));
+    assert_eq!(FIELDS.len(), 33);
 }
 
 #[test]
-fn display_model_names_the_local_model_only_for_whisper() {
+fn display_model_names_the_active_engine_and_mode() {
     let local = Settings {
         engine: Engine::Whisper,
         ..Settings::default()
@@ -59,6 +63,21 @@ fn display_model_names_the_local_model_only_for_whisper() {
         ..Settings::default()
     };
     assert_eq!(cloud.display_model(), "scribe_v2_realtime");
+    let batch = Settings {
+        dictation_mode: DictationMode::Batch,
+        model: "scribe_v2_realtime".to_string(),
+        ..Settings::default()
+    };
+    assert_eq!(batch.display_model(), "scribe_v3");
+    assert_eq!(
+        Settings {
+            engine: Engine::Whisper,
+            dictation_mode: DictationMode::Batch,
+            ..Settings::default()
+        }
+        .display_model(),
+        "whisper-medium"
+    );
 }
 
 #[test]

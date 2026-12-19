@@ -139,6 +139,7 @@ fn batch_options(engine: Engine, local_fallback: bool) -> BatchOptions {
         keyterms: vec!["GitHub".to_string()],
         no_verbatim: true,
         numbers_format: None,
+        tag_audio_events: false,
         engine,
         local_fallback,
     }

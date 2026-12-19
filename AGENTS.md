@@ -54,9 +54,10 @@ the provenance rules that are easy to break.
   construct a second session/controller in the host.
 - Data lives under `~/.warp/scribe` (resolved from `HOME`, not XDG) and logs
   under `~/.warp/logs`; summary in [docs/privacy.md](docs/privacy.md). History
-  stores text + metadata only — never audio paths. Successful/empty live takes
-  delete their WAV; failed takes stay in the private `recordings/` spool for
-  retry. `~/.warp/scribe/models/` holds the explicitly downloaded or manually
+  stores text + metadata only — never audio paths. Successful/empty takes
+  (live or batch) delete their WAV; failed takes stay in the private
+  `recordings/` spool for retry. `~/.warp/scribe/models/` holds the explicitly
+  downloaded or manually
   placed pinned Whisper model (not audio, not history, not bundled). The retry
   path writes an **empty** `0600` `<take>.txt` metadata-only
   finished marker (no transcript text; an old text sidecar is still respected
@@ -71,9 +72,12 @@ the provenance rules that are easy to break.
   never in settings. `keep_audio`, `key_file` and `osd` do not exist here
   (`osd` → `show_popup`). The dictation-engine keys are `engine`
   (`elevenlabs` default, or `whisper`) and `fallback_to_local` (default
-  `false`); `shortcut` defaults to `right-alt`; `FIELDS` is 29 editable keys
-  and `Settings::display_model()` returns `whisper-medium` for the local
-  engine.
+  `false`); `shortcut` defaults to `right-alt`. `dictation_mode` defaults to
+  `live` (`live` or `batch`); the Scribe batch keys are `batch_no_verbatim`
+  (default `true`), `batch_numbers_format` (default `digits`, or `words`) and
+  `batch_tag_audio_events` (default `false`). `FIELDS` is 33 editable keys and
+  `Settings::display_model()` returns `whisper-medium` for the local engine
+  and `scribe_v3` for cloud batch (the configured live `model` otherwise).
 
 ## Dictation engines (local Whisper Medium)
 
@@ -83,8 +87,31 @@ the provenance rules that are easy to break.
   Both engines stay behind the shared `TranscriptionProvider`/`LiveSession`
   seam, and the core stays free of GPUI. `status`/history record the
   `display_model()` string (`whisper-medium` locally). Idle settings changes
-  (including engine and fallback) apply to the next take; during a take only
-  `keyterms` is accepted and forwarded live.
+  (including engine, fallback, mode and batch options) apply to the next take;
+  during a take only `keyterms` is accepted (live mode forwards it; batch mode
+  saves it for the next batch request as described below).
+- `dictation_mode = "batch"` records the whole take to the private WAV spool
+  (capture writes chunks and keeps the overlay level/heartbeat; no live
+  socket is opened) and transcribes once after stop in the background
+  finalisation task: cloud Scribe batch (`scribe_v3`, then `scribe_v2` on a
+  model refusal) with `language`, `keyterms` and the three batch options, or
+  the local whole-WAV final-beam path. There is no live partial/preedit/live
+  insertion; injection takes the deferred end-of-take path for every saved
+  `inject` value (`inject = live` never live-types), and the finished
+  transcript is inserted once at stop through the target-guarded path.
+  Successful/empty batch takes delete their WAV; failed batch takes keep it
+  for `retry-last`; media pause, tones, `max_session_secs`, history and spool
+  semantics are unchanged. History and status record `scribe_v3` for cloud
+  batch or `whisper-medium` for local batch (cloud retry history records the
+  transcript's actual `scribe_v3`/`scribe_v2` model). Batch options are
+  Scribe-only (the local engine ignores them): `no_verbatim`,
+  `numbers_format` (only Scribe v3 honours it; the v2 fallback ignores it) and
+  `tag_audio_events` are sent in the multipart request, with
+  `batch_no_verbatim` on, digits and no audio-event tags by default.
+  `retry-last` and `transcribe --file --mode batch` use
+  `BatchOptions::from_settings`; retry uses
+  `BatchOptions::for_retry` so `fallback_to_local` still applies only to a
+  failed take's retry.
 - Local engine: in-process whisper.cpp via `whisper-rs`, CPU-only
   (`use_gpu(false)`), one worker thread, automatic inference thread budget =
   logical CPUs capped at 16 (available-parallelism fallback 4); this is not a
@@ -131,8 +158,9 @@ the provenance rules that are easy to break.
 - The local route needs no API key and sends no dictation audio over the
   network; its only network action is the user-initiated pinned model download
   from Hugging Face. `transcribe --file` (both modes), `retry-last`,
-  failed-take recovery and `--mode realtime` file tests use the same local
-  model when selected (local realtime runs the live gate).
+  failed-take recovery, `dictation_mode = "batch"` and `--mode realtime` file
+  tests use the same local model when selected (local realtime runs the live
+  gate; local batch runs the whole-WAV final beam).
 - Retry fallback: `fallback_to_local = true` is meaningful only while
   `engine = elevenlabs`. Only a failed take's retry (UI Retry / `retry-last`
   with the spooled WAV) may use the verified local model; `RetryOptions`
@@ -148,8 +176,16 @@ the provenance rules that are easy to break.
   `key_present`; existing ids for the default engine stay unchanged.
   `--online` and `verify-key` remain cloud key checks (no key: online check is
   skipped, `verify-key` reports no key); `doctor` never downloads the model.
-- UI: Settings → Dictation selects the engine and hides Scribe-only fields for
-  local, showing the model status and explicit download instead; onboarding
+- UI: Settings → Dictation selects the engine then the **Dictation mode**
+  segmented control (Live/Batch) and hides Scribe-only fields for local,
+  showing the model status and explicit download instead. In cloud batch it
+  shows language, the three batch options, keyterms, `fallback_to_local` and
+  `max_session_secs` and hides the live-only model/commit/VAD/
+  secondary_languages/filter_background_audio/multilang_mode/keepalive/
+  reconnect_context fields; local batch shows the model card, language,
+  keyterms and `max_session_secs` with a note that the Scribe-only batch
+  options do not apply. The Injection pane hides `live_preedit`/`hold_live` in
+  batch mode and explains that insertion happens once at stop. Onboarding
   offers Cloud (ElevenLabs) / Local (Whisper Medium) with conditional cards.
   Local Finish requires model ready + addon (loaded or restart-needed) +
   snippet on Linux, or model ready + platform readiness on Windows; cloud
@@ -358,11 +394,17 @@ the provenance rules that are easy to break.
   supported. `transcribe` uses the selected engine and the local path needs no
   key; `retry-last` is app-required and follows the app's engine and
   retry-fallback logic (retry fallback is only for a failed take's retry,
-  never mid-take reconnect).
+  never mid-take reconnect). `transcribe --file --mode batch` and `retry-last`
+  use the batch options from settings; retry adds `fallback_to_local` only for
+  failed-take retries.
 - Settings edits validate the whole document before writing; idle changes
-  apply live without restart; during a take only `keyterms` is accepted and
-  forwarded live, every other key is refused without touching the running
-  config or file. The key is `ELEVENLABS_API_KEY` then
+  apply live without restart; during a take only `keyterms` is accepted (live
+  mode forwards it to the running session; batch mode saves it, a take not
+  yet finalising picks it up, and a take already finalising keeps its snapshot
+  with a door note saying so), and every other key is refused without
+  touching the running config or file. The CLI `settings` text output prints
+  `dictation_mode`, the three batch keys and `shortcut`; its help lists the 33
+  keys. The key is `ELEVENLABS_API_KEY` then
   `~/.warp/scribe/api-key` (`0600`, `Debug` redacted). Never log or print a
   key/transcript; `status` intentionally exposes `last_transcript`, and logs
   carry state/error sentences only.

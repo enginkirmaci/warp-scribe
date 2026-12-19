@@ -181,6 +181,7 @@ fn options(paths: &Paths) -> RetryOptions {
         keyterms: vec!["Warp".to_string()],
         no_verbatim: true,
         numbers_format: Some("digits"),
+        tag_audio_events: false,
         ..BatchOptions::default()
     };
     options

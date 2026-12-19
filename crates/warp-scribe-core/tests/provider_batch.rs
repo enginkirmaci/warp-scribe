@@ -23,7 +23,7 @@ use warp_scribe_core::provider::{
     Pace, ProviderError, ScribeProvider, TranscriptEvent, WavAudio, WavError, join_segments,
     parse_wav, read_wav,
 };
-use warp_scribe_core::settings::Settings;
+use warp_scribe_core::settings::{BatchNumbersFormat, Settings};
 
 const KEY: &str = "test-key";
 
@@ -429,6 +429,7 @@ async fn batch_options_from_settings_send_no_verbatim_digits_and_keyterms() {
     let options = BatchOptions::from_settings(&settings);
     assert!(options.no_verbatim);
     assert_eq!(options.numbers_format, Some("digits"));
+    assert!(!options.tag_audio_events);
     assert_eq!(options.language.as_deref(), Some("tr"));
     assert_eq!(options.keyterms, vec!["Warp", "Scribe"]);
 
@@ -449,6 +450,10 @@ async fn batch_options_from_settings_send_no_verbatim_digits_and_keyterms() {
         Some("digits")
     );
     assert_eq!(
+        multipart_field(body, "tag_audio_events").as_deref(),
+        Some("false")
+    );
+    assert_eq!(
         multipart_field(body, "language_code").as_deref(),
         Some("tr")
     );
@@ -459,6 +464,42 @@ async fn batch_options_from_settings_send_no_verbatim_digits_and_keyterms() {
 
     let auto = BatchOptions::from_settings(&Settings::default());
     assert_eq!(auto.language, None);
+    assert!(auto.no_verbatim);
+    assert_eq!(auto.numbers_format, Some("digits"));
+    assert!(!auto.tag_audio_events);
+}
+
+#[tokio::test]
+async fn batch_controls_drive_no_verbatim_numbers_format_and_audio_tags() {
+    let server = serve(vec![(200, r#"{"text":"bir iki"}"#)]).await;
+    let wav = mono_wav(&[1, -2, 3]);
+    let settings = Settings {
+        batch_no_verbatim: false,
+        batch_numbers_format: BatchNumbersFormat::Words,
+        batch_tag_audio_events: true,
+        ..Settings::default()
+    };
+    let options = BatchOptions::from_settings(&settings);
+    assert!(!options.no_verbatim);
+    assert_eq!(options.numbers_format, Some("words"));
+    assert!(options.tag_audio_events);
+
+    batch_provider(&server.base, Duration::from_secs(5))
+        .transcribe_batch("take.wav", &wav, &key(), &options)
+        .await
+        .unwrap();
+    server.handle.await.unwrap();
+    let requests = server.captured.lock().unwrap();
+    let body = &requests[0].body;
+    assert_eq!(multipart_field(body, "no_verbatim"), None);
+    assert_eq!(
+        multipart_field(body, "numbers_format").as_deref(),
+        Some("words")
+    );
+    assert_eq!(
+        multipart_field(body, "tag_audio_events").as_deref(),
+        Some("true")
+    );
 }
 
 #[tokio::test]

@@ -25,9 +25,19 @@ It is not copied from the old Omarchy app's documentation.
   (background filtering, multilingual mode, keepalive). On a reconnect the
   last 50 characters already shown ride along as `previous_text`; audio
   captured during the connection gap is replayed (up to two seconds).
+- **Cloud batch dictation (`engine = "elevenlabs"`,
+  `dictation_mode = "batch"`):** nothing is sent while recording. After stop,
+  the whole take's 16 kHz mono 16-bit WAV is posted once over HTTPS to
+  `https://api.elevenlabs.io/v1/speech-to-text` using Scribe batch
+  (`scribe_v3`, then `scribe_v2` on a model refusal) with `language`,
+  `keyterms` and the three batch options (`no_verbatim`,
+  `numbers_format`, `tag_audio_events`). The response carries the transcript.
+  The WAV stays in the private spool while the request runs; a successful or
+  empty take deletes it, a failed take keeps it for `retry-last`.
 - **Failed-take retry (`retry-last`), cloud:** the failed take's WAV, over HTTPS
   to `https://api.elevenlabs.io/v1/speech-to-text`, using Scribe batch
-  (`scribe_v3`, then `scribe_v2` on a model refusal). Retry is a paid request
+  (`scribe_v3`, then `scribe_v2` on a model refusal) with the current batch
+  options. Retry is a paid request
   and is only run when the user chooses it (the tray Retry action, the
   notification Retry action, or `warp-scribe-cli retry-last`). If the local
   engine is selected, or `fallback_to_local = true` applies to this failed-take

@@ -142,6 +142,13 @@ impl Spool {
         Ok(self.path.clone())
     }
 
+    /// Write the final WAV header in place while keeping the spool handle, so
+    /// a batch take can read the finished WAV before `settle` decides whether
+    /// to keep or delete it. Later `settle` calls are a no-op for the header.
+    pub fn finalise_header(&mut self) -> Result<(), SpoolError> {
+        self.finalise()
+    }
+
     /// Finalise the header and apply the take lifecycle: success and empty
     /// takes delete the WAV (`None`), a failure keeps it (`Some(path)`).
     pub fn settle(mut self, outcome: TakeOutcome) -> Result<Option<PathBuf>, SpoolError> {

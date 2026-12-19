@@ -220,16 +220,22 @@ running; this command never launches it). `settings` and `settings get` print
 the full settings snapshot; `settings set` validates, writes atomically and
 applies live. `--json` prints the snapshot as one JSON object.
 
-Keys (28): engine, fallback_to_local, model, language, commit, vad_silence_threshold_secs, keyterms,
-filter_background_audio, multilang_mode, secondary_languages,
-keepalive_interval_ms, reconnect_context, inject, live_preedit, hold_live,
-commit_timeout_ms, clipboard, paste_settle_ms, show_popup, tones, pause_media,
-max_session_secs, history, history_retention_days, history_retention_entries,
-start_at_login, close_to_tray, reduce_motion.
+Keys (33): engine, fallback_to_local, dictation_mode, batch_no_verbatim,
+batch_numbers_format, batch_tag_audio_events, model, language, commit,
+vad_silence_threshold_secs, keyterms, filter_background_audio, multilang_mode,
+secondary_languages, keepalive_interval_ms, reconnect_context, inject,
+live_preedit, hold_live, commit_timeout_ms, clipboard, paste_settle_ms,
+show_popup, tones, pause_media, max_session_secs, history,
+history_retention_days, history_retention_entries, start_at_login,
+close_to_tray, reduce_motion, shortcut.
 
 `keyterms` and `secondary_languages` take comma-separated lists. `osd` was
 renamed `show_popup`; `keep_audio` and `key_file` are not settings. Only
 `keyterms` can change during a take; other edits are refused until it ends.
+`dictation_mode` is `live` (default) or `batch`; batch records the whole take
+and transcribes it once after stop. `batch_numbers_format` is `digits`
+(default) or `words`; `batch_no_verbatim` defaults to true and
+`batch_tag_audio_events` to false.
 The API key value is never printed: only whether a key is present.";
 
 const RETRY_LAST_USAGE: &str = "\
@@ -1127,6 +1133,10 @@ fn render_settings(settings: &SettingsSnapshot, json: bool) -> Result<String, St
         format!("config: {}", settings.path),
         format!("engine: {}", s.engine),
         format!("fallback_to_local: {}", s.fallback_to_local),
+        format!("dictation_mode: {}", s.dictation_mode),
+        format!("batch_no_verbatim: {}", s.batch_no_verbatim),
+        format!("batch_numbers_format: {}", s.batch_numbers_format),
+        format!("batch_tag_audio_events: {}", s.batch_tag_audio_events),
         format!("model: {}", s.model),
         format!("language: {}", s.language),
         format!("commit: {}", s.commit),
@@ -1156,6 +1166,7 @@ fn render_settings(settings: &SettingsSnapshot, json: bool) -> Result<String, St
         format!("start_at_login: {}", s.start_at_login),
         format!("close_to_tray: {}", s.close_to_tray),
         format!("reduce_motion: {}", s.reduce_motion),
+        format!("shortcut: {}", s.shortcut),
         format!("window_box: {window}"),
         format!(
             "key: {}",

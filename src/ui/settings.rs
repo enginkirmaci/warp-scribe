@@ -31,7 +31,7 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use warp_scribe_core::doctor::{Level, Report};
 use warp_scribe_core::key;
 use warp_scribe_core::settings as core_settings;
-use warp_scribe_core::settings::{Engine, Settings};
+use warp_scribe_core::settings::{DictationMode, Engine, Settings};
 use warp_scribe_core::shortcut::Shortcut;
 use warpui_kit_core::palette;
 use warpui_kit_core::settings as kit;
@@ -56,9 +56,17 @@ pub const PASTE_SETTLE_DESC: &str = "Guarded-paste-only and currently inert: und
 pub const PASTE_SETTLE_DESC: &str = "Inert on Windows: no synthetic paste is sent and no clipboard settle delay is used; the fallback only copies the uncommitted remainder once.";
 
 /// The honest two-engine disclosure shown at the top of the Dictation pane.
-pub const PROVIDER_NOTE: &str = "Two selectable engines. ElevenLabs Scribe (cloud) sends dictation audio to ElevenLabs and needs an API key; if the server rejects the configured model as unavailable, a live take retries once with scribe_v2_realtime and batch retries use scribe_v3, then scribe_v2, and the background filter, multilang mode and keepalive options are Scribe v3 Live only and are omitted on the fallback model. Whisper Medium (local) runs in-process on this machine's CPU, needs no API key, never sends dictation audio over the network, and uses the pinned q8_0 model (about 0.8 GB) that is downloaded only when you ask.";
+pub const PROVIDER_NOTE: &str = "Two selectable engines. ElevenLabs Scribe (cloud) sends dictation audio to ElevenLabs and needs an API key; if the server rejects the configured model as unavailable, a live take retries once with scribe_v2_realtime and batch dictation or retries use scribe_v3, then scribe_v2, and the background filter, multilang mode and keepalive options are Scribe v3 Live only and are omitted on the fallback model. Whisper Medium (local) runs in-process on this machine's CPU, needs no API key, never sends dictation audio over the network, and uses the pinned q8_0 model (about 0.8 GB) that is downloaded only when you ask.";
 /// The engine selector's description: what each choice requires.
 pub const ENGINE_ROW_DESC: &str = "Applies to the next take. Cloud uses ElevenLabs Scribe and the API key; local runs Whisper Medium in-process on this machine with no API key and never sends dictation audio over the network.";
+/// The Live/Batch selector's description: how each mode transcribes a take.
+pub const DICTATION_MODE_DESC: &str = "Live transcribes while you speak and inserts committed text as you go. Batch records the whole take and transcribes it once after stop: there is no live preview or live insertion, and the batch options apply instead of the live-only ones.";
+/// Shown for the cloud engine while batch mode is selected.
+pub const CLOUD_BATCH_NOTE: &str = "Cloud batch sends the recording once after stop to Scribe batch: scribe_v3, falling back to scribe_v2 when v3 is rejected as unavailable. Removing filler words and writing numbers as digits are on by default; audio-event tags are off by default so transcripts stay clean. The v2 fallback ignores the numbers format.";
+/// Shown for the local engine while batch mode is selected.
+pub const WHISPER_BATCH_NOTE: &str = "Local batch transcribes the whole recording once after stop with the final beam. The Scribe-only batch options do not apply to Whisper.";
+/// Shown on the Injection pane while batch mode is selected.
+pub const BATCH_INJECT_NOTE: &str = "Live preedit and Hold live apply to live mode only: batch mode has no live transcript, so the text is inserted once at stop.";
 /// The retry-only local fallback copy for the cloud engine.
 pub const FALLBACK_TO_LOCAL_DESC: &str = "Off by default. Only affects retry of a failed cloud take (UI Retry / retry-last): when the verified local Whisper Medium model is ready, that retry runs locally. There is no mid-take switch and no take-start fallback; if the local retry also fails, the WAV stays spooled and no automatic cloud retry happens.";
 /// Shown while the cloud engine is selected and no key is present.
@@ -81,6 +89,10 @@ const WINDOWS_START_AT_LOGIN_DESC: &str = "Start Warp Scribe in the background w
 const WINDOWS_KEY_HELP: &str = "A new key is verified in memory with the free realtime handshake (no audio upload) before it is stored in Warp Scribe's private key file, protected for your Windows user account with DPAPI. It is never displayed again.";
 #[cfg(windows)]
 const WINDOWS_INJECT_MODE_DESC: &str = "How committed text reaches the focused app on Windows. Auto types final committed segments with Unicode SendInput while the original target window still has focus and falls back to one clipboard copy when it cannot. Live uses that target-guarded insertion while speaking; deferred holds the text until stop and inserts it once only if the original target is still focused. A refused or failed insertion copies the uncommitted remainder once; no mode pastes or restores the clipboard.";
+#[cfg(windows)]
+const WINDOWS_BATCH_INJECT_MODE_DESC: &str = "How batch text reaches the focused app on Windows: batch inserts once at stop, so Auto, Live and Deferred all take the deferred end-of-take path. That path types with target-guarded Unicode SendInput while the original target window still has focus and copies the uncommitted remainder once when it cannot; no mode pastes or restores the clipboard.";
+#[cfg(not(windows))]
+const BATCH_INJECT_MODE_DESC: &str = "How batch text reaches the focused app: batch inserts once at stop, so Auto, Live and Deferred all take the deferred end-of-take path: one token-checked fcitx5 insertion when the target token is still current, or one clipboard copy when no input context is available or focus was lost. No mode pastes.";
 #[cfg(windows)]
 const WINDOWS_LIVE_PREEDIT_DESC: &str = "Unsupported and inert on Windows: volatile partial transcripts appear in the Warp Scribe overlay only, never as in-target preedit. Committed final segments still type live; the switch value is retained without effect on insertion.";
 #[cfg(windows)]
@@ -374,7 +386,9 @@ impl SettingsUi {
             "section:feedback",
             "section:diagnostics",
             "segment:engine",
+            "segment:dictation_mode",
             "segment:commit",
+            "segment:batch_numbers_format",
             "segment:inject",
             "segment:clipboard",
             "model_download",
@@ -477,6 +491,8 @@ pub fn validate_setting(key: &str, raw: &str) -> Result<String, String> {
     };
     match key {
         "engine" => core_settings::validate_engine(raw),
+        "dictation_mode" => core_settings::validate_dictation_mode(raw),
+        "batch_numbers_format" => core_settings::validate_batch_numbers_format(raw),
         "model" => core_settings::validate_model(raw),
         "language" => core_settings::validate_language(raw),
         "shortcut" => core_settings::validate_shortcut(raw),
@@ -518,6 +534,8 @@ pub fn validate_setting(key: &str, raw: &str) -> Result<String, String> {
         | "show_popup"
         | "reduce_motion"
         | "fallback_to_local"
+        | "batch_no_verbatim"
+        | "batch_tag_audio_events"
         | "filter_background_audio"
         | "multilang_mode"
         | "reconnect_context"
@@ -655,6 +673,8 @@ fn setting_bool(settings: &Settings, key: &str) -> bool {
         "show_popup" => settings.show_popup,
         "reduce_motion" => settings.reduce_motion,
         "fallback_to_local" => settings.fallback_to_local,
+        "batch_no_verbatim" => settings.batch_no_verbatim,
+        "batch_tag_audio_events" => settings.batch_tag_audio_events,
         "filter_background_audio" => settings.filter_background_audio,
         "multilang_mode" => settings.multilang_mode,
         "reconnect_context" => settings.reconnect_context,
@@ -670,6 +690,8 @@ fn setting_bool(settings: &Settings, key: &str) -> bool {
 fn setting_string(settings: &Settings, key: &str) -> String {
     match key {
         "engine" => settings.engine.as_str().to_string(),
+        "dictation_mode" => settings.dictation_mode.as_str().to_string(),
+        "batch_numbers_format" => settings.batch_numbers_format.as_str().to_string(),
         "commit" => settings.commit.clone(),
         "inject" => settings.inject.as_str().to_string(),
         "clipboard" => settings.clipboard.as_str().to_string(),
@@ -680,6 +702,8 @@ fn setting_string(settings: &Settings, key: &str) -> String {
 fn display_value(settings: &Settings, key: &str) -> String {
     match key {
         "engine" => settings.engine.as_str().to_string(),
+        "dictation_mode" => settings.dictation_mode.as_str().to_string(),
+        "batch_numbers_format" => settings.batch_numbers_format.as_str().to_string(),
         "model" => settings.model.clone(),
         "language" => settings.language.clone(),
         "vad_silence_threshold_secs" => settings.vad_silence_threshold_secs.to_string(),
@@ -2039,7 +2063,10 @@ impl MainWindow {
                 first = false;
             }};
         }
-        let engine = self.host.read(cx).settings().engine;
+        let (engine, mode) = {
+            let settings = self.host.read(cx).settings();
+            (settings.engine, settings.dictation_mode)
+        };
         push!(self.settings_segmented_row(
             "engine",
             "Dictation engine",
@@ -2064,8 +2091,31 @@ impl MainWindow {
                 .child(PROVIDER_NOTE)
                 .into_any_element(),
         );
+        push!(self.settings_segmented_row(
+            "dictation_mode",
+            "Dictation mode",
+            DICTATION_MODE_DESC,
+            "settings-dictation_mode",
+            "segment:dictation_mode",
+            &[("live", "Live"), ("batch", "Batch")],
+            first,
+            cx,
+        ));
         match engine {
             Engine::ElevenLabs => {
+                if mode == DictationMode::Batch {
+                    push!(
+                        div()
+                            .debug_selector(|| "settings-batch-note".into())
+                            .pb_2()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .text_size(px(theme::font_meta()))
+                            .text_color(theme::text_dim())
+                            .child(CLOUD_BATCH_NOTE)
+                            .into_any_element()
+                    );
+                }
                 if !self.settings_ui.key_present {
                     push!(
                         div()
@@ -2078,14 +2128,16 @@ impl MainWindow {
                             .into_any_element()
                     );
                 }
-                push!(self.settings_text_row(
-                    "model",
-                    "Model",
-                    "Live model id (1–64 letters, digits, `.`, `_` or `-`). The fallback is automatic and is never a second provider.",
-                    first,
-                    window,
-                    cx,
-                ));
+                if mode == DictationMode::Live {
+                    push!(self.settings_text_row(
+                        "model",
+                        "Model",
+                        "Live model id (1–64 letters, digits, `.`, `_` or `-`). The fallback is automatic and is never a second provider.",
+                        first,
+                        window,
+                        cx,
+                    ));
+                }
                 push!(self.settings_text_row(
                     "language",
                     "Language",
@@ -2094,88 +2146,138 @@ impl MainWindow {
                     window,
                     cx,
                 ));
-                push!(self.settings_segmented_row(
-                    "commit",
-                    "Commit strategy",
-                    "turn_prediction lets Scribe v3 Live decide when a turn ends; vad uses the silence threshold; manual still commits when the take stops.",
-                    "settings-commit",
-                    "segment:commit",
-                    &[
-                        ("turn_prediction", "Turn prediction"),
-                        ("vad", "VAD"),
-                        ("manual", "Manual"),
-                    ],
-                    first,
-                    cx,
-                ));
-                push!(self.settings_text_row(
-                    "vad_silence_threshold_secs",
-                    "VAD silence (seconds)",
-                    "0.192–3.0. Silence at which the server commits a segment when turn prediction has not.",
-                    first,
-                    window,
-                    cx,
-                ));
-                push!(self.settings_stack_text_row(
-                    "keyterms",
-                    "Keyterms",
-                    "Comma-separated names, products or jargon. Up to 100 terms, 50 characters each and 1000 characters total. Applying keyterms during a take is sent live; a non-empty list incurs the API's keyterm surcharge while it applies.",
-                    first,
-                    window,
-                    cx,
-                ));
-                push!(self.settings_stack_text_row(
-                    "secondary_languages",
-                    "Secondary languages",
-                    "Comma-separated 2–3 letter codes (up to 10, duplicates dropped) that narrow detection around the main language. Not a translation feature.",
-                    first,
-                    window,
-                    cx,
-                ));
-                push!(self.settings_switch_row(
-                    "filter_background_audio",
-                    "Filter background audio",
-                    "Ask the server's voice-activity detector to ignore nearby conversations. Scribe v3 Live only; omitted on the fallback model.",
-                    first,
-                    cx,
-                ));
-                push!(self.settings_switch_row(
-                    "multilang_mode",
-                    "Multilang mode",
-                    "Follow speakers who switch language mid-sentence, each in its own script. Scribe v3 Live only; omitted on the fallback model.",
-                    first,
-                    cx,
-                ));
-                push!(self.settings_text_row(
-                    "keepalive_interval_ms",
-                    "Keepalive interval (ms)",
-                    "0 (off) or 500–10000. Scribe v3 Live only; useful behind proxies that close idle sockets.",
-                    first,
-                    window,
-                    cx,
-                ));
-                push!(self.settings_switch_row(
-                    "reconnect_context",
-                    "Reconnect context",
-                    "When the realtime socket drops mid-take, reconnect and send the last 50 characters already shown so the sentence continues (audio up to two seconds is replayed).",
-                    first,
-                    cx,
-                ));
-                push!(self.settings_switch_row(
-                    "fallback_to_local",
-                    "Fallback to local",
-                    FALLBACK_TO_LOCAL_DESC,
-                    first,
-                    cx,
-                ));
-                push!(self.settings_text_row(
-                    "max_session_secs",
-                    "Max session (seconds)",
-                    "Positive integer. Stop recording at this limit even if the hold key was not released; the take is still transcribed.",
-                    first,
-                    window,
-                    cx,
-                ));
+                if mode == DictationMode::Batch {
+                    push!(self.settings_switch_row(
+                        "batch_no_verbatim",
+                        "Remove filler words",
+                        "On by default. Ask Scribe batch to drop filler words, repetitions and false starts from the transcript (no_verbatim).",
+                        first,
+                        cx,
+                    ));
+                    push!(self.settings_segmented_row(
+                        "batch_numbers_format",
+                        "Numbers format",
+                        "How Scribe batch writes numbers: digits (the default) or words. Scribe v3 only; the scribe_v2 fallback ignores it.",
+                        "settings-batch_numbers_format",
+                        "segment:batch_numbers_format",
+                        &[("digits", "Digits"), ("words", "Words")],
+                        first,
+                        cx,
+                    ));
+                    push!(self.settings_switch_row(
+                        "batch_tag_audio_events",
+                        "Tag audio events",
+                        "Off by default. Ask Scribe batch to tag non-speech audio events such as [laughter] or [music] in the transcript (tag_audio_events).",
+                        first,
+                        cx,
+                    ));
+                    push!(self.settings_stack_text_row(
+                        "keyterms",
+                        "Keyterms",
+                        "Comma-separated names, products or jargon. Up to 100 terms, 50 characters each and 1000 characters total. A non-empty list incurs the API's keyterm surcharge while it applies.",
+                        first,
+                        window,
+                        cx,
+                    ));
+                    push!(self.settings_switch_row(
+                        "fallback_to_local",
+                        "Fallback to local",
+                        FALLBACK_TO_LOCAL_DESC,
+                        first,
+                        cx,
+                    ));
+                    push!(self.settings_text_row(
+                        "max_session_secs",
+                        "Max session (seconds)",
+                        "Positive integer. Stop recording at this limit even if the hold key was not released; the take is still transcribed.",
+                        first,
+                        window,
+                        cx,
+                    ));
+                } else {
+                    push!(self.settings_segmented_row(
+                        "commit",
+                        "Commit strategy",
+                        "turn_prediction lets Scribe v3 Live decide when a turn ends; vad uses the silence threshold; manual still commits when the take stops.",
+                        "settings-commit",
+                        "segment:commit",
+                        &[
+                            ("turn_prediction", "Turn prediction"),
+                            ("vad", "VAD"),
+                            ("manual", "Manual"),
+                        ],
+                        first,
+                        cx,
+                    ));
+                    push!(self.settings_text_row(
+                        "vad_silence_threshold_secs",
+                        "VAD silence (seconds)",
+                        "0.192–3.0. Silence at which the server commits a segment when turn prediction has not.",
+                        first,
+                        window,
+                        cx,
+                    ));
+                    push!(self.settings_stack_text_row(
+                        "keyterms",
+                        "Keyterms",
+                        "Comma-separated names, products or jargon. Up to 100 terms, 50 characters each and 1000 characters total. Applying keyterms during a take is sent live; a non-empty list incurs the API's keyterm surcharge while it applies.",
+                        first,
+                        window,
+                        cx,
+                    ));
+                    push!(self.settings_stack_text_row(
+                        "secondary_languages",
+                        "Secondary languages",
+                        "Comma-separated 2–3 letter codes (up to 10, duplicates dropped) that narrow detection around the main language. Not a translation feature.",
+                        first,
+                        window,
+                        cx,
+                    ));
+                    push!(self.settings_switch_row(
+                        "filter_background_audio",
+                        "Filter background audio",
+                        "Ask the server's voice-activity detector to ignore nearby conversations. Scribe v3 Live only; omitted on the fallback model.",
+                        first,
+                        cx,
+                    ));
+                    push!(self.settings_switch_row(
+                        "multilang_mode",
+                        "Multilang mode",
+                        "Follow speakers who switch language mid-sentence, each in its own script. Scribe v3 Live only; omitted on the fallback model.",
+                        first,
+                        cx,
+                    ));
+                    push!(self.settings_text_row(
+                        "keepalive_interval_ms",
+                        "Keepalive interval (ms)",
+                        "0 (off) or 500–10000. Scribe v3 Live only; useful behind proxies that close idle sockets.",
+                        first,
+                        window,
+                        cx,
+                    ));
+                    push!(self.settings_switch_row(
+                        "reconnect_context",
+                        "Reconnect context",
+                        "When the realtime socket drops mid-take, reconnect and send the last 50 characters already shown so the sentence continues (audio up to two seconds is replayed).",
+                        first,
+                        cx,
+                    ));
+                    push!(self.settings_switch_row(
+                        "fallback_to_local",
+                        "Fallback to local",
+                        FALLBACK_TO_LOCAL_DESC,
+                        first,
+                        cx,
+                    ));
+                    push!(self.settings_text_row(
+                        "max_session_secs",
+                        "Max session (seconds)",
+                        "Positive integer. Stop recording at this limit even if the hold key was not released; the take is still transcribed.",
+                        first,
+                        window,
+                        cx,
+                    ));
+                }
             }
             Engine::Whisper => {
                 let status = self.settings_ui.model_card.status.clone();
@@ -2260,6 +2362,19 @@ impl MainWindow {
                         );
                     }
                 }
+                if mode == DictationMode::Batch {
+                    push!(
+                        div()
+                            .debug_selector(|| "settings-batch-local-note".into())
+                            .pb_2()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .text_size(px(theme::font_meta()))
+                            .text_color(theme::text_dim())
+                            .child(WHISPER_BATCH_NOTE)
+                            .into_any_element()
+                    );
+                }
                 push!(self.settings_text_row(
                     "language",
                     "Language",
@@ -2303,10 +2418,19 @@ impl MainWindow {
                 first = false;
             }};
         }
+        let batch = self.host.read(cx).settings().dictation_mode == DictationMode::Batch;
         #[cfg(windows)]
-        let inject_mode_desc = WINDOWS_INJECT_MODE_DESC;
+        let inject_mode_desc = if batch {
+            WINDOWS_BATCH_INJECT_MODE_DESC
+        } else {
+            WINDOWS_INJECT_MODE_DESC
+        };
         #[cfg(not(windows))]
-        let inject_mode_desc = "How text reaches the focused app. Auto inserts live through the token-checked fcitx5 addon and copies when no context is available; live never pastes; deferred inserts once at stop when the target token is still current.";
+        let inject_mode_desc = if batch {
+            BATCH_INJECT_MODE_DESC
+        } else {
+            "How text reaches the focused app. Auto inserts live through the token-checked fcitx5 addon and copies when no context is available; live never pastes; deferred inserts once at stop when the target token is still current."
+        };
         #[cfg(windows)]
         let live_preedit_desc = WINDOWS_LIVE_PREEDIT_DESC;
         #[cfg(not(windows))]
@@ -2329,20 +2453,34 @@ impl MainWindow {
             first,
             cx,
         ));
-        push!(self.settings_switch_row(
-            "live_preedit",
-            "Live preedit",
-            live_preedit_desc,
-            first,
-            cx,
-        ));
-        push!(self.settings_switch_row(
-            "hold_live",
-            "Hold live",
-            "Allow live typing for the push-to-talk start/stop pair. Off records and inserts at stop; toggle stays live-capable.",
-            first,
-            cx,
-        ));
+        if batch {
+            rows.push(
+                div()
+                    .debug_selector(|| "settings-batch-inject-note".into())
+                    .pb_2()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_size(px(theme::font_meta()))
+                    .text_color(theme::text_dim())
+                    .child(BATCH_INJECT_NOTE)
+                    .into_any_element(),
+            );
+        } else {
+            push!(self.settings_switch_row(
+                "live_preedit",
+                "Live preedit",
+                live_preedit_desc,
+                first,
+                cx,
+            ));
+            push!(self.settings_switch_row(
+                "hold_live",
+                "Hold live",
+                "Allow live typing for the push-to-talk start/stop pair. Off records and inserts at stop; toggle stays live-capable.",
+                first,
+                cx,
+            ));
+        }
         push!(self.settings_text_row(
             "commit_timeout_ms",
             "Commit timeout (ms)",

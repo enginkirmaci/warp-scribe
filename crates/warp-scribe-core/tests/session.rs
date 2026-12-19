@@ -29,7 +29,7 @@ use warp_scribe_core::session::{
     Connector, Phase, Pump, PwRecordFactory, RealtimeConnector, Session, SessionConfig,
     SessionEffects, SessionError, SessionInjector, Snapshot, SourceFactory, Transcriber,
 };
-use warp_scribe_core::settings::{ClipboardMode, Engine, InjectMode, Settings};
+use warp_scribe_core::settings::{ClipboardMode, DictationMode, Engine, InjectMode, Settings};
 use warp_scribe_core::spool::Spool;
 use warp_scribe_core::tones::{PlayFuture, Playback as CuePlayback, TonePlayer};
 
@@ -129,6 +129,9 @@ struct FakeConnector {
     client: Option<FakeClient>,
     reconnect_clients: VecDeque<FakeClient>,
     reconnects: Arc<Mutex<Vec<Option<String>>>>,
+    connect_calls: Arc<Mutex<usize>>,
+    batch_calls: Arc<Mutex<Vec<String>>>,
+    batch_fail: bool,
     delay: Duration,
     reconnect_delay: Duration,
     fail: bool,
@@ -142,6 +145,7 @@ impl Connector for FakeConnector {
     type Client = FakeClient;
 
     async fn connect(&mut self) -> Result<Self::Client, ProviderError> {
+        *self.connect_calls.lock().unwrap() += 1;
         tokio::time::sleep(self.delay).await;
         if self.fail {
             return Err(ProviderError::Connect("no network".to_string()));
@@ -183,6 +187,25 @@ impl Connector for FakeConnector {
         Ok(BatchTranscript {
             text: self.batch_text.clone(),
             model: "scribe_v3".to_string(),
+        })
+    }
+
+    fn batch_task(
+        &mut self,
+        file_name: String,
+        wav: Vec<u8>,
+    ) -> warp_scribe_core::session::BatchTask {
+        self.batch_calls.lock().unwrap().push(file_name);
+        warp_scribe_core::audio::parse_wav(&wav).expect("the batch take sends a finished WAV");
+        if self.batch_fail {
+            return Box::pin(async { Err(BatchError::ServerError { status: 500 }) });
+        }
+        let text = self.batch_text.clone();
+        Box::pin(async move {
+            Ok(BatchTranscript {
+                text,
+                model: "scribe_v3".to_string(),
+            })
         })
     }
 }
@@ -359,6 +382,8 @@ struct Options {
     fail_commit: bool,
     delivery_fails: bool,
     batch_text: Option<String>,
+    mode: DictationMode,
+    batch_fail: bool,
     drained: Vec<String>,
     drain_timeout: Duration,
 }
@@ -378,6 +403,8 @@ impl Default for Options {
             fail_commit: false,
             delivery_fails: false,
             batch_text: None,
+            mode: DictationMode::Live,
+            batch_fail: false,
             drained: Vec::new(),
             drain_timeout: Duration::from_secs(4),
         }
@@ -390,6 +417,8 @@ struct Harness {
     events: mpsc::UnboundedSender<Event>,
     reconnect_events: Vec<mpsc::UnboundedSender<Event>>,
     reconnects: Arc<Mutex<Vec<Option<String>>>>,
+    connect_calls: Arc<Mutex<usize>>,
+    batch_calls: Arc<Mutex<Vec<String>>>,
     sent: Arc<Mutex<Vec<Vec<i16>>>>,
     reconnect_sent: Vec<Arc<Mutex<Vec<Vec<i16>>>>>,
     keyterms: Arc<Mutex<Vec<Vec<String>>>>,
@@ -408,6 +437,8 @@ fn harness(options: Options) -> Harness {
     let (chunk_tx, chunk_rx) = mpsc::unbounded_channel();
     let (event_tx, event_rx) = mpsc::unbounded_channel();
     let reconnects = Arc::new(Mutex::new(Vec::new()));
+    let connect_calls = Arc::new(Mutex::new(0));
+    let batch_calls = Arc::new(Mutex::new(Vec::new()));
     let sent = Arc::new(Mutex::new(Vec::new()));
     let keyterms = Arc::new(Mutex::new(Vec::new()));
     let injector = FakeInjector {
@@ -468,6 +499,9 @@ fn harness(options: Options) -> Harness {
             client: Some(client),
             reconnect_clients,
             reconnects: reconnects.clone(),
+            connect_calls: connect_calls.clone(),
+            batch_calls: batch_calls.clone(),
+            batch_fail: options.batch_fail,
             delay: options.connect_delay,
             reconnect_delay: options.reconnect_delay,
             fail: options.fail_connect,
@@ -483,6 +517,7 @@ fn harness(options: Options) -> Harness {
         effects.clone(),
         SessionConfig {
             model: "scribe_v3_live".to_string(),
+            mode: options.mode,
             reconnect_context: options.reconnect_context,
             recordings_dir: recordings.path().join("recordings"),
             heartbeat: options.heartbeat,
@@ -497,6 +532,8 @@ fn harness(options: Options) -> Harness {
         events: event_tx,
         reconnect_events,
         reconnects,
+        connect_calls,
+        batch_calls,
         sent,
         reconnect_sent,
         keyterms,
@@ -848,6 +885,137 @@ async fn a_successful_take_deletes_its_wav_and_writes_no_sidecar() {
         "no transcript sidecar is retained"
     );
     assert_eq!(snapshot.last_transcript.as_deref(), Some("tamam son"));
+}
+
+#[tokio::test]
+async fn batch_mode_records_the_whole_take_and_transcribes_it_once() {
+    let harness = harness(Options {
+        mode: DictationMode::Batch,
+        batch_text: Some("merhaba dünya".to_string()),
+        ..Options::default()
+    });
+    let mut session = harness.session;
+    session.start(DictationVerb::Toggle).await.unwrap();
+    assert_eq!(session.status().phase, Phase::Recording);
+    assert_eq!(
+        *harness.connect_calls.lock().unwrap(),
+        0,
+        "batch mode opens no live socket"
+    );
+    push_chunk(&harness.chunks, 1);
+    push_chunk(&harness.chunks, 2);
+    assert_eq!(session.pump().await.unwrap(), Pump::Continue);
+    assert_eq!(session.pump().await.unwrap(), Pump::Continue);
+    assert!(
+        harness.sent.lock().unwrap().is_empty(),
+        "no audio is streamed while recording"
+    );
+    let path = session.status().spool.clone().unwrap();
+    assert!(path.exists());
+
+    let snapshot = session.stop().await.unwrap();
+    assert_eq!(snapshot.phase, Phase::Idle);
+    assert_eq!(snapshot.last_transcript.as_deref(), Some("merhaba dünya"));
+    assert!(snapshot.spool.is_none());
+    assert!(!path.exists(), "a successful batch take deletes its WAV");
+    let batch_calls = harness.batch_calls.lock().unwrap().clone();
+    assert_eq!(batch_calls.len(), 1);
+    assert!(batch_calls[0].ends_with(".wav"));
+    assert_eq!(
+        harness.injector.calls(),
+        vec![
+            "start:Toggle".to_string(),
+            "commit:merhaba dünya".to_string(),
+            "stop".to_string(),
+        ]
+    );
+    assert_eq!(
+        harness.effects.calls(),
+        vec![
+            "before_recording".to_string(),
+            "listening".to_string(),
+            "transcribing".to_string(),
+            "history:merhaba dünya".to_string(),
+            "done".to_string(),
+        ]
+    );
+    let panels = harness.effects.panels();
+    assert!(panels.contains(&"recording:None".to_string()), "{panels:?}");
+    assert!(
+        panels.contains(&"finalising:None".to_string()),
+        "{panels:?}"
+    );
+}
+
+#[tokio::test]
+async fn batch_mode_failure_keeps_the_spool_and_reports_the_error() {
+    let harness = harness(Options {
+        mode: DictationMode::Batch,
+        batch_fail: true,
+        ..Options::default()
+    });
+    let mut session = harness.session;
+    session.start(DictationVerb::Toggle).await.unwrap();
+    push_chunk(&harness.chunks, 1);
+    assert_eq!(session.pump().await.unwrap(), Pump::Continue);
+    let path = session.status().spool.clone().unwrap();
+    let error = session.stop().await.unwrap_err();
+    assert!(matches!(
+        error,
+        SessionError::Batch(BatchError::ServerError { status: 500 })
+    ));
+    let snapshot = session.status();
+    assert_eq!(snapshot.phase, Phase::Error);
+    assert_eq!(snapshot.spool.as_deref(), Some(path.as_path()));
+    assert!(path.exists(), "a failed batch take keeps its WAV for retry");
+    assert!(
+        snapshot
+            .last_error
+            .as_deref()
+            .is_some_and(|message| message.contains("server error")),
+        "{:?}",
+        snapshot.last_error
+    );
+    assert_eq!(
+        harness.injector.calls(),
+        vec!["start:Toggle".to_string(), "abort".to_string()]
+    );
+    assert!(
+        harness
+            .effects
+            .calls()
+            .iter()
+            .any(|call| call.starts_with("error:")),
+        "{:?}",
+        harness.effects.calls()
+    );
+}
+
+#[tokio::test]
+async fn batch_mode_empty_transcript_is_no_speech_and_deletes_the_spool() {
+    let harness = harness(Options {
+        mode: DictationMode::Batch,
+        batch_text: Some("   ".to_string()),
+        ..Options::default()
+    });
+    let mut session = harness.session;
+    session.start(DictationVerb::Toggle).await.unwrap();
+    push_chunk(&harness.chunks, 1);
+    assert_eq!(session.pump().await.unwrap(), Pump::Continue);
+    let path = session.status().spool.clone().unwrap();
+    let snapshot = session.stop().await.unwrap();
+    assert_eq!(snapshot.phase, Phase::Idle);
+    assert!(snapshot.last_transcript.is_none());
+    assert!(snapshot.spool.is_none());
+    assert!(!path.exists());
+    assert!(harness.effects.calls().contains(&"no_speech".to_string()));
+    assert!(
+        !harness
+            .effects
+            .calls()
+            .iter()
+            .any(|call| call.starts_with("history:"))
+    );
 }
 
 #[tokio::test]
@@ -1242,6 +1410,18 @@ async fn session_config_and_factories_come_from_settings() {
     assert!(config.reconnect_context);
     assert_eq!(config.recordings_dir, recordings_before);
     assert_eq!(config.heartbeat, Duration::from_secs(2));
+
+    let batch = Settings {
+        dictation_mode: DictationMode::Batch,
+        ..Settings::default()
+    };
+    let batch_config = SessionConfig::from_settings(&batch, &paths);
+    assert_eq!(batch_config.mode, DictationMode::Batch);
+    assert_eq!(batch_config.model, "scribe_v3");
+    let mut batch_config = batch_config;
+    batch_config.apply_settings(&next);
+    assert_eq!(batch_config.mode, DictationMode::Live);
+    assert_eq!(batch_config.model, "scribe_v3_live");
     assert_eq!(
         config.drain_timeout,
         warp_scribe_core::provider::DRAIN_TIMEOUT + warp_scribe_core::session::DRAIN_GRACE
@@ -2130,6 +2310,9 @@ mod scripted_process {
                 client: Some(client),
                 reconnect_clients: VecDeque::new(),
                 reconnects: Arc::new(Mutex::new(Vec::new())),
+                connect_calls: Arc::new(Mutex::new(0)),
+                batch_calls: Arc::new(Mutex::new(Vec::new())),
+                batch_fail: false,
                 delay: Duration::ZERO,
                 reconnect_delay: Duration::ZERO,
                 fail: false,
@@ -2142,6 +2325,7 @@ mod scripted_process {
             effects.clone(),
             SessionConfig {
                 model: "scribe_v3_live".to_string(),
+                mode: DictationMode::Live,
                 reconnect_context: true,
                 recordings_dir: recordings.path().join("recordings"),
                 heartbeat: Duration::from_secs(60),

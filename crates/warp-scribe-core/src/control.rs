@@ -1394,6 +1394,15 @@ impl<S: SessionControl> Controller<S> {
                     // to the live session (and its reconnect options).
                     let keyterms = self.settings.keyterms.clone();
                     match self.session.update_keyterms(&keyterms).await {
+                        // A batch take finalises from a snapshot of the batch
+                        // options; a keyterms edit after that point is saved for
+                        // the next take instead of pretending it applied.
+                        Ok(())
+                            if self.settings.dictation_mode == settings::DictationMode::Batch
+                                && self.session.phase() == Phase::Finalising =>
+                        {
+                            "saved; the batch take already started finalising"
+                        }
                         Ok(()) => "saved and applied to the running take",
                         Err(_) => "saved; the running take kept its old terms",
                     }

@@ -249,8 +249,16 @@ impl Default for InjectSettings {
 
 impl From<&crate::settings::Settings> for InjectSettings {
     fn from(settings: &crate::settings::Settings) -> Self {
+        // Batch dictation has no live transcript: it keeps the recorded text
+        // and inserts it once at stop, so even a saved `inject = live` takes
+        // the deferred end-of-take path while batch mode is selected.
+        let mode = if settings.dictation_mode == crate::settings::DictationMode::Batch {
+            InjectMode::Deferred
+        } else {
+            settings.inject
+        };
         Self {
-            mode: settings.inject,
+            mode,
             live_preedit: settings.live_preedit,
             hold_live: settings.hold_live,
             clipboard: settings.clipboard,

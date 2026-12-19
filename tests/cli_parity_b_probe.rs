@@ -314,6 +314,10 @@ fn settings_reports_all_schema_fields_path_and_key_presence_never_the_key() {
         "config:",
         "engine:",
         "fallback_to_local:",
+        "dictation_mode:",
+        "batch_no_verbatim:",
+        "batch_numbers_format:",
+        "batch_tag_audio_events:",
         "model:",
         "language:",
         "commit:",
@@ -340,6 +344,7 @@ fn settings_reports_all_schema_fields_path_and_key_presence_never_the_key() {
         "start_at_login:",
         "close_to_tray:",
         "reduce_motion:",
+        "shortcut:",
         "window_box:",
         "key:",
     ];
@@ -358,6 +363,11 @@ fn settings_reports_all_schema_fields_path_and_key_presence_never_the_key() {
     assert!(text.contains("model: scribe_v3_live"), "{text}");
     assert!(text.contains("engine: elevenlabs"), "{text}");
     assert!(text.contains("fallback_to_local: false"), "{text}");
+    assert!(text.contains("dictation_mode: live"), "{text}");
+    assert!(text.contains("batch_no_verbatim: true"), "{text}");
+    assert!(text.contains("batch_numbers_format: digits"), "{text}");
+    assert!(text.contains("batch_tag_audio_events: false"), "{text}");
+    assert!(text.contains("shortcut: right-alt"), "{text}");
     assert!(text.contains("show_popup: true"), "{text}");
     assert!(text.contains("key: missing"), "{text}");
     assert!(
@@ -424,6 +434,14 @@ fn settings_set_validates_writes_atomically_and_applies_live() {
             "alpha, beta",
             "secondary_languages",
             "en, de",
+            "dictation_mode",
+            "batch",
+            "batch_no_verbatim",
+            "false",
+            "batch_numbers_format",
+            "words",
+            "batch_tag_audio_events",
+            "true",
             "tones",
             "false",
         ],
@@ -434,6 +452,10 @@ fn settings_set_validates_writes_atomically_and_applies_live() {
     assert!(text.contains("language: tr"), "{text}");
     assert!(text.contains("keyterms: alpha, beta"), "{text}");
     assert!(text.contains("secondary_languages: en, de"), "{text}");
+    assert!(text.contains("dictation_mode: batch"), "{text}");
+    assert!(text.contains("batch_no_verbatim: false"), "{text}");
+    assert!(text.contains("batch_numbers_format: words"), "{text}");
+    assert!(text.contains("batch_tag_audio_events: true"), "{text}");
     assert!(text.contains("tones: false"), "{text}");
     let note = stderr(&output);
     assert!(note.contains("saved and applied"), "{note}");
@@ -447,6 +469,10 @@ fn settings_set_validates_writes_atomically_and_applies_live() {
         written["secondary_languages"],
         serde_json::json!(["en", "de"])
     );
+    assert_eq!(written["dictation_mode"], "batch");
+    assert_eq!(written["batch_no_verbatim"], false);
+    assert_eq!(written["batch_numbers_format"], "words");
+    assert_eq!(written["batch_tag_audio_events"], true);
     assert_eq!(written["tones"], false);
     assert!(
         running
@@ -479,6 +505,10 @@ fn settings_set_validates_writes_atomically_and_applies_live() {
         ("model", "", "model"),
         ("engine", "medium", "engine"),
         ("fallback_to_local", "maybe", "fallback_to_local"),
+        ("dictation_mode", "stream", "dictation_mode"),
+        ("batch_numbers_format", "roman", "batch_numbers_format"),
+        ("batch_no_verbatim", "maybe", "batch_no_verbatim"),
+        ("batch_tag_audio_events", "maybe", "batch_tag_audio_events"),
         ("not_a_setting", "1", "unknown setting"),
         ("show_popup", "maybe", "show_popup"),
     ] {
@@ -583,6 +613,10 @@ fn settings_usage_errors_and_missing_app() {
     for key in [
         "engine",
         "fallback_to_local",
+        "dictation_mode",
+        "batch_no_verbatim",
+        "batch_numbers_format",
+        "batch_tag_audio_events",
         "model",
         "language",
         "commit",

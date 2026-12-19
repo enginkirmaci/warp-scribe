@@ -12,10 +12,10 @@ It is written `0600` in a `0700` directory, atomically, and never contains the
 API key (see [Privacy](privacy.md)).
 
 > **Documentation status:** current documentation for the v0.1.42 Linux
-> release, plus the local Whisper Medium dictation engine implemented in the
-> current checkout (not part of the published v0.1.42 assets). See
-> [Status and coverage](parity.md) for the release status and documented
-> differences.
+> release, plus the local Whisper Medium dictation engine and the selectable
+> Live/Batch dictation mode implemented in the current checkout (not part of
+> the published v0.1.42 assets). See [Status and coverage](parity.md) for the
+> release status and documented differences.
 
 ## Shape and defaults
 
@@ -29,6 +29,10 @@ reported. Writes are private and atomic.
   "schema_version": 1,
   "engine": "elevenlabs",
   "fallback_to_local": false,
+  "dictation_mode": "live",
+  "batch_no_verbatim": true,
+  "batch_numbers_format": "digits",
+  "batch_tag_audio_events": false,
   "model": "scribe_v3_live",
   "language": "auto",
   "commit": "turn_prediction",
@@ -66,23 +70,27 @@ reported. Writes are private and atomic.
 |---|---|---|---|
 | `engine` | `"elevenlabs"` | `"elevenlabs"`, `"whisper"` | Dictation engine. `elevenlabs` is the cloud Scribe path; `whisper` is the in-process local Whisper Medium model. See [Local Whisper Medium engine](#local-whisper-medium-engine). |
 | `fallback_to_local` | `false` | boolean | Only meaningful while `engine = "elevenlabs"`: allow a failed take's retry (UI Retry / `retry-last`) to use the verified local model instead of cloud batch. Off by default; see [Retry fallback](#retry-fallback). |
-| `model` | `"scribe_v3_live"` | 1–64 characters of letters, digits, `.`, `_` or `-` | Scribe model requested for live cloud dictation. If the server rejects it as an unavailable model, the client retries once with `scribe_v2_realtime`. Batch retries use `scribe_v3`, then `scribe_v2`. Stored but unused while `engine = "whisper"`, whose model is always `whisper-medium`. |
+| `dictation_mode` | `"live"` | `"live"`, `"batch"` | How a take is transcribed. `live` streams audio to the selected engine while you speak (the default). `batch` records the whole take to the private WAV spool and transcribes it once after stop: cloud Scribe batch (`scribe_v3`, then `scribe_v2` on a model refusal) with `language`, `keyterms` and the three batch options, or the local whole-WAV final-beam path. Batch has no live partial, preedit or live insertion; see [Dictation modes](#dictation-modes). |
+| `batch_no_verbatim` | `true` | boolean | Scribe batch: send `no_verbatim` so filler words, repetitions and false starts are dropped. On by default. Scribe-only; ignored by the local engine. |
+| `batch_numbers_format` | `"digits"` | `"digits"`, `"words"` | Scribe batch: send `numbers_format` as digits (default) or words. Scribe v3 honours it; the `scribe_v2` fallback ignores it. Scribe-only; ignored by the local engine. |
+| `batch_tag_audio_events` | `false` | boolean | Scribe batch: send `tag_audio_events` to tag non-speech audio events such as `[laughter]` in the transcript. Off by default so transcripts stay clean. Scribe-only; ignored by the local engine. |
+| `model` | `"scribe_v3_live"` | 1–64 characters of letters, digits, `.`, `_` or `-` | Scribe model requested for live cloud dictation (`dictation_mode = "live"`). If the server rejects it as an unavailable model, the client retries once with `scribe_v2_realtime`. Cloud batch dictation and cloud batch retries always use `scribe_v3`, then `scribe_v2` on a model refusal, regardless of this value. Stored but unused while `engine = "whisper"`, whose model is always `whisper-medium`. |
 | `language` | `"auto"` | `"auto"` or a 2–3 letter code such as `"tr"`, `"de"` | Language. For Scribe, `auto` omits the language field and lets the service detect it; for Whisper, `auto` lets Whisper detect and a fixed code pins it. Warp Scribe never resolves it from a desktop language file. |
-| `commit` | `"turn_prediction"` | `"turn_prediction"`, `"vad"`, `"manual"` | Scribe Realtime commit strategy. `turn_prediction` lets Scribe v3 Live decide when a turn ends; the voice-activity detector remains a fallback. The `scribe_v2_realtime` fallback is sent `vad` instead. Warp Scribe sends an explicit commit when a take stops, so `manual` still yields a final segment. No effect on the local engine, which uses its fixed silence/25 s segmentation. |
-| `vad_silence_threshold_secs` | `2.5` | finite number `0.192`–`3.0` | Scribe Realtime silence in seconds at which the server commits a segment if turn prediction has not done so. Values outside the range are clamped on load with a warning and refused when edited. No effect on the local engine. |
+| `commit` | `"turn_prediction"` | `"turn_prediction"`, `"vad"`, `"manual"` | Scribe Realtime commit strategy. `turn_prediction` lets Scribe v3 Live decide when a turn ends; the voice-activity detector remains a fallback. The `scribe_v2_realtime` fallback is sent `vad` instead. Warp Scribe sends an explicit commit when a take stops, so `manual` still yields a final segment. Live-mode Scribe only; no effect in batch mode or on the local engine, which uses its fixed silence/25 s segmentation. |
+| `vad_silence_threshold_secs` | `2.5` | finite number `0.192`–`3.0` | Scribe Realtime silence in seconds at which the server commits a segment if turn prediction has not done so. Values outside the range are clamped on load with a warning and refused when edited. Live-mode Scribe only; no effect in batch mode or on the local engine. |
 | `keyterms` | `[]` | at most 100 terms of at most 50 characters, 1000 characters total | Vocabulary the recognizer should favour (names, products, jargon). For Scribe, sent only when non-empty and a non-empty list incurs the API's keyterm surcharge for audio transcribed while it applies. For Whisper, passed as prompt/hotwords (with the last 30 normalized context words) and no cloud surcharge applies. CLI/UI list edits are comma-separated. |
-| `secondary_languages` | `[]` | up to 10 two- or three-letter codes | Additional Scribe languages expected besides `language`, sent as repeated `secondary_languages` so detection stays near the intended set. Duplicates are dropped; invalid codes are refused on edit and dropped with a warning on load. No effect on the local engine. |
-| `filter_background_audio` | `false` | boolean | Ask Scribe's voice-activity detector to ignore nearby conversations and ambient noise. Scribe v3 Live only; omitted on the fallback model. No effect on the local engine. |
-| `multilang_mode` | `false` | boolean | Follow speakers who switch language mid-sentence, each language in its own script. Scribe v3 Live only; omitted on the fallback model. No effect on the local engine. |
-| `keepalive_interval_ms` | `0` | `0` (off) or `500`–`10000` | Ask the server for a keepalive partial on an otherwise quiet connection; useful behind proxies that close idle sockets. Scribe v3 Live only. No effect on the local engine. |
-| `reconnect_context` | `true` | boolean | Scribe Realtime only: when the realtime socket drops mid-take, reconnect and send the last 50 characters already shown as `previous_text` so the sentence continues. Audio captured while the socket is down is replayed (up to two seconds). `false` reconnects without context. A take allows two reconnects before failing and keeping its WAV. The local engine has no network session to reconnect. |
-| `inject` | `"auto"` | `"auto"`, `"live"`, `"deferred"` | How text reaches the focused app. See [Injection modes and focus safety](#injection-modes-and-focus-safety). |
-| `live_preedit` | `true` | boolean | Show the volatile partial transcript as underlined fcitx5 preedit while speaking. `false` still commits final segments live but shows no preedit. |
-| `hold_live` | `true` | boolean | Allow live typing for the push-to-talk `start`/`stop` pair. `false` makes that pair record and insert the text at stop; `toggle` remains live-capable. With `inject = "live"` and `hold_live = false`, live is disabled for the push-to-talk pair (`live_disabled`) and the transcript is copied. |
+| `secondary_languages` | `[]` | up to 10 two- or three-letter codes | Additional Scribe languages expected besides `language`, sent as repeated `secondary_languages` so detection stays near the intended set. Duplicates are dropped; invalid codes are refused on edit and dropped with a warning on load. Live-mode Scribe only; no effect in batch mode or on the local engine. |
+| `filter_background_audio` | `false` | boolean | Ask Scribe's voice-activity detector to ignore nearby conversations and ambient noise. Scribe v3 Live only; omitted on the fallback model. No effect in batch mode or on the local engine. |
+| `multilang_mode` | `false` | boolean | Follow speakers who switch language mid-sentence, each language in its own script. Scribe v3 Live only; omitted on the fallback model. No effect in batch mode or on the local engine. |
+| `keepalive_interval_ms` | `0` | `0` (off) or `500`–`10000` | Ask the server for a keepalive partial on an otherwise quiet connection; useful behind proxies that close idle sockets. Scribe v3 Live only. No effect in batch mode or on the local engine. |
+| `reconnect_context` | `true` | boolean | Scribe Realtime only: when the realtime socket drops mid-take, reconnect and send the last 50 characters already shown as `previous_text` so the sentence continues. Audio captured while the socket is down is replayed (up to two seconds). `false` reconnects without context. A take allows two reconnects before failing and keeping its WAV. Live mode only; the local engine has no network session to reconnect. |
+| `inject` | `"auto"` | `"auto"`, `"live"`, `"deferred"` | How text reaches the focused app. See [Injection modes and focus safety](#injection-modes-and-focus-safety). In batch mode every value takes the deferred end-of-take path. |
+| `live_preedit` | `true` | boolean | Show the volatile partial transcript as underlined fcitx5 preedit while speaking. `false` still commits final segments live but shows no preedit. Ignored in batch mode. |
+| `hold_live` | `true` | boolean | Allow live typing for the push-to-talk `start`/`stop` pair. `false` makes that pair record and insert the text at stop; `toggle` remains live-capable. With `inject = "live"` and `hold_live = false`, live is disabled for the push-to-talk pair (`live_disabled`) and the transcript is copied. Ignored in batch mode. |
 | `commit_timeout_ms` | `500` | `100`–`5000` | How long one fcitx5 addon D-Bus call may take before it is reported as `commit_failed`. Values outside the range are clamped on load with a warning and refused when edited. |
 | `clipboard` | `"keep"` | `"keep"`, `"restore"` | Clipboard policy for the paste path. In v0.1 the approved T06 route is clipboard-only, so the transcript is left on the clipboard and `restore` is inert (no paste or restore is attempted); see [Injection modes and focus safety](#injection-modes-and-focus-safety). |
 | `paste_settle_ms` | `250` | non-negative integer | Delay around a paste in the old paste path. Reserved: under the v0.1 clipboard-only route no synthetic paste is sent, so this value is not used. |
-| `show_popup` | `true` | boolean | Show the live overlay for preparing, listening, transcribing, done, copied, no-speech and error states. `false` prevents overlay creation for all states; the tray and main window still carry state. This is the old `osd` setting renamed. |
+| `show_popup` | `true` | boolean | Show the overlay for preparing, listening, transcribing, done, copied, no-speech and error states. `false` prevents overlay creation for all states; the tray and main window still carry state. This is the old `osd` setting renamed. |
 | `tones` | `true` | boolean | Play the generated start/stop/error tone cues. A missing `pw-play` is non-fatal. |
 | `pause_media` | `true` | boolean | Pause playing MPRIS media while a dictation runs and give it back afterwards; players that cannot pause are muted. `false` disables pausing, but a leftover crash ticket is still recovered on start. |
 | `max_session_secs` | `600` | positive integer seconds | Stop recording at this limit even if the hold key was not released. The take is still transcribed. `0` is replaced by the default on load and refused when edited. |
@@ -103,20 +111,24 @@ The editable fields (also accepted by the settings API and
 and `pause_media` — plus `live_preedit`, `hold_live`, `commit_timeout_ms`,
 `clipboard`, `paste_settle_ms`, `max_session_secs`, `history`,
 `history_retention_days`, `history_retention_entries`, `start_at_login`,
-`close_to_tray`, `reduce_motion`, `shortcut`, `engine` and `fallback_to_local`: 29 keys in
-total (`FIELDS`). `keep_audio`, `key_file` and the old `osd` name are not
-settings here.
+`close_to_tray`, `reduce_motion`, `shortcut`, `engine`, `fallback_to_local`,
+`dictation_mode`, `batch_no_verbatim`, `batch_numbers_format` and
+`batch_tag_audio_events`: 33 keys in total (`FIELDS`). `keep_audio`,
+`key_file` and the old `osd` name are not settings here.
 
 ## Recognizer options
 
 `engine` chooses the dictation engine: `elevenlabs` (the default cloud path)
 or `whisper` (the local model, described under
-[Local Whisper Medium engine](#local-whisper-medium-engine)). The Scribe-specific
-settings are `model`, `commit`, `vad_silence_threshold_secs`,
+[Local Whisper Medium engine](#local-whisper-medium-engine)). The Scribe
+live-only settings are `model`, `commit`, `vad_silence_threshold_secs`,
 `secondary_languages`, `filter_background_audio`, `multilang_mode`,
-`keepalive_interval_ms` and `reconnect_context`; they have no effect while
-`engine = "whisper"` and the Settings pane hides them. `language` and
-`keyterms` apply to both engines.
+`keepalive_interval_ms` and `reconnect_context`; they have no effect in
+`dictation_mode = "batch"` or while `engine = "whisper"`, and the Settings
+pane hides them in both cases. The Scribe batch settings are
+`batch_no_verbatim`, `batch_numbers_format` and `batch_tag_audio_events`;
+they apply only to cloud batch requests and the local engine ignores them.
+`language` and `keyterms` apply to both engines and both modes.
 
 For the cloud engine, the Scribe recognizer options describe what Scribe hears
 and how it segments speech:
@@ -126,8 +138,9 @@ and how it segments speech:
   a mixed set. Secondary languages narrow detection; they are not a
   translation feature.
 - `keyterms` bias names and jargon. The realtime endpoint accepts 100 terms of
-  at most 50 characters and 1000 characters in total. Retry uses the batch
-  endpoint, where Scribe's batch limits apply; Warp Scribe reuses the same list.
+  at most 50 characters and 1000 characters in total. Batch dictation, retry
+  and `transcribe --file --mode batch` use the batch endpoint, where Scribe's
+  batch limits apply; Warp Scribe reuses the same list.
 - `multilang_mode` follows a mid-sentence switch and transcribes each language
   in its own script; it is off by default because it can also make short
   foreign-sounding background speech easier to transcribe.
@@ -140,12 +153,46 @@ and how it segments speech:
   only commit trigger, so a lower value such as `1.0` commits sooner.
 
 For the cloud engine, Scribe Realtime is the live path. Scribe batch is used
-for the failure recovery path (`retry-last`) and `transcribe --file --mode
-batch` (the default of `transcribe` is realtime); both choose `scribe_v3`
-first and fall back to `scribe_v2` when the account rejects the model.
-`verify-key` and `doctor --online` use a realtime `session_started` handshake
-with no audio upload; they are not a batch or audio-upload request. They
-remain cloud key checks regardless of the selected engine.
+for `dictation_mode = "batch"`, the failure recovery path (`retry-last`) and
+`transcribe --file --mode batch` (the default of `transcribe` is realtime);
+each batch request chooses `scribe_v3` first and falls back to `scribe_v2`
+when the account rejects the model. `verify-key` and `doctor --online` use a
+realtime `session_started` handshake with no audio upload; they are not a
+batch or audio-upload request. They remain cloud key checks regardless of the
+selected engine.
+
+## Dictation modes
+
+`dictation_mode` selects how a take is transcribed:
+
+- **`live` (default):** audio streams to the selected engine while you speak;
+  the overlay shows the live partial and committed text is inserted as it
+  arrives, subject to `inject`, `live_preedit` and `hold_live`. This is the
+  only mode in which those live controls have an effect.
+- **`batch`:** the whole take is recorded to the private WAV spool and
+  transcribed once after stop. There is no live partial, preedit or live
+  insertion. Cloud Scribe posts the finished WAV to Scribe batch; local
+  Whisper runs the whole-WAV final-beam path. The finished transcript is
+  delivered once at stop through the target-guarded deferred path:
+  `inject = "auto"`, `"live"` and `"deferred"` all behave as deferred, and
+  `inject = "live"` never live-types. Media pause, tones, `max_session_secs`,
+  history and spool semantics are unchanged: a successful or empty take
+  deletes its WAV and a failed take keeps it for `retry-last`. History and
+  status record the model as `scribe_v3` for cloud batch (the configured
+  `model` is not used) and `whisper-medium` for local batch; a cloud retry
+  records the batch model that actually produced its transcript (`scribe_v3`,
+  or `scribe_v2` after the fallback).
+
+Cloud batch sends `language` (omitted when `auto`), `keyterms`, `no_verbatim`
+when `batch_no_verbatim` is true, `numbers_format` from
+`batch_numbers_format` and `tag_audio_events` from `batch_tag_audio_events`.
+The defaults keep the batch benefits on: `batch_no_verbatim = true`,
+`batch_numbers_format = "digits"` and `batch_tag_audio_events = false`.
+Scribe v3 honours `numbers_format`; the `scribe_v2` fallback ignores it. These
+three options are Scribe-only and the local engine ignores them.
+`transcribe --file --mode batch` and `retry-last` use the same batch options
+from settings; retry additionally applies `fallback_to_local` only to a
+failed take's retry, as described under [Retry fallback](#retry-fallback).
 
 ## Local Whisper Medium engine
 
@@ -172,10 +219,11 @@ during a take only `keyterms` may change.
   `~/.warp/scribe/models/` also works. There is no CLI download command;
   `doctor` reports the state and never downloads. A missing, partial or
   invalid model makes local dictation refuse to start with a clear sentence.
-- **Live behavior (fixed, not settings):** 16 kHz mono 100 ms stream; trailing
-  silence of 0.6 s at RMS below 0.01 (with at least 1.0 s buffered and 0.35 s
-  of speech) finalises a segment; the longest segment is 25 s; previews run
-  every 5 s of audio over the last 8 s at beam 1; finals use beam 5,
+- **Live behavior (live mode only, fixed, not settings):** 16 kHz mono 100 ms
+  stream; trailing silence of 0.6 s at RMS below 0.01 (with at least 1.0 s
+  buffered and 0.35 s of speech) finalises a segment; the longest segment is
+  25 s; previews run every 5 s of audio over the last 8 s at beam 1; finals
+  use beam 5,
   temperature 0 with no temperature fallback, no previous-text conditioning
   and no audio overlap; the prompt is `keyterms` followed by the last 30
   normalized context words. Preview events only update the overlay/active
@@ -194,10 +242,13 @@ during a take only `keyterms` may change.
   expected while loaded. whisper.cpp is compiled into both binaries, so the
   app is larger; the model is never bundled in the repository or release
   payloads.
-- **Batch paths and history:** `transcribe --file` (batch, and realtime which
-  runs the live gate over the WAV), `retry-last`, failed-take recovery and the
-  `--mode realtime` file test use the same local model when the local engine
-  is selected. History and status record the model as `whisper-medium`.
+- **Batch paths and history:** `dictation_mode = "batch"` records the whole
+  take and transcribes it once after stop with the whole-WAV final-beam path
+  (no live gate or previews); the Scribe batch options do not apply to it.
+  `transcribe --file` (batch, and realtime which runs the live gate over the
+  WAV), `retry-last`, failed-take recovery and the `--mode realtime` file test
+  use the same local model when the local engine is selected. History and
+  status record the model as `whisper-medium`, in live and batch mode.
 - **Doctor and key checks:** with `engine = "whisper"`, `doctor` adds the
   stable `local_model` (presence, size, SHA-256; missing/invalid fail,
   downloading warns) and `local_runtime` (CPU/thread readiness) checks. A
@@ -216,9 +267,12 @@ during a take only `keyterms` may change.
 `engine = "elevenlabs"`. When it is true and the pinned model is present and
 verified, only a failed take's retry — the UI Retry action or
 `warp-scribe-cli retry-last` with the spooled WAV — is sent to the local model
-instead of Scribe batch. The retry still writes the empty finished marker,
-delivers at most once and records the recovered text in history (model
-`whisper-medium`).
+instead of Scribe batch. Otherwise the retry uses the current batch options
+from settings (language, keyterms and the three Scribe batch options) and the
+usual `scribe_v3` → `scribe_v2` batch fallback. The retry still writes the
+empty finished marker, delivers at most once and records the recovered text
+in history (model `whisper-medium` for a local retry, or the batch model that
+produced the text for a cloud retry).
 
 - If the model is missing or invalid, retry behaves as before (cloud; with no
   key the existing missing-key sentence applies).
@@ -240,6 +294,12 @@ clipboard fallback. The engine choice does not change injection.
 | `auto` (default) | Live preedit and committed segments through the token. | Record; at stop insert once through the token if the same target still has a fresh token, otherwise copy the text (clipboard-only). |
 | `live` | Live only. | Never paste. On missing context or addon/focus failure, copy the transcript (or the uncommitted remainder) once and report the state. |
 | `deferred` | Record the whole text and insert it once at stop through the token if it is still current; otherwise copy. | Same token-checked insertion or clipboard-only copy. |
+
+In `dictation_mode = "batch"` there is no live transcript: every `inject`
+value (`auto`, `live` or `deferred`) takes the deferred end-of-take path, the
+finished transcript is inserted once at stop when the target token is still
+current (otherwise copied once, clipboard-only), and `live_preedit` and
+`hold_live` have no effect.
 
 Live insertion uses the focus token from the addon (`GetFocusToken`,
 `SetPreeditFor`, `CommitStringFor`): the token is captured at take start and
@@ -273,29 +333,38 @@ or `nothing`.
 
 When the app is idle, settings edits made through the app (settings panes or
 the core's settings command) validate the whole document, save it atomically
-and apply live: `engine` and `fallback_to_local` choose the next take's
-engine and retry fallback; model/language/commit/VAD/keyterms/reconnect affect
-the next cloud take; `inject`, `live_preedit`, `hold_live`, `commit_timeout_ms`, `clipboard`
+and apply live: `engine`, `fallback_to_local`, `dictation_mode` and the batch
+options choose the next take's engine, retry fallback, mode and batch request;
+model/language/commit/VAD/keyterms/reconnect affect the next cloud live take;
+`inject`, `live_preedit`, `hold_live`, `commit_timeout_ms`, `clipboard`
 and `paste_settle_ms` affect the router; history retention affects the next
 history write; `tones`, `pause_media`, `show_popup`, `reduce_motion` and
 `start_at_login` take effect live through the controller/host; `shortcut`
 restarts the Windows hook or regenerates the Linux snippet (the owner reloads
-Hyprland). During a take
-only `keyterms` is accepted and forwarded to the live session; every other key
-is refused with a sentence and leaves the running configuration and file
-unchanged. A rejected value changes nothing.
+Hyprland). During a take only `keyterms` is accepted: live mode forwards it to
+the running session; batch mode saves it, a take that has not started
+finalising picks it up, and a take already finalising keeps its snapshot with
+a door note saying so. Every other key is refused with a sentence and leaves
+the running configuration and file unchanged. A rejected value changes
+nothing.
 
 The Settings UI (T30–T31) has General, Dictation, Injection, History, Feedback
 and Diagnostics sections covering the fields above plus the shared suite text
 size/palette controls, the API-key verify/store flow, the held-media-player
 list with Resume media and the read-only doctor checks.
-**Dictation** starts with the engine choice. For `elevenlabs` it shows the
-Scribe fields; for `whisper` it hides the Scribe-only fields (model, commit,
-VAD, secondary languages, background filter, multilingual mode, keepalive and
-reconnect context) and shows the local model state with its explicit
-Download/retry action; `fallback_to_local` is shown only for the cloud engine.
-`language` and `keyterms` stay available for both
-engines. The onboarding page uses the same conditional cards, skipping its
+**Dictation** starts with the engine choice, followed by the **Dictation
+mode** segmented control (Live/Batch). For `elevenlabs` live mode it shows the
+Scribe live fields (model, commit, VAD, secondary languages, background
+filter, multilingual mode, keepalive and reconnect context), language,
+keyterms, `fallback_to_local` and `max_session_secs`; in cloud batch mode it
+shows language, the three Scribe batch options, keyterms, `fallback_to_local`
+and `max_session_secs` and hides the live-only fields. For `whisper` it hides
+the Scribe-only fields and shows the local model state with its explicit
+Download/retry action; local batch adds a note that the Scribe batch options
+do not apply and keeps the model card, language, keyterms and
+`max_session_secs`. `fallback_to_local` is shown only for the cloud engine.
+`language` and `keyterms` stay available for both engines and both modes. The
+onboarding page uses the same conditional cards, skipping its
 API-key card for local: cloud Finish needs key + addon +
 snippet; local Finish needs model ready + addon + snippet on Linux (model
 ready + platform readiness on Windows). Skip keeps the engine selection but
@@ -306,6 +375,9 @@ Paste, Delete, two-step exact-count clear and usage line).
 The Injection pane carries explicit T06 Option A labels: `clipboard = restore`
 and `paste_settle_ms` are marked guarded-paste-only/currently inert because no
 synthetic paste or restore is attempted in v0.1.
+In batch mode it hides `live_preedit` and `hold_live` and explains that the
+transcript is inserted once at stop (every `inject` value takes the deferred
+path).
 
 Editing `settings.json` by hand while the app is running is not watched:
 restart Warp Scribe (or change it through the app) to load the file. Malformed
@@ -361,8 +433,10 @@ and Finish does not require a key.
   or `500`–`10000`; history retention days `1`–`3650` and entries
   `1`–`100000`; `max_session_secs` positive; window box floor/clamp rules. The
   warnings name the file and value but never a key.
-- `engine` must be `elevenlabs` or `whisper`; `fallback_to_local` must be
-  `true` or `false`. An invalid edit is refused and changes nothing.
+- `engine` must be `elevenlabs` or `whisper`; `dictation_mode` must be `live`
+  or `batch`; `batch_numbers_format` must be `digits` or `words`;
+  `fallback_to_local`, `batch_no_verbatim` and `batch_tag_audio_events` must
+  be `true` or `false`. An invalid edit is refused and changes nothing.
 - `settings.json` and `history.json` are `0600` in a `0700` directory. The
   suite store preserves unknown top-level keys on save. History's corrupt or
   unknown-version file is copied aside to `history.json.bak` and an empty

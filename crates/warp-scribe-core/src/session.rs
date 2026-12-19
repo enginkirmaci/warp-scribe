@@ -30,7 +30,7 @@ use crate::provider::{
     ProviderError, ScribeProvider, TranscriptEvent, TranscriptionProvider,
 };
 use crate::recovery::{Delivery, RetryAction, RetryBackend, RetryOptions, RetryResult};
-use crate::settings::{Engine, Settings};
+use crate::settings::{DictationMode, Engine, Settings};
 use crate::spool::{Spool, SpoolError, TakeOutcome, settle_path};
 use crate::tones::{Cue, TonePlayer};
 
@@ -130,6 +130,8 @@ pub enum SessionError {
     #[error(transparent)]
     Provider(#[from] ProviderError),
     #[error(transparent)]
+    Batch(#[from] BatchError),
+    #[error(transparent)]
     Inject(#[from] InjectError),
     #[error("the realtime connection closed before it started")]
     Closed,
@@ -142,6 +144,8 @@ pub enum SessionError {
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
     pub model: String,
+    /// Live streaming dictation (default) or record-then-batch dictation.
+    pub mode: DictationMode,
     /// Send the last 50 characters as `previous_text` when reconnecting.
     pub reconnect_context: bool,
     pub recordings_dir: PathBuf,
@@ -160,6 +164,7 @@ impl SessionConfig {
     pub fn from_settings(settings: &Settings, paths: &Paths) -> Self {
         Self {
             model: settings.display_model(),
+            mode: settings.dictation_mode,
             reconnect_context: settings.reconnect_context,
             recordings_dir: paths.recordings_dir.clone(),
             heartbeat: Duration::from_secs(2),
@@ -176,6 +181,7 @@ impl SessionConfig {
     /// the heartbeat cadence. Cue playback follows `tones` immediately.
     pub fn apply_settings(&mut self, settings: &Settings) {
         self.model = settings.display_model();
+        self.mode = settings.dictation_mode;
         self.reconnect_context = settings.reconnect_context;
         self.drain_timeout = drain_timeout_for(settings);
         if let Some(player) = &mut self.cue_player {
@@ -323,7 +329,19 @@ pub trait Connector {
     ) -> Result<BatchTranscript, BatchError> {
         Err(BatchError::BadResponse)
     }
+    /// A self-contained batch transcription of one recorded WAV for the
+    /// current take. The returned future owns the provider handle, key and
+    /// batch options, so the session can await it in its background
+    /// finalisation task while commands keep being answered.
+    fn batch_task(&mut self, _file_name: String, _wav: Vec<u8>) -> BatchTask {
+        Box::pin(async { Err(BatchError::BadResponse) })
+    }
 }
+
+/// The owned future returned by [`Connector::batch_task`].
+pub type BatchTask = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<BatchTranscript, BatchError>> + Send + 'static>,
+>;
 
 /// The production connector over the provider seam. It holds an
 /// `Arc<dyn TranscriptionProvider>` so tests and future providers inject the
@@ -331,6 +349,7 @@ pub trait Connector {
 pub struct RealtimeConnector {
     provider: Arc<dyn TranscriptionProvider>,
     options: LiveOptions,
+    batch: BatchOptions,
     key: Option<ApiKey>,
 }
 
@@ -340,11 +359,35 @@ impl RealtimeConnector {
         options: LiveOptions,
         key: Option<ApiKey>,
     ) -> Self {
+        let batch = BatchOptions::from_live_options(&options);
+        Self::from_parts(provider, options, batch, key)
+    }
+
+    fn from_parts(
+        provider: Arc<dyn TranscriptionProvider>,
+        options: LiveOptions,
+        batch: BatchOptions,
+        key: Option<ApiKey>,
+    ) -> Self {
         Self {
             provider,
             options,
+            batch,
             key,
         }
+    }
+
+    fn from_settings_parts(
+        settings: &Settings,
+        provider: Arc<dyn TranscriptionProvider>,
+        key: Option<ApiKey>,
+    ) -> Self {
+        Self::from_parts(
+            provider,
+            LiveOptions::from_settings(settings),
+            BatchOptions::from_settings(settings),
+            key,
+        )
     }
 
     pub fn with_provider<P: TranscriptionProvider + 'static>(
@@ -360,7 +403,7 @@ impl RealtimeConnector {
         provider: Arc<dyn TranscriptionProvider>,
         key: Option<ApiKey>,
     ) -> Self {
-        Self::new(provider, LiveOptions::from_settings(settings), key)
+        Self::from_settings_parts(settings, provider, key)
     }
 
     pub fn from_settings_with_provider<P: TranscriptionProvider + 'static>(
@@ -368,14 +411,15 @@ impl RealtimeConnector {
         provider: P,
         key: Option<ApiKey>,
     ) -> Self {
-        Self::with_provider(provider, LiveOptions::from_settings(settings), key)
+        Self::from_settings_parts(settings, Arc::new(provider), key)
     }
 
     /// The production Scribe connector for a settings document.
     pub fn scribe(settings: &Settings, key: Option<ApiKey>) -> Self {
-        Self::with_provider(
-            ScribeProvider::new(),
+        Self::from_parts(
+            Arc::new(ScribeProvider::new()),
             LiveOptions::from_settings(settings),
+            BatchOptions::from_settings(settings),
             key,
         )
     }
@@ -384,9 +428,10 @@ impl RealtimeConnector {
     /// Medium model according to `settings.engine`, with the retry fallback
     /// flag carried in the options.
     pub fn for_engine(settings: &Settings, paths: &Paths, key: Option<ApiKey>) -> Self {
-        Self::new(
+        Self::from_parts(
             Arc::new(EngineProvider::new(paths.models_dir.clone())),
             LiveOptions::from_settings(settings),
+            BatchOptions::from_settings(settings),
             key,
         )
     }
@@ -416,12 +461,14 @@ impl Connector for RealtimeConnector {
 
     fn set_keyterms(&mut self, keyterms: &[String]) {
         self.options.keyterms = keyterms.to_vec();
+        self.batch.keyterms = keyterms.to_vec();
     }
 
     fn apply_settings(&mut self, settings: &Settings) {
         // Provider and key stay; the next connect/reconnect reads the new
         // language/model/commit/VAD/keyterms/provider options.
         self.options = LiveOptions::from_settings(settings);
+        self.batch = BatchOptions::from_settings(settings);
     }
 
     async fn transcribe_batch(
@@ -429,17 +476,24 @@ impl Connector for RealtimeConnector {
         file_name: &str,
         wav: &[u8],
     ) -> Result<BatchTranscript, BatchError> {
-        let options = BatchOptions {
-            language: self.options.language.clone(),
-            keyterms: self.options.keyterms.clone(),
-            no_verbatim: true,
-            numbers_format: Some("digits"),
-            engine: self.options.engine,
-            local_fallback: self.options.fallback_to_local,
-        };
+        // Retry-last may use the verified local model when fallback_to_local
+        // is enabled; this connector's own batch tasks never do.
+        let mut options = self.batch.clone();
+        options.local_fallback = self.options.fallback_to_local;
         self.provider
             .transcribe_batch(file_name, wav, self.key.as_ref(), &options)
             .await
+    }
+
+    fn batch_task(&mut self, file_name: String, wav: Vec<u8>) -> BatchTask {
+        let provider = Arc::clone(&self.provider);
+        let options = self.batch.clone();
+        let key = self.key.clone();
+        Box::pin(async move {
+            provider
+                .transcribe_batch(&file_name, &wav, key.as_ref(), &options)
+                .await
+        })
     }
 }
 
@@ -884,6 +938,17 @@ where
         // Old start-cue point: the source is open and listening has begun,
         // before the provider connect (which may take a while).
         self.play_cue(Cue::Start).await;
+        if self.config.mode == DictationMode::Batch {
+            // Batch dictation has no live socket: the source chunks only go to
+            // the spool, and the whole WAV is transcribed once after stop.
+            self.spool = Some(spool);
+            self.source = Some(source);
+            self.set_phase(Phase::Recording);
+            let snapshot = self.status();
+            self.effects_mut().panel(&snapshot).await;
+            self.last_heartbeat = tokio::time::Instant::now();
+            return Ok(());
+        }
         let mut pre_roll = PreRoll::new();
 
         let connector = &mut self.connector;
@@ -960,6 +1025,9 @@ where
     }
 
     async fn pump_recording(&mut self) -> Result<Pump, SessionError> {
+        if self.config.mode == DictationMode::Batch {
+            return self.pump_batch_recording().await;
+        }
         enum Step {
             Source(Result<Option<Vec<i16>>, AudioError>),
             Event(Result<Option<TranscriptEvent>, ProviderError>),
@@ -1023,6 +1091,37 @@ where
                 Ok(Pump::Continue)
             }
             Step::Event(Err(error)) => Err(SessionError::Provider(error)),
+            Step::Heartbeat => {
+                self.effects_mut().heartbeat().await;
+                self.last_heartbeat = tokio::time::Instant::now();
+                Ok(Pump::Continue)
+            }
+        }
+    }
+
+    /// One step of a batch take's recording loop: capture to the spool and
+    /// keep the overlay heartbeat alive; there is no provider socket to poll.
+    async fn pump_batch_recording(&mut self) -> Result<Pump, SessionError> {
+        enum Step {
+            Source(Result<Option<Vec<i16>>, AudioError>),
+            Heartbeat,
+        }
+        let source = self.source.as_mut().ok_or(SessionError::NotStarted)?;
+        let step = tokio::select! {
+            result = source.next_chunk() => Step::Source(result),
+            _ = tokio::time::sleep_until(self.last_heartbeat + self.config.heartbeat) => Step::Heartbeat,
+        };
+        match step {
+            Step::Source(Ok(Some(chunk))) => {
+                self.spool
+                    .as_mut()
+                    .ok_or(SessionError::NotStarted)?
+                    .write(&chunk)?;
+                self.effects_mut().level(&chunk).await;
+                Ok(Pump::Continue)
+            }
+            Step::Source(Ok(None)) => Ok(Pump::SourceEnded),
+            Step::Source(Err(error)) => Err(SessionError::Audio(error)),
             Step::Heartbeat => {
                 self.effects_mut().heartbeat().await;
                 self.last_heartbeat = tokio::time::Instant::now();
@@ -1152,6 +1251,35 @@ where
 
         let drain_timeout = self.config.drain_timeout;
         self.finish_tail = None;
+        if self.config.mode == DictationMode::Batch {
+            // Finalise the WAV header, read the finished recording and run the
+            // whole-file transcription in the background finalisation task so
+            // controller commands keep being answered while it runs.
+            let spool = self.spool.as_mut().ok_or(SessionError::NotStarted)?;
+            spool.finalise_header()?;
+            let path = spool.path().to_path_buf();
+            let file_name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "take.wav".to_string());
+            let wav = std::fs::read(&path)
+                .map_err(|error| SessionError::Audio(AudioError::Io(error.to_string())))?;
+            let task = self.connector.batch_task(file_name, wav);
+            self.finalisation = Some(tokio::spawn(async move {
+                match task.await {
+                    Ok(transcript) => {
+                        let text = transcript.text.trim().to_string();
+                        Ok(if text.is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![text]
+                        })
+                    }
+                    Err(error) => Err(SessionError::Batch(error)),
+                }
+            }));
+            return Ok(());
+        }
         if let Some(mut client) = self.client.take() {
             self.finalisation = Some(tokio::spawn(async move {
                 match tokio::time::timeout(drain_timeout, client.stop_and_drain()).await {

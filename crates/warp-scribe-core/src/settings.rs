@@ -134,6 +134,57 @@ impl std::fmt::Display for Engine {
     }
 }
 
+/// How a dictation take is transcribed. `live` streams audio to the recognizer
+/// while speaking (the default); `batch` records the whole take and transcribes
+/// it once with the batch endpoint after stop.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DictationMode {
+    #[default]
+    Live,
+    Batch,
+}
+
+impl DictationMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Live => "live",
+            Self::Batch => "batch",
+        }
+    }
+}
+
+impl std::fmt::Display for DictationMode {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// How the Scribe batch endpoint writes numbers. Only Scribe v3 honours this
+/// field; the v2 fallback ignores it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BatchNumbersFormat {
+    #[default]
+    Digits,
+    Words,
+}
+
+impl BatchNumbersFormat {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Digits => "digits",
+            Self::Words => "words",
+        }
+    }
+}
+
+impl std::fmt::Display for BatchNumbersFormat {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
 /// A remembered main-window box in window pixels, the shape the suite's other
 /// windows store (`{x, y, w, h}`). The rules match `warp-notes`: a side under
 /// the 640x480 window floor is dropped, origins are clamped to a sane range
@@ -173,6 +224,16 @@ pub struct Settings {
     /// When the engine is ElevenLabs, a failed take's retry may use the
     /// verified local model instead of the cloud batch endpoint (default off).
     pub fallback_to_local: bool,
+    /// Live streaming dictation (default) or record-then-batch dictation.
+    pub dictation_mode: DictationMode,
+    /// Scribe batch: omit filler words, repetitions and false starts
+    /// (`no_verbatim`). On by default because the batch benefits are on.
+    pub batch_no_verbatim: bool,
+    /// Scribe batch: write numbers as digits (default) or words.
+    pub batch_numbers_format: BatchNumbersFormat,
+    /// Scribe batch: tag non-speech audio events in the transcript
+    /// (`tag_audio_events`). Off by default so transcripts stay clean.
+    pub batch_tag_audio_events: bool,
     pub model: String,
     pub language: String,
     pub commit: String,
@@ -214,6 +275,10 @@ impl Default for Settings {
         Self {
             engine: Engine::ElevenLabs,
             fallback_to_local: false,
+            dictation_mode: DictationMode::Live,
+            batch_no_verbatim: true,
+            batch_numbers_format: BatchNumbersFormat::Digits,
+            batch_tag_audio_events: false,
             model: "scribe_v3_live".to_string(),
             language: "auto".to_string(),
             commit: "turn_prediction".to_string(),
@@ -268,9 +333,13 @@ pub const PANEL_FIELDS: [&str; 14] = [
 /// Every app setting and switch, accepted by
 /// [`apply_changes`]. `keep_audio`, `key_file` and the old `osd` name are not
 /// settings in Warp Scribe.
-pub const FIELDS: [&str; 29] = [
+pub const FIELDS: [&str; 33] = [
     "engine",
     "fallback_to_local",
+    "dictation_mode",
+    "batch_no_verbatim",
+    "batch_numbers_format",
+    "batch_tag_audio_events",
     "model",
     "language",
     "commit",
@@ -346,7 +415,10 @@ impl Settings {
     /// the configured Scribe model, or the single pinned local model.
     pub fn display_model(&self) -> String {
         match self.engine {
-            Engine::ElevenLabs => self.model.clone(),
+            Engine::ElevenLabs => match self.dictation_mode {
+                DictationMode::Live => self.model.clone(),
+                DictationMode::Batch => crate::provider::BATCH_MODEL.to_string(),
+            },
             Engine::Whisper => crate::whisper::MODEL_ID.to_string(),
         }
     }
@@ -731,6 +803,26 @@ pub fn validate_engine(raw: &str) -> Result<String, String> {
     }
 }
 
+/// Validate the dictation mode name (`live` or `batch`).
+pub fn validate_dictation_mode(raw: &str) -> Result<String, String> {
+    match raw.trim() {
+        "live" | "batch" => Ok(raw.trim().to_string()),
+        other => Err(format!(
+            "dictation_mode must be `live` or `batch`, not `{other}`"
+        )),
+    }
+}
+
+/// Validate the Scribe batch numbers format (`digits` or `words`).
+pub fn validate_batch_numbers_format(raw: &str) -> Result<String, String> {
+    match raw.trim() {
+        "digits" | "words" => Ok(raw.trim().to_string()),
+        other => Err(format!(
+            "batch_numbers_format must be `digits` or `words`, not `{other}`"
+        )),
+    }
+}
+
 /// Validate the commit strategy name.
 pub fn validate_commit(raw: &str) -> Result<String, String> {
     let raw = raw.trim();
@@ -892,6 +984,26 @@ fn parse_engine(raw: &str) -> Result<Engine, SettingsError> {
     }
 }
 
+fn parse_dictation_mode(raw: &str) -> Result<DictationMode, SettingsError> {
+    match raw.trim() {
+        "live" => Ok(DictationMode::Live),
+        "batch" => Ok(DictationMode::Batch),
+        other => Err(invalid(format!(
+            "dictation_mode must be `live` or `batch`, not `{other}`"
+        ))),
+    }
+}
+
+fn parse_batch_numbers_format(raw: &str) -> Result<BatchNumbersFormat, SettingsError> {
+    match raw.trim() {
+        "digits" => Ok(BatchNumbersFormat::Digits),
+        "words" => Ok(BatchNumbersFormat::Words),
+        other => Err(invalid(format!(
+            "batch_numbers_format must be `digits` or `words`, not `{other}`"
+        ))),
+    }
+}
+
 fn parse_inject(raw: &str) -> Result<InjectMode, SettingsError> {
     parse_inject_mode(raw).map_err(invalid)
 }
@@ -917,6 +1029,12 @@ fn apply_change(settings: &mut Settings, key: &str, raw: &str) -> Result<(), Set
     match key {
         "engine" => settings.engine = parse_engine(raw)?,
         "fallback_to_local" => settings.fallback_to_local = parse_bool(key, raw)?,
+        "dictation_mode" => settings.dictation_mode = parse_dictation_mode(raw)?,
+        "batch_no_verbatim" => settings.batch_no_verbatim = parse_bool(key, raw)?,
+        "batch_numbers_format" => {
+            settings.batch_numbers_format = parse_batch_numbers_format(raw)?;
+        }
+        "batch_tag_audio_events" => settings.batch_tag_audio_events = parse_bool(key, raw)?,
         "model" => settings.model = validate_model(raw).map_err(invalid)?,
         "language" => settings.language = validate_language(raw).map_err(invalid)?,
         "commit" => settings.commit = validate_commit(raw).map_err(invalid)?,
