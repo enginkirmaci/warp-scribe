@@ -132,9 +132,12 @@ for them yet. See [Status and coverage](docs/parity.md) for the current state.
   card if the core stops reporting while the process stays alive, and a fresh
   report restores it. `show_popup = false` turns it off; `reduce_motion`
   disables animation. A compositor without layer-shell gets no overlay rather
-  than a focus-stealing fallback. On Windows the overlay is an opaque, square
-  card with no transparency or rounded corners (same states, click-through and
-  topmost, never activated); the transparent rounded card is Linux-only.
+  than a focus-stealing fallback. On Windows the same transparent rounded card
+  and shadow float on a transparent, topmost, click-through window
+  (DirectComposition, never activated). The microphone glyph and 13-band meter
+  are compact, and batch mode collapses the overlay to a pill showing only the
+  microphone glyph and the animated 13-band meter, with no text. On Linux the
+  card/HUD background is 85% opaque; Windows keeps it opaque.
 - **Recognizer controls for the selected engine and mode.** For ElevenLabs
   live: Scribe Realtime with model fallback, commit strategies, VAD threshold,
   keyterms, secondary languages, background filtering, multilingual mode,

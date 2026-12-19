@@ -3,15 +3,15 @@
 //! GPUI's Windows backend renders through DirectComposition
 //! (`WS_EX_NOREDIRECTIONBITMAP` plus a premultiplied swap chain) and maps
 //! [`gpui::WindowKind::PopUp`] to a tool window that starts topmost. The
-//! Windows overlay is an opaque, square, full-window card: the transparent
-//! surround and rounded corners are the Linux layer-shell look only, so the
-//! view fills the window with the opaque card colour and the window background
-//! is `Opaque`. What GPUI does not have is a Wayland-style empty input region:
-//! `set_input_region` is a no-op on Windows, and `focus: false` alone only
-//! chooses `SW_SHOWNOACTIVATE` for the first show while leaving an ordinary,
-//! activatable application window behind. The host therefore creates the
-//! overlay hidden (`WindowOptions.show = false`) and, as soon as the raw
-//! `cx.open_window` task resolves, takes the exact HWND from
+//! overlay uses `WindowBackgroundAppearance::Transparent` and the same inset
+//! rounded card and shadow as the Linux layer surface, so the premultiplied
+//! DirectComposition swap chain composites the surround per pixel. What GPUI
+//! does not have is a Wayland-style empty input region: `set_input_region` is a
+//! no-op on Windows, and `focus: false` alone only chooses `SW_SHOWNOACTIVATE`
+//! for the first show while leaving an ordinary, activatable application window
+//! behind. The host therefore creates the overlay hidden
+//! (`WindowOptions.show = false`) and, as soon as the raw `cx.open_window` task
+//! resolves, takes the exact HWND from
 //! `raw_window_handle::HasWindowHandle` and applies and validates the native
 //! overlay contract in the same host update before any further await. The
 //! window is shown only after the styles and placement are in place, so
@@ -25,8 +25,8 @@
 //!   no Alt+Tab entry.
 //! * `WS_EX_TRANSPARENT | WS_EX_LAYERED`: the whole rectangle is click-through
 //!   to whatever is underneath. `WS_EX_NOREDIRECTIONBITMAP` is kept from GPUI
-//!   for its DirectComposition surface; the card drawn into it is opaque, so
-//!   this is not a visual transparency path.
+//!   for its DirectComposition surface, so the transparent surround and rounded
+//!   card composite per pixel instead of through an opaque redirection surface.
 //! * `HWND_TOPMOST` / `WS_EX_TOPMOST` through `SetWindowPos` with
 //!   `SWP_NOACTIVATE`: above normal windows, including borderless fullscreen
 //!   ones, without taking focus.

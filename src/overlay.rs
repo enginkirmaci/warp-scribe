@@ -14,10 +14,11 @@
 //! On Windows the same [`OverlayView`] renders in a raw GPUI window whose
 //! exact native HWND is restyled and positioned by `overlay_windows`: a
 //! topmost, non-activating, click-through tool window at the bottom-centre of
-//! the appropriate monitor's work area. The Windows surface is deliberately an
-//! opaque, square, full-window card: the transparent surround, rounded corners
-//! and drop shadow are the Linux layer-shell look only. `set_input_region` is a
-//! no-op in GPUI's Windows backend, so the native extended styles are what
+//! the appropriate monitor's work area. Like the Linux layer surface it is a
+//! transparent window with an inset rounded card and drop shadow; GPUI's
+//! Windows renderer draws through DirectComposition with a premultiplied swap
+//! chain, so the transparent surround composites per pixel. `set_input_region`
+//! is a no-op in GPUI's Windows backend, so the native extended styles are what
 //! makes the rectangle pointer-transparent there. Layer-shell types and options
 //! stay Linux-only; the state language, timings, 13 bands, `show_popup` and
 //! `reduce_motion` handling are shared unchanged.
@@ -27,7 +28,10 @@
 //! bands), transcribing, done/copied (800 ms), no speech (1,200 ms) and error
 //! (1,600 ms). The host owns the phase/outcome machine and the old 80 ms level
 //! and 250 ms partial cadences; this view draws what the host reports and has
-//! no focusable elements or input handlers.
+//! no focusable elements or input handlers. In batch mode there is no live
+//! partial, so the card collapses to a compact bottom-anchored pill containing
+//! only the microphone glyph and the 13-band meter: no heading, status or error
+//! text is drawn.
 
 #[cfg(target_os = "linux")]
 use gpui::layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions};
@@ -37,6 +41,7 @@ use gpui::{
     WindowBounds, WindowKind, WindowOptions, div, point, px, relative, size,
 };
 use warp_scribe_core::session::Phase;
+use warp_scribe_core::settings::DictationMode;
 use warpui_kit_core::about::{self, AppId};
 use warpui_kit_core::palette;
 
@@ -53,18 +58,27 @@ pub const OVERLAY_NAMESPACE: &str = "warp-scribe-overlay";
 /// the whole rectangle is pointer-transparent regardless.
 pub const OVERLAY_WIDTH: f32 = 520.;
 pub const OVERLAY_HEIGHT: f32 = 124.;
-/// The rendered card footprint. Linux keeps the 480x92 rounded card inside the
-/// transparent 520x124 layer surface; Windows paints an opaque square card that
-/// fills the whole window (no transparent surround, no rounded corners, no
-/// shadow).
-#[cfg(target_os = "linux")]
+/// The rendered card footprint: a 480x92 rounded card inside the transparent
+/// 520x124 surface on both platforms.
 pub const OVERLAY_CARD_WIDTH: f32 = OVERLAY_WIDTH - 40.;
-#[cfg(not(target_os = "linux"))]
-pub const OVERLAY_CARD_WIDTH: f32 = OVERLAY_WIDTH;
-#[cfg(target_os = "linux")]
 pub const OVERLAY_CARD_HEIGHT: f32 = OVERLAY_HEIGHT - 32.;
-#[cfg(not(target_os = "linux"))]
-pub const OVERLAY_CARD_HEIGHT: f32 = OVERLAY_HEIGHT;
+/// The single-line card height used while dictation is in batch mode.
+pub const OVERLAY_BATCH_CARD_HEIGHT: f32 = 52.;
+/// The compact batch card width: just the glyph and the 13-band meter, with no
+/// room reserved for text.
+pub const OVERLAY_BATCH_CARD_WIDTH: f32 = 152.;
+/// Vertical inset from the window bottom to the card, so the live and batch
+/// cards share the same bottom edge regardless of their height.
+pub const OVERLAY_CARD_BOTTOM_INSET: f32 = (OVERLAY_HEIGHT - OVERLAY_CARD_HEIGHT) / 2.;
+/// Linux only: the card (HUD) background is 85% opaque so the desktop shows
+/// faintly through the rounded card. Windows keeps the opaque card.
+#[cfg(target_os = "linux")]
+pub const OVERLAY_CARD_BG_OPACITY: f32 = 0.85;
+/// The 13-band meter footprint in the heading row.
+pub const BAND_WIDTH: f32 = 4.;
+pub const BAND_MIN_HEIGHT: f32 = 3.;
+pub const BAND_MAX_HEIGHT: f32 = 15.;
+pub const BAND_METER_HEIGHT: f32 = 18.;
 /// Gap between the overlay and the bottom screen edge.
 pub const OVERLAY_BOTTOM_MARGIN: f32 = 40.;
 
@@ -322,8 +336,9 @@ pub fn overlay_window_options() -> Option<WindowOptions> {
         // ordinary, activatable window: `overlay_windows` applies the
         // no-activate, click-through and topmost styles through the raw HWND,
         // positions it on the target monitor, and only then shows it
-        // non-activating. The surface is opaque: there is no transparent
-        // surround or rounded card on Windows.
+        // non-activating. The window background is transparent so GPUI's
+        // DirectComposition swap chain composites the inset rounded card per
+        // pixel, matching the Linux layer-shell surround.
         window_bounds: Some(WindowBounds::Windowed(gpui::Bounds {
             origin: point(px(0.), px(0.)),
             size: size(px(OVERLAY_WIDTH), px(OVERLAY_HEIGHT)),
@@ -331,7 +346,7 @@ pub fn overlay_window_options() -> Option<WindowOptions> {
         focus: false,
         show: false,
         kind: WindowKind::PopUp,
-        window_background: WindowBackgroundAppearance::Opaque,
+        window_background: WindowBackgroundAppearance::Transparent,
         app_id: Some("warp-scribe".into()),
         is_resizable: false,
         is_minimizable: false,
@@ -360,12 +375,13 @@ impl OverlayView {
 
 impl Render for OverlayView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (mode, partial, bands) = {
+        let (mode, partial, bands, batch) = {
             let host = self.host.read(cx);
             let mode = host.overlay_mode().clone();
             let partial = host.partial().map(str::to_string);
             let bands = host.displayed_bands();
-            (mode, partial, bands)
+            let batch = host.settings().dictation_mode == DictationMode::Batch;
+            (mode, partial, bands, batch)
         };
         let heading = mode.heading();
         let detail = mode.detail(partial.as_deref());
@@ -391,114 +407,140 @@ impl Render for OverlayView {
         } else {
             theme::font_meta()
         };
+        let detail_color = if error {
+            theme::text()
+        } else {
+            theme::text_muted()
+        };
+        let card_height = if batch {
+            OVERLAY_BATCH_CARD_HEIGHT
+        } else {
+            OVERLAY_CARD_HEIGHT
+        };
+        let card_width = if batch {
+            OVERLAY_BATCH_CARD_WIDTH
+        } else {
+            OVERLAY_CARD_WIDTH
+        };
 
+        #[cfg(target_os = "linux")]
+        let card_bg = theme::popup().opacity(OVERLAY_CARD_BG_OPACITY);
+        #[cfg(not(target_os = "linux"))]
+        let card_bg = theme::popup();
         let card = div()
-            .w(px(OVERLAY_CARD_WIDTH))
-            .h(px(OVERLAY_CARD_HEIGHT))
+            .w(px(card_width))
+            .h(px(card_height))
             .debug_selector(|| "scribe-overlay-card".into())
             .px_4()
             .flex()
             .items_center()
-            .gap_3()
             .overflow_hidden()
-            .bg(theme::popup())
+            .bg(card_bg)
             .border_1()
-            .border_color(theme::line_strong());
-        // The transparent surround, rounded corners and shadow are the Linux
-        // look; Windows uses an opaque square card with no rounding.
-        #[cfg(target_os = "linux")]
-        let card = card.rounded(px(14.)).shadow_lg();
+            .border_color(theme::line_strong())
+            .rounded(px(14.))
+            .shadow_lg();
 
-        let card = card
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .child(about::glyph(
-                        AppId::Scribe,
-                        px(theme::icon_large()),
-                        glyph_color,
-                    )),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .debug_selector(|| "scribe-overlay-heading".into())
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_size(px(theme::font_meta()))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme::accent_ink())
-                                    .child(heading),
-                            )
-                            .when(listening, |row| {
-                                row.child(
-                                    div()
-                                        .debug_selector(|| "scribe-overlay-bands".into())
-                                        .flex()
-                                        .flex_shrink_0()
-                                        .items_end()
-                                        .gap_1()
-                                        .h(px(28.))
-                                        .children((0..BANDS).map(move |index| {
-                                            let band = bands[index].clamp(0.0, 1.0);
-                                            div()
-                                                .debug_selector(move || {
-                                                    format!("scribe-overlay-band-{index}")
-                                                })
-                                                .w(px(6.))
-                                                .h(px(4. + 24. * band))
-                                                .rounded_full()
-                                                .bg(if band > 0.03 {
-                                                    theme::accent()
-                                                } else {
-                                                    theme::line_strong()
-                                                })
-                                        })),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .debug_selector(move || detail_selector.into())
-                            .min_w_0()
-                            .text_size(px(detail_size))
-                            .text_color(if error {
-                                theme::text()
-                            } else {
-                                theme::text_muted()
-                            })
-                            .overflow_hidden()
-                            .line_clamp(2)
-                            .text_ellipsis()
-                            .when(listening, |text| text.line_height(relative(1.2)))
-                            .child(detail),
-                    ),
-            );
-        let surface = div()
+        let heading = div()
+            .debug_selector(|| "scribe-overlay-heading".into())
+            .min_w_0()
+            .text_size(px(theme::font_meta()))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(theme::accent_ink())
+            .flex_1()
+            .child(heading);
+
+        let bands = move || {
+            div()
+                .debug_selector(|| "scribe-overlay-bands".into())
+                .flex()
+                .flex_shrink_0()
+                .items_end()
+                .gap_0p5()
+                .h(px(BAND_METER_HEIGHT))
+                .children((0..BANDS).map(move |index| {
+                    let band = bands[index].clamp(0.0, 1.0);
+                    div()
+                        .debug_selector(move || format!("scribe-overlay-band-{index}"))
+                        .w(px(BAND_WIDTH))
+                        .h(px(BAND_MIN_HEIGHT + BAND_MAX_HEIGHT * band))
+                        .rounded_full()
+                        .bg(if band > 0.03 {
+                            theme::accent()
+                        } else {
+                            theme::line_strong()
+                        })
+                }))
+        };
+
+        let glyph = div()
+            .debug_selector(|| "scribe-overlay-glyph".into())
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .child(about::glyph(
+                AppId::Scribe,
+                px(theme::icon_small()),
+                glyph_color,
+            ));
+
+        let body = if batch {
+            // Batch mode has no live partial and no text at all: only the
+            // microphone glyph and the 13-band meter remain.
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .child(glyph)
+                .child(bands())
+        } else {
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(glyph)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(heading)
+                                .when(listening, |row| row.child(bands())),
+                        )
+                        .child(
+                            div()
+                                .debug_selector(move || detail_selector.into())
+                                .min_w_0()
+                                .text_size(px(detail_size))
+                                .text_color(detail_color)
+                                .overflow_hidden()
+                                .line_clamp(2)
+                                .text_ellipsis()
+                                .when(listening, |text| text.line_height(relative(1.2)))
+                                .child(detail),
+                        ),
+                )
+        };
+
+        let card = card.child(body);
+        div()
             .size_full()
             .debug_selector(|| "scribe-overlay".into())
             .flex()
-            .items_center()
+            .items_end()
             .justify_center()
-            .child(card);
-        // Windows' opaque window clear is white; paint the surface itself with
-        // the card colour so no edge/sampling gap can show a white rim.
-        #[cfg(target_os = "windows")]
-        let surface = surface.bg(theme::popup());
-        surface
+            .pb(px(OVERLAY_CARD_BOTTOM_INSET))
+            .child(card)
     }
 }
 
@@ -538,19 +580,23 @@ mod tests {
         assert_eq!(
             (OVERLAY_CARD_WIDTH, OVERLAY_CARD_HEIGHT),
             (OVERLAY_WIDTH - 40., OVERLAY_HEIGHT - 32.),
-            "Linux keeps the inset rounded card inside the transparent surround"
+            "the inset rounded card sits inside the transparent surround"
+        );
+        assert_eq!(
+            OVERLAY_CARD_BOTTOM_INSET, 16.,
+            "the card keeps its bottom inset inside the 520x124 surface"
         );
     }
 
     #[cfg(target_os = "windows")]
     #[test]
-    fn the_overlay_options_are_an_opaque_square_windows_tool_window() {
+    fn the_overlay_options_are_a_transparent_windows_tool_window() {
         let options = overlay_window_options().expect("the Windows overlay options are available");
         assert!(!options.focus, "the overlay must never ask for focus");
         assert_eq!(
             options.window_background,
-            WindowBackgroundAppearance::Opaque,
-            "Windows removes the overlay's visual transparency"
+            WindowBackgroundAppearance::Transparent,
+            "Windows composites the transparent surround per pixel"
         );
         assert!(options.titlebar.is_none(), "the card has no titlebar");
         assert_eq!(
@@ -563,8 +609,50 @@ mod tests {
         assert_eq!(bounds.size.height, px(OVERLAY_HEIGHT));
         assert_eq!(
             (OVERLAY_CARD_WIDTH, OVERLAY_CARD_HEIGHT),
-            (OVERLAY_WIDTH, OVERLAY_HEIGHT),
-            "the Windows card fills the window with no transparent surround"
+            (OVERLAY_WIDTH - 40., OVERLAY_HEIGHT - 32.),
+            "the Windows card is the same inset rounded card as on Linux"
+        );
+    }
+
+    #[test]
+    fn the_batch_card_is_a_compact_glyph_and_band_pill() {
+        const {
+            assert!(
+                OVERLAY_BATCH_CARD_HEIGHT < OVERLAY_CARD_HEIGHT,
+                "the batch pill is shorter than the two-line live card"
+            );
+            assert!(
+                OVERLAY_BATCH_CARD_WIDTH < OVERLAY_CARD_WIDTH,
+                "the batch pill is narrower than the live card"
+            );
+            assert!(
+                OVERLAY_BATCH_CARD_WIDTH >= 136.,
+                "the batch pill still fits the glyph, gap, bands and padding"
+            );
+            assert!(
+                OVERLAY_CARD_WIDTH == 480.,
+                "the live card keeps its 480 px width"
+            );
+            assert!(BAND_WIDTH < 6., "the animation bars are narrower");
+            assert!(
+                BAND_METER_HEIGHT < 28.,
+                "the animation meter is shorter than the old 28 px row"
+            );
+            assert!(
+                BAND_MIN_HEIGHT + BAND_MAX_HEIGHT <= BAND_METER_HEIGHT,
+                "the tallest band fits inside the meter"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_linux_card_background_is_85_percent_opaque() {
+        let background = theme::popup().opacity(OVERLAY_CARD_BG_OPACITY);
+        assert!(
+            (background.a - 0.85).abs() < 1.0e-6,
+            "the Linux HUD background is 85% opaque, got {}",
+            background.a
         );
     }
 

@@ -276,11 +276,25 @@ the provenance rules that are easy to break.
   (ksni) runs on its own thread; GPUI never touches D-Bus. The overlay carries
   no brand or engine text: while listening it is the Listening heading, the
   13-band animation and the live partial only. Listening layout: keep the
-  520×124 window / 480×92 Linux card footprint; the live partial is the main
-  read, using `font_list_title()` with a 1.2 line height and a 2-line clamp, and
+  520×124 window / 480×92 card footprint (shared by both platforms); the live
+  partial is the main read, using `font_list_title()` with a 1.2 line height
+  and a 2-line clamp, and
   the 13 bands sit in the heading row so two lines still fit. On Windows the
-  same view is an opaque, square, full-window card (no transparency, rounding or
-  shadow); the transparent surround and rounded card are the Linux look only.
+  same view uses `WindowBackgroundAppearance::Transparent` and the same inset
+  480×92 rounded card and shadow through GPUI's DirectComposition path; the
+  native click-through/topmost/no-activate styles stay, and the opaque Windows
+  square card is gone. On Linux the card/HUD background is drawn at 85%
+  opacity (`OVERLAY_CARD_BG_OPACITY`) so the desktop shows faintly through;
+  Windows keeps the opaque popup colour. The microphone glyph uses
+  `theme::icon_small()` and the
+  13-band meter is 4 px wide on an 18 px row. In batch mode
+  (`dictation_mode = "batch"`) there is no live partial and no text at all: the
+  card is a compact bottom-anchored pill (`OVERLAY_BATCH_CARD_WIDTH` ×
+  `OVERLAY_BATCH_CARD_HEIGHT`) containing only the microphone glyph and the
+  13-band meter, with no heading, detail or error sentence; the bands animate
+  while listening and the glyph colour still follows the state.
+  `OVERLAY_CARD_BOTTOM_INSET` keeps the live and batch cards' bottom edges
+  aligned.
   The 5-second
   overlay watchdog (`host::OVERLAY_WATCHDOG`) hides an active card after five
   seconds without a fresh core report (phase/status change, partial, level,

@@ -26,14 +26,15 @@ use warp_scribe::host::{
     Host, HostConfig, HostEnvironment, HostEvent, Launch, MainSection, OVERLAY_WATCHDOG,
 };
 use warp_scribe::overlay::{
-    COPIED_MS, DONE_MS, ERROR_MS, NO_SPEECH_MS, OVERLAY_CARD_HEIGHT, OVERLAY_CARD_WIDTH,
+    BAND_METER_HEIGHT, BAND_WIDTH, COPIED_MS, DONE_MS, ERROR_MS, NO_SPEECH_MS,
+    OVERLAY_BATCH_CARD_HEIGHT, OVERLAY_BATCH_CARD_WIDTH, OVERLAY_CARD_HEIGHT, OVERLAY_CARD_WIDTH,
     OverlayMode, OverlayPolicy, OverlayView,
 };
 use warp_scribe::tray::TrayPhase;
 use warp_scribe::ui::window::MainWindow;
 use warp_scribe_core::paths::{Env, Paths};
 use warp_scribe_core::session::Phase;
-use warp_scribe_core::settings::{Settings, SettingsSnapshot, WindowBox};
+use warp_scribe_core::settings::{DictationMode, Settings, SettingsSnapshot, WindowBox};
 use warpui_kit_core::about::{self, AppId};
 
 #[derive(Default)]
@@ -1556,6 +1557,150 @@ fn the_live_detail_uses_the_larger_title_size_and_bands_sit_in_the_header(cx: &m
             bounds.origin.y >= card.origin.y
                 && bounds.origin.y + bounds.size.height <= card.origin.y + card.size.height,
             "{name} stays inside the card vertically: {name}={bounds:?} card={card:?}"
+        );
+    }
+}
+
+#[gpui_kit::gpui::test]
+fn the_batch_overlay_is_a_compact_pill_with_only_the_glyph_and_bands(cx: &mut TestAppContext) {
+    let settings = Settings {
+        dictation_mode: DictationMode::Batch,
+        ..Settings::default()
+    };
+    let core = FakeCore::new();
+    core.set_settings_snapshot(snapshot_of(&settings));
+    let probe = start_probe(
+        cx,
+        Launch { background: true },
+        OverlayPolicy::WaylandLayerShell,
+        core,
+    );
+    probe.core.set_phase(Phase::Recording);
+    probe.core.push_update(CoreUpdate::Level(LevelFrame {
+        level: 0.8,
+        bands: [0.7; 13],
+    }));
+    pump(cx);
+    assert_eq!(mode(&probe, cx), OverlayMode::Listening);
+    let overlay = overlay_window(&probe, cx).expect("listening shows the overlay");
+    let view = VisualTestContext::from_window(overlay, cx).into_mut();
+    view.run_until_parked();
+    view.update(|window, cx| drop(window.draw(cx)));
+
+    let card = view
+        .debug_bounds("scribe-overlay-card")
+        .expect("the overlay card is drawn");
+    assert_eq!(card.size.width, px(OVERLAY_BATCH_CARD_WIDTH));
+    assert_eq!(
+        card.size.height,
+        px(OVERLAY_BATCH_CARD_HEIGHT),
+        "batch listening is a compact single-line pill"
+    );
+    assert!(
+        view.debug_bounds("scribe-overlay-heading").is_none(),
+        "batch mode removes the heading text"
+    );
+    assert!(
+        view.debug_bounds("scribe-overlay-detail").is_none(),
+        "batch mode removes the detail text"
+    );
+    let bands = view
+        .debug_bounds("scribe-overlay-bands")
+        .expect("the bands are drawn");
+    let glyph = view
+        .debug_bounds("scribe-overlay-glyph")
+        .expect("the microphone glyph is drawn");
+    assert!(
+        glyph.origin.y < bands.origin.y + bands.size.height
+            && bands.origin.y < glyph.origin.y + glyph.size.height,
+        "the glyph and bands share the single row: glyph={glyph:?} bands={bands:?}"
+    );
+    assert!(
+        glyph.size.width < px(20.) && glyph.size.height < px(20.),
+        "the microphone glyph is smaller than the old 20 px icon: {glyph:?}"
+    );
+    assert!(
+        bands.size.height <= px(BAND_METER_HEIGHT) && bands.size.height < px(28.),
+        "the animation meter is shorter than the old 28 px row: {bands:?}"
+    );
+    let band = view
+        .debug_bounds("scribe-overlay-band-0")
+        .expect("the first band is drawn");
+    assert_eq!(band.size.width, px(BAND_WIDTH));
+    assert!(band.size.height <= px(BAND_METER_HEIGHT));
+    for (name, bounds) in [("glyph", glyph), ("bands", bands)] {
+        assert!(
+            bounds.origin.x >= card.origin.x
+                && bounds.origin.x + bounds.size.width <= card.origin.x + card.size.width,
+            "{name} stays inside the card horizontally: {name}={bounds:?} card={card:?}"
+        );
+        assert!(
+            bounds.origin.y >= card.origin.y
+                && bounds.origin.y + bounds.size.height <= card.origin.y + card.size.height,
+            "{name} stays inside the card vertically: {name}={bounds:?} card={card:?}"
+        );
+    }
+}
+
+#[gpui_kit::gpui::test]
+fn a_batch_error_card_shows_only_the_glyph_and_bands(cx: &mut TestAppContext) {
+    let settings = Settings {
+        dictation_mode: DictationMode::Batch,
+        ..Settings::default()
+    };
+    let core = FakeCore::new();
+    core.set_settings_snapshot(snapshot_of(&settings));
+    let probe = start_probe(
+        cx,
+        Launch { background: true },
+        OverlayPolicy::WaylandLayerShell,
+        core,
+    );
+    probe
+        .core
+        .push_update(CoreUpdate::Outcome(FinishOutcome::Error {
+            message: "W".repeat(200),
+        }));
+    pump(cx);
+    assert!(matches!(mode(&probe, cx), OverlayMode::Error { .. }));
+    let overlay = overlay_window(&probe, cx).expect("error shows the overlay");
+    let view = VisualTestContext::from_window(overlay, cx).into_mut();
+    view.run_until_parked();
+    view.update(|window, cx| drop(window.draw(cx)));
+
+    let card = view
+        .debug_bounds("scribe-overlay-card")
+        .expect("the overlay card is drawn");
+    assert_eq!(card.size.width, px(OVERLAY_BATCH_CARD_WIDTH));
+    assert_eq!(
+        card.size.height,
+        px(OVERLAY_BATCH_CARD_HEIGHT),
+        "a batch error stays the compact single-line pill"
+    );
+    assert!(
+        view.debug_bounds("scribe-overlay-heading").is_none()
+            && view.debug_bounds("scribe-overlay-error").is_none()
+            && view.debug_bounds("scribe-overlay-detail").is_none(),
+        "batch mode draws no heading or error text"
+    );
+    let glyph = view
+        .debug_bounds("scribe-overlay-glyph")
+        .expect("the microphone glyph is drawn");
+    let bands = view
+        .debug_bounds("scribe-overlay-bands")
+        .expect("the bands are drawn");
+    assert!(
+        glyph.origin.y < bands.origin.y + bands.size.height
+            && bands.origin.y < glyph.origin.y + glyph.size.height,
+        "the glyph and bands share the single row: glyph={glyph:?} bands={bands:?}"
+    );
+    for (name, bounds) in [("glyph", glyph), ("bands", bands)] {
+        assert!(
+            bounds.origin.x >= card.origin.x
+                && bounds.origin.x + bounds.size.width <= card.origin.x + card.size.width
+                && bounds.origin.y >= card.origin.y
+                && bounds.origin.y + bounds.size.height <= card.origin.y + card.size.height,
+            "{name} stays inside the card: {name}={bounds:?} card={card:?}"
         );
     }
 }
