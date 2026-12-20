@@ -320,6 +320,7 @@ fn settings_reports_all_schema_fields_path_and_key_presence_never_the_key() {
         "batch_tag_audio_events:",
         "model:",
         "language:",
+        "whisper_language:",
         "commit:",
         "vad_silence_threshold_secs:",
         "keyterms:",
@@ -389,6 +390,7 @@ fn settings_reports_all_schema_fields_path_and_key_presence_never_the_key() {
     assert_eq!(value["engine"], "elevenlabs");
     assert_eq!(value["fallback_to_local"], false);
     assert_eq!(value["language"], "auto");
+    assert_eq!(value["whisper_language"], "auto");
     assert_eq!(value["show_popup"], true);
     assert_eq!(value["key_present"], false);
     assert_eq!(value["window_box"], Value::Null);
@@ -430,6 +432,8 @@ fn settings_set_validates_writes_atomically_and_applies_live() {
             "scribe_v2_realtime",
             "language",
             "tr",
+            "whisper_language",
+            "en",
             "keyterms",
             "alpha, beta",
             "secondary_languages",
@@ -450,6 +454,7 @@ fn settings_set_validates_writes_atomically_and_applies_live() {
     let text = stdout(&output);
     assert!(text.contains("model: scribe_v2_realtime"), "{text}");
     assert!(text.contains("language: tr"), "{text}");
+    assert!(text.contains("whisper_language: en"), "{text}");
     assert!(text.contains("keyterms: alpha, beta"), "{text}");
     assert!(text.contains("secondary_languages: en, de"), "{text}");
     assert!(text.contains("dictation_mode: batch"), "{text}");
@@ -464,6 +469,7 @@ fn settings_set_validates_writes_atomically_and_applies_live() {
     let written = running.settings_json();
     assert_eq!(written["model"], "scribe_v2_realtime");
     assert_eq!(written["language"], "tr");
+    assert_eq!(written["whisper_language"], "en");
     assert_eq!(written["keyterms"], serde_json::json!(["alpha", "beta"]));
     assert_eq!(
         written["secondary_languages"],
@@ -619,6 +625,7 @@ fn settings_usage_errors_and_missing_app() {
         "batch_tag_audio_events",
         "model",
         "language",
+        "whisper_language",
         "commit",
         "vad_silence_threshold_secs",
         "keyterms",

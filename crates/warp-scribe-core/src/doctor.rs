@@ -503,16 +503,24 @@ fn config_warning_hint(paths: &Paths, warnings: &[String]) -> String {
 }
 
 fn language_check(settings: &Settings) -> Check {
-    match crate::settings::validate_language(&settings.language) {
+    let key = match settings.engine {
+        Engine::ElevenLabs => "language",
+        Engine::Whisper => "whisper_language",
+    };
+    match crate::settings::validate_language(settings.active_language()) {
         Ok(code) => Check::ok(
             ids::LANGUAGE,
             format!("language: {code}"),
-            "the language is sent with live requests; set `auto` or a 2-3 letter code in Warp Scribe settings; doctor never rewrites settings",
+            format!(
+                "`{key}` is used by the selected engine; set `auto` or a 2-3 letter code in Warp Scribe settings; doctor never rewrites settings"
+            ),
         ),
         Err(error) => Check::warn(
             ids::LANGUAGE,
-            format!("invalid language setting: {}", clean(&error, MAX_DETAIL)),
-            "set `language` to `auto` or a 2-3 letter code (for example `tr`) in Warp Scribe settings; the app may reject the current value and doctor never edits the file",
+            format!("invalid {key} setting: {}", clean(&error, MAX_DETAIL)),
+            format!(
+                "set `{key}` to `auto` or a 2-3 letter code (for example `tr`) in Warp Scribe settings; the app may reject the current value and doctor never edits the file"
+            ),
         ),
     }
 }

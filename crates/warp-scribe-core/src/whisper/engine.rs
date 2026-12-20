@@ -192,14 +192,19 @@ impl LocalEngine for WhisperEngine {
         if !prompt.trim().is_empty() {
             params.set_initial_prompt(prompt.trim());
         }
-        match request.language.as_deref() {
-            Some(code) if !code.is_empty() && !code.eq_ignore_ascii_case("auto") => {
-                params.set_language(Some(code));
+        match language_setting(request.language.as_deref()) {
+            LanguageSetting::Auto => {
+                // whisper.cpp treats `detect_language = true` as a
+                // detect-only pass: whisper_full returns after detection and
+                // decodes nothing. With detect_language false, a null or
+                // "auto" language detects the language and then transcribes
+                // with it in the same call.
+                params.set_language(Some("auto"));
                 params.set_detect_language(false);
             }
-            _ => {
-                params.set_language(None);
-                params.set_detect_language(true);
+            LanguageSetting::Fixed(code) => {
+                params.set_language(Some(code));
+                params.set_detect_language(false);
             }
         }
         // No abort callback: whisper-rs 0.16's safe callback wrapper stores
@@ -231,5 +236,37 @@ impl LocalEngine for WhisperEngine {
             text.push_str(piece);
         }
         Ok(text)
+    }
+}
+
+/// The effective language for one request: `None`, empty or `auto` lets
+/// Whisper detect it; a fixed code pins it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LanguageSetting<'a> {
+    Auto,
+    Fixed(&'a str),
+}
+
+fn language_setting(language: Option<&str>) -> LanguageSetting<'_> {
+    match language {
+        Some(code) if !code.is_empty() && !code.eq_ignore_ascii_case("auto") => {
+            LanguageSetting::Fixed(code)
+        }
+        _ => LanguageSetting::Auto,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LanguageSetting, language_setting};
+
+    #[test]
+    fn auto_and_empty_languages_detect_and_fixed_codes_pin() {
+        assert_eq!(language_setting(None), LanguageSetting::Auto);
+        assert_eq!(language_setting(Some("")), LanguageSetting::Auto);
+        assert_eq!(language_setting(Some("auto")), LanguageSetting::Auto);
+        assert_eq!(language_setting(Some("AUTO")), LanguageSetting::Auto);
+        assert_eq!(language_setting(Some("tr")), LanguageSetting::Fixed("tr"));
+        assert_eq!(language_setting(Some("en")), LanguageSetting::Fixed("en"));
     }
 }

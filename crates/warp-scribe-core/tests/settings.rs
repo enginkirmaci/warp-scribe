@@ -54,6 +54,7 @@ fn defaults_match_the_old_configuration() {
     let (settings, warnings) = Settings::load(&paths.settings_file).unwrap();
     assert_eq!(settings.model, "scribe_v3_live");
     assert_eq!(settings.language, "auto");
+    assert_eq!(settings.whisper_language, "auto");
     assert_eq!(settings.commit, "turn_prediction");
     assert_eq!(settings.vad_silence_threshold_secs, 2.5);
     assert!(settings.keyterms.is_empty());
@@ -469,6 +470,8 @@ fn validation_accepts_the_documented_values() {
         ("model", "scribe_v3_live"),
         ("language", "auto"),
         ("language", "tr"),
+        ("whisper_language", "auto"),
+        ("whisper_language", "en"),
         ("commit", "vad"),
         ("commit", "manual"),
         ("commit", "turn_prediction"),
@@ -510,6 +513,7 @@ fn validation_rejects_bad_values_with_a_readable_message() {
         ("model", ""),
         ("model", "a b"),
         ("language", "turkish"),
+        ("whisper_language", "turkish"),
         ("commit", "auto"),
         ("keyterms", long.as_str()),
         ("secondary_languages", "turkce"),
@@ -553,6 +557,7 @@ fn a_rejected_value_leaves_the_file_byte_identical() {
     for (key, value) in [
         ("model", ""),
         ("language", "turkish"),
+        ("whisper_language", "turkish"),
         ("commit", "auto"),
         ("vad_silence_threshold_secs", "42"),
         ("inject", "sometimes"),

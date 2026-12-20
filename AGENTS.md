@@ -75,7 +75,10 @@ the provenance rules that are easy to break.
   `false`); `shortcut` defaults to `right-alt`. `dictation_mode` defaults to
   `live` (`live` or `batch`); the Scribe batch keys are `batch_no_verbatim`
   (default `true`), `batch_numbers_format` (default `digits`, or `words`) and
-  `batch_tag_audio_events` (default `false`). `FIELDS` is 33 editable keys and
+  `batch_tag_audio_events` (default `false`). `language` is the ElevenLabs
+  language and `whisper_language` is the separate local Whisper language
+  (both default `auto`; switching engines never rewrites the other value).
+  `FIELDS` is 34 editable keys and
   `Settings::display_model()` returns `whisper-medium` for the local engine
   and `scribe_v3` for cloud batch (the configured live `model` otherwise).
 
@@ -140,8 +143,12 @@ the provenance rules that are easy to break.
   engine (the cloud path keeps `DRAIN_TIMEOUT + DRAIN_GRACE`), because CPU
   inference of the tail segment plus any queued preview/final normally takes
   several seconds; exceeding it still fails the take and keeps its WAV.
-  Silence/short audio is discarded. `language = auto` lets
-  Whisper detect; a fixed 2-3 letter code pins it. Do not claim streaming,
+  Silence/short audio is discarded. `whisper_language = auto` lets
+  Whisper detect and then transcribe in the same pass (whisper.cpp's
+  `detect_language = true` is detect-only and returns before decoding, so the
+  engine never sets it); a fixed 2-3 letter code pins it. Cloud requests use
+  `language`; local requests and local retry fallbacks use
+  `whisper_language`. Do not claim streaming,
   audio overlap, a model ladder, an automatic download or a separate local-only
   mode.
 - Stopping ends capture promptly and finalises in the background. The phase
@@ -179,10 +186,12 @@ the provenance rules that are easy to break.
 - UI: Settings → Dictation selects the engine then the **Dictation mode**
   segmented control (Live/Batch) and hides Scribe-only fields for local,
   showing the model status and explicit download instead. In cloud batch it
-  shows language, the three batch options, keyterms, `fallback_to_local` and
+  shows the ElevenLabs language, the three batch options, keyterms,
+  `fallback_to_local` and
   `max_session_secs` and hides the live-only model/commit/VAD/
   secondary_languages/filter_background_audio/multilang_mode/keepalive/
-  reconnect_context fields; local batch shows the model card, language,
+  reconnect_context fields; local batch shows the model card, the Whisper
+  language (`whisper_language`),
   keyterms and `max_session_secs` with a note that the Scribe-only batch
   options do not apply. The Injection pane hides `live_preedit`/`hold_live` in
   batch mode and explains that insertion happens once at stop. Onboarding
@@ -417,7 +426,7 @@ the provenance rules that are easy to break.
   yet finalising picks it up, and a take already finalising keeps its snapshot
   with a door note saying so), and every other key is refused without
   touching the running config or file. The CLI `settings` text output prints
-  `dictation_mode`, the three batch keys and `shortcut`; its help lists the 33
+  `dictation_mode`, the three batch keys, `whisper_language` and `shortcut`; its help lists the 34
   keys. The key is `ELEVENLABS_API_KEY` then
   `~/.warp/scribe/api-key` (`0600`, `Debug` redacted). Never log or print a
   key/transcript; `status` intentionally exposes `last_transcript`, and logs

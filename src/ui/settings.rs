@@ -71,8 +71,9 @@ pub const BATCH_INJECT_NOTE: &str = "Live preedit and Hold live apply to live mo
 pub const FALLBACK_TO_LOCAL_DESC: &str = "Off by default. Only affects retry of a failed cloud take (UI Retry / retry-last): when the verified local Whisper Medium model is ready, that retry runs locally. There is no mid-take switch and no take-start fallback; if the local retry also fails, the WAV stays spooled and no automatic cloud retry happens.";
 /// Shown while the cloud engine is selected and no key is present.
 pub const CLOUD_MISSING_KEY_HINT: &str = "Cloud dictation needs an ElevenLabs API key; add or verify it in Settings → General (or ELEVENLABS_API_KEY).";
-/// Language copy for the local engine.
-pub const WHISPER_LANGUAGE_DESC: &str = "`auto` lets Whisper detect the language; a 2–3 letter code such as `tr` pins it (the MVP does not force a language).";
+/// Language copy for the local engine. This is a separate setting from the
+/// cloud `language`; switching engines never overwrites the other value.
+pub const WHISPER_LANGUAGE_DESC: &str = "Whisper's own language, separate from the ElevenLabs language. `auto` lets Whisper detect the language; a 2–3 letter code such as `tr` pins it.";
 /// Keyterms copy for the local engine.
 pub const WHISPER_KEYTERMS_DESC: &str = "Comma-separated names, products or jargon used as Whisper initial-prompt hotwords. Up to 100 terms, 50 characters each and 1000 characters total. Applying keyterms during a take is sent live; local hotwords do not incur the Scribe keyterm surcharge.";
 /// The local model card's static description.
@@ -203,6 +204,7 @@ pub struct SettingsUi {
     // text fields
     pub model: Entity<InputState>,
     pub language: Entity<InputState>,
+    pub whisper_language: Entity<InputState>,
     pub vad: Entity<InputState>,
     pub keyterms: Entity<InputState>,
     pub secondary_languages: Entity<InputState>,
@@ -327,6 +329,8 @@ impl SettingsUi {
         } = seed;
         let model = make_input(window, cx, settings.model.clone(), "scribe_v3_live");
         let language = make_input(window, cx, settings.language.clone(), "auto or tr");
+        let whisper_language =
+            make_input(window, cx, settings.whisper_language.clone(), "auto or tr");
         let vad = make_input(
             window,
             cx,
@@ -413,6 +417,7 @@ impl SettingsUi {
             focus,
             model,
             language,
+            whisper_language,
             vad,
             keyterms,
             secondary_languages,
@@ -452,6 +457,7 @@ impl SettingsUi {
         vec![
             ("model", self.model.clone()),
             ("language", self.language.clone()),
+            ("whisper_language", self.whisper_language.clone()),
             ("vad_silence_threshold_secs", self.vad.clone()),
             ("keyterms", self.keyterms.clone()),
             ("secondary_languages", self.secondary_languages.clone()),
@@ -495,6 +501,7 @@ pub fn validate_setting(key: &str, raw: &str) -> Result<String, String> {
         "batch_numbers_format" => core_settings::validate_batch_numbers_format(raw),
         "model" => core_settings::validate_model(raw),
         "language" => core_settings::validate_language(raw),
+        "whisper_language" => core_settings::validate_language(raw),
         "shortcut" => core_settings::validate_shortcut(raw),
         "commit" => core_settings::validate_commit(raw),
         "vad_silence_threshold_secs" => {
@@ -706,6 +713,7 @@ fn display_value(settings: &Settings, key: &str) -> String {
         "batch_numbers_format" => settings.batch_numbers_format.as_str().to_string(),
         "model" => settings.model.clone(),
         "language" => settings.language.clone(),
+        "whisper_language" => settings.whisper_language.clone(),
         "vad_silence_threshold_secs" => settings.vad_silence_threshold_secs.to_string(),
         "keyterms" => settings.keyterms.join(", "),
         "secondary_languages" => settings.secondary_languages.join(", "),
@@ -836,6 +844,7 @@ impl MainWindow {
         match key {
             "model" => Some(ui.model.clone()),
             "language" => Some(ui.language.clone()),
+            "whisper_language" => Some(ui.whisper_language.clone()),
             "vad_silence_threshold_secs" => Some(ui.vad.clone()),
             "keyterms" => Some(ui.keyterms.clone()),
             "secondary_languages" => Some(ui.secondary_languages.clone()),
@@ -2140,8 +2149,8 @@ impl MainWindow {
                 }
                 push!(self.settings_text_row(
                     "language",
-                    "Language",
-                    "`auto` lets Scribe detect the language, or use a 2–3 letter code such as `tr`.",
+                    "ElevenLabs language",
+                    "`auto` lets Scribe detect the language, or use a 2–3 letter code such as `tr`. This is separate from the Whisper language.",
                     first,
                     window,
                     cx,
@@ -2376,8 +2385,8 @@ impl MainWindow {
                     );
                 }
                 push!(self.settings_text_row(
-                    "language",
-                    "Language",
+                    "whisper_language",
+                    "Whisper language",
                     WHISPER_LANGUAGE_DESC,
                     first,
                     window,

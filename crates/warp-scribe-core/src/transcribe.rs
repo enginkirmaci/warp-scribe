@@ -247,6 +247,7 @@ pub async fn run(
     events: &mut dyn Write,
 ) -> RunResult {
     let model = requested_model(options, settings);
+    provider.set_whisper_language(Some(settings.whisper_language.clone()));
     let wav = match read_wav(&options.file) {
         Ok(wav) => wav,
         Err(error) => return failure(model, 0.0, error.to_string()),

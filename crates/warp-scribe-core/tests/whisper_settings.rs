@@ -38,17 +38,88 @@ fn defaults_are_cloud_with_no_local_retry_fallback() {
     let settings = Settings::default();
     assert_eq!(settings.engine, Engine::ElevenLabs);
     assert!(!settings.fallback_to_local);
+    assert_eq!(settings.language, "auto");
+    assert_eq!(settings.whisper_language, "auto");
+    assert_eq!(settings.active_language(), "auto");
     assert_eq!(settings.engine.as_str(), "elevenlabs");
     assert_eq!(Engine::Whisper.as_str(), "whisper");
     assert_eq!(settings.display_model(), settings.model);
     assert!(FIELDS.contains(&"engine"));
     assert!(FIELDS.contains(&"fallback_to_local"));
+    assert!(FIELDS.contains(&"language"));
+    assert!(FIELDS.contains(&"whisper_language"));
     assert!(FIELDS.contains(&"shortcut"));
     assert!(FIELDS.contains(&"dictation_mode"));
     assert!(FIELDS.contains(&"batch_no_verbatim"));
     assert!(FIELDS.contains(&"batch_numbers_format"));
     assert!(FIELDS.contains(&"batch_tag_audio_events"));
-    assert_eq!(FIELDS.len(), 33);
+    assert_eq!(FIELDS.len(), 34);
+}
+
+#[test]
+fn whisper_and_elevenlabs_languages_are_separate_settings() {
+    let (_dir, paths) = temp_settings();
+    let mut changes = BTreeMap::new();
+    changes.insert("language".to_string(), "tr".to_string());
+    changes.insert("whisper_language".to_string(), "en".to_string());
+    let updated = settings::apply_changes(&paths.settings_file, &changes).unwrap();
+    assert_eq!(updated.language, "tr");
+    assert_eq!(updated.whisper_language, "en");
+    assert_eq!(updated.active_language(), "tr");
+
+    let mut switch = BTreeMap::new();
+    switch.insert("engine".to_string(), "whisper".to_string());
+    let local = settings::apply_changes(&paths.settings_file, &switch).unwrap();
+    assert_eq!(local.language, "tr");
+    assert_eq!(local.whisper_language, "en");
+    assert_eq!(local.active_language(), "en");
+
+    let (loaded, warnings) = Settings::load(&paths.settings_file).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(loaded.language, "tr");
+    assert_eq!(loaded.whisper_language, "en");
+
+    let mut bad = BTreeMap::new();
+    bad.insert("whisper_language".to_string(), "turkish".to_string());
+    assert!(settings::apply_changes(&paths.settings_file, &bad).is_err());
+    let (unchanged, _) = Settings::load(&paths.settings_file).unwrap();
+    assert_eq!(unchanged.whisper_language, "en");
+}
+
+#[test]
+fn provider_options_use_the_selected_engines_language() {
+    use warp_scribe_core::provider::{BatchOptions, LiveOptions};
+
+    let cloud = Settings {
+        language: "tr".to_string(),
+        whisper_language: "en".to_string(),
+        ..Settings::default()
+    };
+    assert_eq!(
+        LiveOptions::from_settings(&cloud).language.as_deref(),
+        Some("tr")
+    );
+    assert_eq!(
+        BatchOptions::from_settings(&cloud).language.as_deref(),
+        Some("tr")
+    );
+
+    let local = Settings {
+        engine: Engine::Whisper,
+        ..cloud
+    };
+    assert_eq!(
+        LiveOptions::from_settings(&local).language.as_deref(),
+        Some("en")
+    );
+    assert_eq!(
+        BatchOptions::from_settings(&local).language.as_deref(),
+        Some("en")
+    );
+    assert_eq!(
+        BatchOptions::for_retry(&local).language.as_deref(),
+        Some("en")
+    );
 }
 
 #[test]

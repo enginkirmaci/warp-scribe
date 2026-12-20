@@ -299,7 +299,7 @@ impl AppEffects {
 impl SessionEffects for AppEffects {
     fn apply_settings(&mut self, settings: &Settings) {
         self.model = settings.display_model();
-        self.language = settings.language.clone();
+        self.language = settings.active_language().to_string();
         self.retention_days = settings.history_retention_days;
         self.retention_entries = settings.history_retention_entries;
         // Shared with the addon client inside the router: the next addon call
@@ -461,7 +461,7 @@ fn build_session(
         updates,
         commit_timeout_ms,
         model: settings.display_model(),
-        language: settings.language.clone(),
+        language: settings.active_language().to_string(),
         retention_days: settings.history_retention_days,
         retention_entries: settings.history_retention_entries,
         meter: LevelMeter::new(),

@@ -236,6 +236,10 @@ pub struct Settings {
     pub batch_tag_audio_events: bool,
     pub model: String,
     pub language: String,
+    /// The local Whisper engine's language (`auto` or a 2-3 letter code).
+    /// Kept separate from the ElevenLabs `language` so switching engines
+    /// never rewrites the other engine's language.
+    pub whisper_language: String,
     pub commit: String,
     pub vad_silence_threshold_secs: f64,
     pub keyterms: Vec<String>,
@@ -281,6 +285,7 @@ impl Default for Settings {
             batch_tag_audio_events: false,
             model: "scribe_v3_live".to_string(),
             language: "auto".to_string(),
+            whisper_language: "auto".to_string(),
             commit: "turn_prediction".to_string(),
             vad_silence_threshold_secs: 2.5,
             keyterms: Vec::new(),
@@ -333,7 +338,7 @@ pub const PANEL_FIELDS: [&str; 14] = [
 /// Every app setting and switch, accepted by
 /// [`apply_changes`]. `keep_audio`, `key_file` and the old `osd` name are not
 /// settings in Warp Scribe.
-pub const FIELDS: [&str; 33] = [
+pub const FIELDS: [&str; 34] = [
     "engine",
     "fallback_to_local",
     "dictation_mode",
@@ -342,6 +347,7 @@ pub const FIELDS: [&str; 33] = [
     "batch_tag_audio_events",
     "model",
     "language",
+    "whisper_language",
     "commit",
     "vad_silence_threshold_secs",
     "keyterms",
@@ -420,6 +426,14 @@ impl Settings {
                 DictationMode::Batch => crate::provider::BATCH_MODEL.to_string(),
             },
             Engine::Whisper => crate::whisper::MODEL_ID.to_string(),
+        }
+    }
+
+    /// The language setting that applies to the currently selected engine.
+    pub fn active_language(&self) -> &str {
+        match self.engine {
+            Engine::ElevenLabs => &self.language,
+            Engine::Whisper => &self.whisper_language,
         }
     }
 
@@ -1037,6 +1051,9 @@ fn apply_change(settings: &mut Settings, key: &str, raw: &str) -> Result<(), Set
         "batch_tag_audio_events" => settings.batch_tag_audio_events = parse_bool(key, raw)?,
         "model" => settings.model = validate_model(raw).map_err(invalid)?,
         "language" => settings.language = validate_language(raw).map_err(invalid)?,
+        "whisper_language" => {
+            settings.whisper_language = validate_language(raw).map_err(invalid)?
+        }
         "commit" => settings.commit = validate_commit(raw).map_err(invalid)?,
         "vad_silence_threshold_secs" => {
             let number: f64 = raw.parse().map_err(|_| {

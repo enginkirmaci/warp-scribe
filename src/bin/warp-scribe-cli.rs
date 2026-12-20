@@ -220,8 +220,9 @@ running; this command never launches it). `settings` and `settings get` print
 the full settings snapshot; `settings set` validates, writes atomically and
 applies live. `--json` prints the snapshot as one JSON object.
 
-Keys (33): engine, fallback_to_local, dictation_mode, batch_no_verbatim,
-batch_numbers_format, batch_tag_audio_events, model, language, commit,
+Keys (34): engine, fallback_to_local, dictation_mode, batch_no_verbatim,
+batch_numbers_format, batch_tag_audio_events, model, language,
+whisper_language, commit,
 vad_silence_threshold_secs, keyterms, filter_background_audio, multilang_mode,
 secondary_languages, keepalive_interval_ms, reconnect_context, inject,
 live_preedit, hold_live, commit_timeout_ms, clipboard, paste_settle_ms,
@@ -439,6 +440,9 @@ fn config_check(env: &Env, paths: &Paths) -> ExitCode {
     }
     if let Err(error) = settings::validate_language(&settings.language) {
         eprintln!("{PROGRAM}: warning: {error}");
+    }
+    if let Err(error) = settings::validate_language(&settings.whisper_language) {
+        eprintln!("{PROGRAM}: warning: whisper_language: {error}");
     }
     let loaded_key = key::load(paths, env);
     for warning in &loaded_key.warnings {
@@ -1139,6 +1143,7 @@ fn render_settings(settings: &SettingsSnapshot, json: bool) -> Result<String, St
         format!("batch_tag_audio_events: {}", s.batch_tag_audio_events),
         format!("model: {}", s.model),
         format!("language: {}", s.language),
+        format!("whisper_language: {}", s.whisper_language),
         format!("commit: {}", s.commit),
         format!(
             "vad_silence_threshold_secs: {}",

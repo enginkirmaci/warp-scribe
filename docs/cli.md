@@ -104,7 +104,7 @@ Unknown commands/flags exit 2.
 | `media resume` | `[--json]` (ignored) | no | Give held players back and retire the ticket; works with the app stopped. |
 | `transcribe --file <wav>` | `[--mode batch\|realtime] [--json] [--events] [--pace realtime\|none]` | no | Transcribe a 16 kHz mono 16-bit WAV with the selected engine (default realtime): Scribe cloud or local Whisper Medium. |
 | `settings` / `settings get` | `[--json]` | yes | Read the full settings snapshot through the running app (path + values + key presence; never the key). |
-| `settings set <key> <value> ...` | `[--json]` | yes | Validate, write atomically and apply settings live through the running app (33 keys, including `engine`, `fallback_to_local`, `dictation_mode`, the batch keys and `shortcut`). |
+| `settings set <key> <value> ...` | `[--json]` | yes | Validate, write atomically and apply settings live through the running app (34 keys, including `engine`, `fallback_to_local`, `dictation_mode`, the batch keys, `language`/`whisper_language` and `shortcut`). |
 | `retry-last` | none | yes | Ask the running app to transcribe and deliver the newest failed recording once, using the app's engine and retry-fallback logic. |
 
 `start`, `stop`, `toggle` and `quit` accept no arguments (an extra argument is
@@ -212,7 +212,7 @@ The stable check ids emitted by the current code are:
 |---|---|
 | `paths` | `HOME`/data folders resolve (fail if not). |
 | `config` | `settings.json` parses; warnings for clamped values or loose `0600` mode; fail on malformed data/newer schema. |
-| `language` | `language` is `auto` or a valid 2–3 letter code (warn if invalid); info line normally names the code. |
+| `language` | The selected engine's language (`language` for ElevenLabs, `whisper_language` for Whisper) is `auto` or a valid 2–3 letter code (warn if invalid); info line normally names the code. |
 | `key_present` | A key exists in `ELEVENLABS_API_KEY` or the key file; reports source without value. With the local engine and no key this is `ok` with an info note (the local engine needs no key). |
 | `key_permissions` | Key file is private (warn if group/other readable) or key comes from the environment. |
 | `key_online` | Skipped offline; with `--online` verifies the key via realtime handshake (no audio); fail names the reason. With no key it is reported as skipped. |
@@ -422,21 +422,21 @@ App-required (the running app must own the door; never launches it). `settings`
 and `settings get` show the full snapshot; `settings set` sends validated
 key/value changes through the door. Missing app prints `Warp Scribe is not
 running` (exit 1); invalid subcommand/odd or empty key/value pairs/extra
-arguments exit 2. `settings --help` lists the 33 keys, including the four
+arguments exit 2. `settings --help` lists the 34 keys, including the four
 dictation-mode/batch keys and `shortcut`.
 
 - Snapshot JSON (`--json`) is one compact object with the flattened schema
-  fields (the 33 editable keys plus `window_box`) plus `path` and
+  fields (the 34 editable keys plus `window_box`) plus `path` and
   `key_present`; the key value is never present. Human output lists
   `config: <path>`, `engine`, `fallback_to_local`, `dictation_mode`, the three
   batch keys and `shortcut` in addition to every other field (lists as
   comma-separated or `none`, `window_box` as `x=… y=… w=… h=…` or `none`), and
   `key: present|missing`. `--json` may appear anywhere in the arguments.
-- `settings set <key> <value> [<key> <value> ...]`: keys are the 33 editable
+- `settings set <key> <value> [<key> <value> ...]`: keys are the 34 editable
   fields listed in [Configuration](configuration.md#keys) (`engine`,
   `fallback_to_local`, `dictation_mode`, `batch_no_verbatim`,
   `batch_numbers_format`, `batch_tag_audio_events`, `model`, `language`,
-  `commit`, `vad_silence_threshold_secs`, `keyterms`,
+  `whisper_language`, `commit`, `vad_silence_threshold_secs`, `keyterms`,
   `filter_background_audio`, `multilang_mode`, `secondary_languages`,
   `keepalive_interval_ms`, `reconnect_context`, `inject`, `live_preedit`,
   `hold_live`, `commit_timeout_ms`, `clipboard`, `paste_settle_ms`,
@@ -476,7 +476,7 @@ source `retry-last`; usage reflects the stored entries; model
 retries use the current batch options from settings (`language`, `keyterms`,
 `batch_no_verbatim`, `batch_numbers_format`, `batch_tag_audio_events`) and the
 `scribe_v3` → `scribe_v2` model fallback; the three Scribe batch options do
-not apply to a local retry. It never
+not apply to a local retry, which uses `whisper_language`. It never
 prints transcript text. If the local model is missing or invalid while
 `engine = "elevenlabs"`, retry keeps its cloud behaviour; if a local retry
 fails, the WAV stays spooled and no automatic cloud retry is attempted. On

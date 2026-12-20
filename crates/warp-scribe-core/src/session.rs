@@ -382,6 +382,7 @@ impl RealtimeConnector {
         provider: Arc<dyn TranscriptionProvider>,
         key: Option<ApiKey>,
     ) -> Self {
+        provider.set_whisper_language(Some(settings.whisper_language.clone()));
         Self::from_parts(
             provider,
             LiveOptions::from_settings(settings),
@@ -416,8 +417,10 @@ impl RealtimeConnector {
 
     /// The production Scribe connector for a settings document.
     pub fn scribe(settings: &Settings, key: Option<ApiKey>) -> Self {
+        let provider: Arc<dyn TranscriptionProvider> = Arc::new(ScribeProvider::new());
+        provider.set_whisper_language(Some(settings.whisper_language.clone()));
         Self::from_parts(
-            Arc::new(ScribeProvider::new()),
+            provider,
             LiveOptions::from_settings(settings),
             BatchOptions::from_settings(settings),
             key,
@@ -428,10 +431,9 @@ impl RealtimeConnector {
     /// Medium model according to `settings.engine`, with the retry fallback
     /// flag carried in the options.
     pub fn for_engine(settings: &Settings, paths: &Paths, key: Option<ApiKey>) -> Self {
-        Self::from_parts(
+        Self::from_settings_parts(
+            settings,
             Arc::new(EngineProvider::new(paths.models_dir.clone())),
-            LiveOptions::from_settings(settings),
-            BatchOptions::from_settings(settings),
             key,
         )
     }
@@ -467,6 +469,8 @@ impl Connector for RealtimeConnector {
     fn apply_settings(&mut self, settings: &Settings) {
         // Provider and key stay; the next connect/reconnect reads the new
         // language/model/commit/VAD/keyterms/provider options.
+        self.provider
+            .set_whisper_language(Some(settings.whisper_language.clone()));
         self.options = LiveOptions::from_settings(settings);
         self.batch = BatchOptions::from_settings(settings);
     }

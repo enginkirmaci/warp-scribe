@@ -1219,9 +1219,14 @@ impl<S: SessionControl> Controller<S> {
             .model
             .clone()
             .unwrap_or_else(|| self.settings.display_model());
+        let language = if model == crate::whisper::MODEL_ID {
+            self.settings.whisper_language.clone()
+        } else {
+            self.settings.language.clone()
+        };
         let entry = crate::history::Entry::finished(
             model,
-            self.settings.language.clone(),
+            language,
             result.text.clone(),
             result.duration,
             now,

@@ -187,6 +187,93 @@ async fn retry_fallback_uses_a_ready_local_model_without_a_cloud_key() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn retry_fallback_uses_the_whisper_language_not_the_cloud_one() {
+    let fixture = local_fixture(true, false);
+    fixture
+        .provider
+        .set_whisper_language(Some("en".to_string()));
+    let wav = mono_wav(&tone(5, 0.2));
+    let settings = Settings {
+        engine: Engine::ElevenLabs,
+        language: "tr".to_string(),
+        whisper_language: "en".to_string(),
+        fallback_to_local: true,
+        ..Settings::default()
+    };
+    let options = BatchOptions::for_retry(&settings);
+    assert_eq!(
+        options.language.as_deref(),
+        Some("tr"),
+        "the cloud attempt keeps the ElevenLabs language"
+    );
+    let transcript = fixture
+        .provider
+        .transcribe_batch("take.wav", &wav, None, &options)
+        .await
+        .unwrap();
+    assert_eq!(transcript.model, "whisper-medium");
+    let calls = fixture.calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].language.as_deref(),
+        Some("en"),
+        "the local retry uses the Whisper language"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn repeated_engine_switches_keep_local_live_and_batch_working() {
+    let fixture = local_fixture(true, false);
+    let cloud = Settings {
+        language: "tr".to_string(),
+        whisper_language: "en".to_string(),
+        ..Settings::default()
+    };
+    let local = Settings {
+        engine: Engine::Whisper,
+        ..cloud.clone()
+    };
+    let mut connector =
+        RealtimeConnector::from_settings_with_provider(&cloud, fixture.provider.clone(), None);
+    for _ in 0..4 {
+        connector.apply_settings(&local);
+        connector.apply_settings(&cloud);
+    }
+    connector.apply_settings(&local);
+    assert_eq!(connector.options().engine, Engine::Whisper);
+    assert_eq!(connector.options().language.as_deref(), Some("en"));
+
+    let mut session = connector
+        .connect()
+        .await
+        .expect("local live connect works after repeated switches");
+    assert_eq!(session.model(), "whisper-medium");
+    let audio = tone(5, 0.2);
+    session.send_audio(&audio).await.unwrap();
+    let _ = session.stop_and_drain().await.unwrap();
+    session.close().await;
+
+    let wav = mono_wav(&tone(5, 0.2));
+    let transcript = connector
+        .transcribe_batch("take.wav", &wav)
+        .await
+        .expect("local batch works after repeated switches");
+    assert_eq!(transcript.model, "whisper-medium");
+    assert_eq!(transcript.text, "local final text");
+    let calls = fixture.calls.lock().unwrap();
+    assert!(
+        calls
+            .iter()
+            .all(|call| call.language.as_deref() == Some("en")),
+        "all local requests use the Whisper language: {:?}",
+        calls
+            .iter()
+            .map(|call| call.language.as_deref())
+            .collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn retry_fallback_without_a_verified_model_keeps_the_cloud_path() {
     let fixture = local_fixture(false, false);
     let wav = mono_wav(&tone(5, 0.2));

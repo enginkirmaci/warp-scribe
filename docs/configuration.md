@@ -35,6 +35,7 @@ reported. Writes are private and atomic.
   "batch_tag_audio_events": false,
   "model": "scribe_v3_live",
   "language": "auto",
+  "whisper_language": "auto",
   "commit": "turn_prediction",
   "vad_silence_threshold_secs": 2.5,
   "keyterms": [],
@@ -75,7 +76,8 @@ reported. Writes are private and atomic.
 | `batch_numbers_format` | `"digits"` | `"digits"`, `"words"` | Scribe batch: send `numbers_format` as digits (default) or words. Scribe v3 honours it; the `scribe_v2` fallback ignores it. Scribe-only; ignored by the local engine. |
 | `batch_tag_audio_events` | `false` | boolean | Scribe batch: send `tag_audio_events` to tag non-speech audio events such as `[laughter]` in the transcript. Off by default so transcripts stay clean. Scribe-only; ignored by the local engine. |
 | `model` | `"scribe_v3_live"` | 1–64 characters of letters, digits, `.`, `_` or `-` | Scribe model requested for live cloud dictation (`dictation_mode = "live"`). If the server rejects it as an unavailable model, the client retries once with `scribe_v2_realtime`. Cloud batch dictation and cloud batch retries always use `scribe_v3`, then `scribe_v2` on a model refusal, regardless of this value. Stored but unused while `engine = "whisper"`, whose model is always `whisper-medium`. |
-| `language` | `"auto"` | `"auto"` or a 2–3 letter code such as `"tr"`, `"de"` | Language. For Scribe, `auto` omits the language field and lets the service detect it; for Whisper, `auto` lets Whisper detect and a fixed code pins it. Warp Scribe never resolves it from a desktop language file. |
+| `language` | `"auto"` | `"auto"` or a 2–3 letter code such as `"tr"`, `"de"` | ElevenLabs Scribe language. `auto` omits the language field and lets the service detect it; a fixed code is sent as `language_code`. This setting is separate from `whisper_language`; switching engines never rewrites the other value. Warp Scribe never resolves it from a desktop language file. |
+| `whisper_language` | `"auto"` | `"auto"` or a 2–3 letter code such as `"tr"`, `"de"` | Local Whisper language. `auto` lets Whisper detect the language and transcribe with it; a fixed code pins it. This setting is separate from the ElevenLabs `language` and is also used for a retry that falls back to the local engine. |
 | `commit` | `"turn_prediction"` | `"turn_prediction"`, `"vad"`, `"manual"` | Scribe Realtime commit strategy. `turn_prediction` lets Scribe v3 Live decide when a turn ends; the voice-activity detector remains a fallback. The `scribe_v2_realtime` fallback is sent `vad` instead. Warp Scribe sends an explicit commit when a take stops, so `manual` still yields a final segment. Live-mode Scribe only; no effect in batch mode or on the local engine, which uses its fixed silence/25 s segmentation. |
 | `vad_silence_threshold_secs` | `2.5` | finite number `0.192`–`3.0` | Scribe Realtime silence in seconds at which the server commits a segment if turn prediction has not done so. Values outside the range are clamped on load with a warning and refused when edited. Live-mode Scribe only; no effect in batch mode or on the local engine. |
 | `keyterms` | `[]` | at most 100 terms of at most 50 characters, 1000 characters total | Vocabulary the recognizer should favour (names, products, jargon). For Scribe, sent only when non-empty and a non-empty list incurs the API's keyterm surcharge for audio transcribed while it applies. For Whisper, passed as prompt/hotwords (with the last 30 normalized context words) and no cloud surcharge applies. CLI/UI list edits are comma-separated. |
@@ -112,8 +114,8 @@ and `pause_media` — plus `live_preedit`, `hold_live`, `commit_timeout_ms`,
 `clipboard`, `paste_settle_ms`, `max_session_secs`, `history`,
 `history_retention_days`, `history_retention_entries`, `start_at_login`,
 `close_to_tray`, `reduce_motion`, `shortcut`, `engine`, `fallback_to_local`,
-`dictation_mode`, `batch_no_verbatim`, `batch_numbers_format` and
-`batch_tag_audio_events`: 33 keys in total (`FIELDS`). `keep_audio`,
+`dictation_mode`, `batch_no_verbatim`, `batch_numbers_format`,
+`batch_tag_audio_events` and `whisper_language`: 34 keys in total (`FIELDS`). `keep_audio`,
 `key_file` and the old `osd` name are not settings here.
 
 ## Recognizer options
@@ -128,7 +130,8 @@ live-only settings are `model`, `commit`, `vad_silence_threshold_secs`,
 pane hides them in both cases. The Scribe batch settings are
 `batch_no_verbatim`, `batch_numbers_format` and `batch_tag_audio_events`;
 they apply only to cloud batch requests and the local engine ignores them.
-`language` and `keyterms` apply to both engines and both modes.
+`language` is the ElevenLabs language and `whisper_language` is the local
+Whisper language; `keyterms` applies to both engines and both modes.
 
 For the cloud engine, the Scribe recognizer options describe what Scribe hears
 and how it segments speech:
@@ -193,6 +196,8 @@ three options are Scribe-only and the local engine ignores them.
 `transcribe --file --mode batch` and `retry-last` use the same batch options
 from settings; retry additionally applies `fallback_to_local` only to a
 failed take's retry, as described under [Retry fallback](#retry-fallback).
+The cloud path sends `language`; the local engine's batch path uses
+`whisper_language` (a local retry fallback also uses `whisper_language`).
 
 ## Local Whisper Medium engine
 
@@ -232,9 +237,11 @@ during a take only `keyterms` may change.
   buffered and the speech gate passed. Silence or too-short audio produces no
   output. Previews refresh periodically and final text arrives at a segment
   boundary: this is not a streaming recognizer.
-- **Language and keyterms:** `language = "auto"` lets Whisper detect the
-  language; a fixed 2–3 letter code pins it (the MVP does not force a
-  language). `keyterms` are passed as Whisper prompt/hotwords using the same
+- **Language and keyterms:** `whisper_language = "auto"` lets Whisper detect
+  the language and transcribe with it in the same pass; a fixed 2–3 letter
+  code pins it. This is separate from the ElevenLabs `language`; switching
+  engines leaves each engine's language untouched. `keyterms` are passed as
+  Whisper prompt/hotwords using the same
   limits as the cloud path; unlike Scribe there is no keyterm surcharge.
 - **Resources and footprint:** CPU-only in-process inference on one worker
   thread; the thread budget is automatic (logical CPUs, capped at 16) and is
@@ -336,6 +343,7 @@ the core's settings command) validate the whole document, save it atomically
 and apply live: `engine`, `fallback_to_local`, `dictation_mode` and the batch
 options choose the next take's engine, retry fallback, mode and batch request;
 model/language/commit/VAD/keyterms/reconnect affect the next cloud live take;
+`whisper_language` affects the next local take (live, batch or local retry);
 `inject`, `live_preedit`, `hold_live`, `commit_timeout_ms`, `clipboard`
 and `paste_settle_ms` affect the router; history retention affects the next
 history write; `tones`, `pause_media`, `show_popup`, `reduce_motion` and
@@ -355,15 +363,18 @@ list with Resume media and the read-only doctor checks.
 **Dictation** starts with the engine choice, followed by the **Dictation
 mode** segmented control (Live/Batch). For `elevenlabs` live mode it shows the
 Scribe live fields (model, commit, VAD, secondary languages, background
-filter, multilingual mode, keepalive and reconnect context), language,
+filter, multilingual mode, keepalive and reconnect context), the ElevenLabs
+language,
 keyterms, `fallback_to_local` and `max_session_secs`; in cloud batch mode it
 shows language, the three Scribe batch options, keyterms, `fallback_to_local`
 and `max_session_secs` and hides the live-only fields. For `whisper` it hides
 the Scribe-only fields and shows the local model state with its explicit
 Download/retry action; local batch adds a note that the Scribe batch options
-do not apply and keeps the model card, language, keyterms and
+do not apply and keeps the model card, Whisper language, keyterms and
 `max_session_secs`. `fallback_to_local` is shown only for the cloud engine.
-`language` and `keyterms` stay available for both engines and both modes. The
+The engine-specific language row (`language` for ElevenLabs,
+`whisper_language` for Whisper) and `keyterms` stay available for both modes.
+The
 onboarding page uses the same conditional cards, skipping its
 API-key card for local: cloud Finish needs key + addon +
 snippet; local Finish needs model ready + addon + snippet on Linux (model

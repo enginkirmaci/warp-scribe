@@ -540,18 +540,44 @@ impl TranscriptionProvider for WhisperProvider {
 
     fn transcribe_batch<'a>(
         &'a self,
-        _file_name: &'a str,
+        file_name: &'a str,
         wav: &'a [u8],
         _key: Option<&'a ApiKey>,
         options: &'a BatchOptions,
     ) -> ProviderFuture<'a, Result<BatchTranscript, BatchError>> {
+        self.transcribe_batch_owned(file_name.to_string(), wav.to_vec(), options.clone())
+    }
+
+    fn verify_key<'a>(
+        &'a self,
+        _options: &'a LiveOptions,
+        _key: Option<&'a ApiKey>,
+    ) -> ProviderFuture<'a, Result<VerifiedKey, ProviderError>> {
+        Box::pin(async move {
+            Err(ProviderError::Local(
+                "API key verification is an ElevenLabs cloud check; the local Whisper engine needs no key"
+                    .to_string(),
+            ))
+        })
+    }
+}
+
+impl WhisperProvider {
+    /// Batch-transcribe an owned WAV/options pair. Used by the engine
+    /// dispatcher when it overrides the language for a local request or a
+    /// retry fallback, so the returned future owns its inputs.
+    pub(crate) fn transcribe_batch_owned(
+        &self,
+        _file_name: String,
+        wav: Vec<u8>,
+        options: BatchOptions,
+    ) -> ProviderFuture<'static, Result<BatchTranscript, BatchError>> {
         let provider = self.clone();
         let language = options.language.clone();
         let keyterms = options.keyterms.clone();
         let threads = self.threads;
-        let bytes = wav.to_vec();
         Box::pin(async move {
-            let audio = parse_wav(&bytes).map_err(|error| {
+            let audio = parse_wav(&wav).map_err(|error| {
                 BatchError::Local(format!(
                     "cannot read the WAV for local transcription: {error}"
                 ))
@@ -580,19 +606,6 @@ impl TranscriptionProvider for WhisperProvider {
                 text: text.trim().to_string(),
                 model: MODEL_ID.to_string(),
             })
-        })
-    }
-
-    fn verify_key<'a>(
-        &'a self,
-        _options: &'a LiveOptions,
-        _key: Option<&'a ApiKey>,
-    ) -> ProviderFuture<'a, Result<VerifiedKey, ProviderError>> {
-        Box::pin(async move {
-            Err(ProviderError::Local(
-                "API key verification is an ElevenLabs cloud check; the local Whisper engine needs no key"
-                    .to_string(),
-            ))
         })
     }
 }

@@ -19,6 +19,7 @@ pub mod scribe;
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use thiserror::Error;
@@ -81,11 +82,7 @@ impl LiveOptions {
     /// Translate the settings document into provider-neutral live options.
     /// `language = auto` becomes `None`, so the wire request omits it.
     pub fn from_settings(settings: &Settings) -> Self {
-        let language = if settings.language.eq_ignore_ascii_case("auto") {
-            None
-        } else {
-            Some(settings.language.clone())
-        };
+        let language = engine_language(settings.active_language());
         Self {
             engine: settings.engine,
             fallback_to_local: settings.fallback_to_local,
@@ -235,11 +232,7 @@ impl BatchOptions {
     /// The options the old retry and file paths sent: resolved language (auto
     /// omitted), keyterms, `no_verbatim` and digits.
     pub fn from_settings(settings: &Settings) -> Self {
-        let language = if settings.language.eq_ignore_ascii_case("auto") {
-            None
-        } else {
-            Some(settings.language.clone())
-        };
+        let language = engine_language(settings.active_language());
         Self {
             language,
             keyterms: settings.keyterms.clone(),
@@ -277,6 +270,16 @@ impl BatchOptions {
             local_fallback: settings.fallback_to_local,
             ..Self::from_settings(settings)
         }
+    }
+}
+
+/// Resolve one engine's language setting into the provider-neutral option:
+/// `auto` becomes `None` (the engine detects), a fixed code is sent as-is.
+pub(crate) fn engine_language(raw: &str) -> Option<String> {
+    if raw.eq_ignore_ascii_case("auto") {
+        None
+    } else {
+        Some(raw.to_string())
     }
 }
 
@@ -427,6 +430,10 @@ pub trait TranscriptionProvider: Send + Sync {
         options: &'a LiveOptions,
         key: Option<&'a ApiKey>,
     ) -> ProviderFuture<'a, Result<VerifiedKey, ProviderError>>;
+
+    /// Configure the local Whisper language used when a retry falls back to
+    /// the local engine. Providers without a local engine ignore it.
+    fn set_whisper_language(&self, _language: Option<String>) {}
 }
 
 /// The production Scribe provider (key verification and cloud-only callers).
@@ -458,6 +465,9 @@ pub const DEFAULT_BATCH_TIMEOUT: Duration = BATCH_TIMEOUT;
 pub struct EngineProvider {
     scribe: ScribeProvider,
     whisper: crate::whisper::WhisperProvider,
+    /// The local engine's own language setting, used when a cloud retry
+    /// falls back to Whisper. Kept separate from the cloud language.
+    whisper_language: Arc<Mutex<Option<String>>>,
 }
 
 impl EngineProvider {
@@ -467,6 +477,7 @@ impl EngineProvider {
         Self {
             scribe: ScribeProvider::new(),
             whisper: crate::whisper::WhisperProvider::new(models_dir),
+            whisper_language: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -476,11 +487,35 @@ impl EngineProvider {
         scribe: ScribeProvider,
         whisper: crate::whisper::WhisperProvider,
     ) -> Self {
-        Self { scribe, whisper }
+        Self {
+            scribe,
+            whisper,
+            whisper_language: Arc::new(Mutex::new(None)),
+        }
     }
 
     pub fn whisper(&self) -> &crate::whisper::WhisperProvider {
         &self.whisper
+    }
+
+    /// Set the Whisper language used for direct local requests and for the
+    /// retry-only local fallback.
+    pub fn set_whisper_language(&self, language: Option<String>) {
+        *self
+            .whisper_language
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = language;
+    }
+
+    fn local_options(&self, options: &BatchOptions) -> Option<BatchOptions> {
+        let language = self
+            .whisper_language
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()?;
+        let mut local = options.clone();
+        local.language = engine_language(&language);
+        Some(local)
     }
 }
 
@@ -504,25 +539,16 @@ impl TranscriptionProvider for EngineProvider {
         key: Option<&'a ApiKey>,
         options: &'a BatchOptions,
     ) -> ProviderFuture<'a, Result<BatchTranscript, BatchError>> {
-        if options.engine == Engine::Whisper {
-            return TranscriptionProvider::transcribe_batch(
-                &self.whisper,
-                file_name,
-                wav,
-                None,
-                options,
-            );
-        }
-        if options.local_fallback && self.whisper.model_ready() {
-            // Retry fallback: a ready, verified local model replaces the cloud
-            // attempt. A local failure is returned as-is; there is no
-            // automatic second cloud attempt.
-            return TranscriptionProvider::transcribe_batch(
-                &self.whisper,
-                file_name,
-                wav,
-                None,
-                options,
+        let local = options.engine == Engine::Whisper
+            || (options.local_fallback && self.whisper.model_ready());
+        if local {
+            let local_options = self
+                .local_options(options)
+                .unwrap_or_else(|| options.clone());
+            return self.whisper.transcribe_batch_owned(
+                file_name.to_string(),
+                wav.to_vec(),
+                local_options,
             );
         }
         TranscriptionProvider::transcribe_batch(&self.scribe, file_name, wav, key, options)
@@ -534,5 +560,9 @@ impl TranscriptionProvider for EngineProvider {
         key: Option<&'a ApiKey>,
     ) -> ProviderFuture<'a, Result<VerifiedKey, ProviderError>> {
         TranscriptionProvider::verify_key(&self.scribe, options, key)
+    }
+
+    fn set_whisper_language(&self, language: Option<String>) {
+        EngineProvider::set_whisper_language(self, language);
     }
 }

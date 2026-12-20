@@ -24,8 +24,8 @@ artifacts, and no release or suite pin has been made for it yet.
 | Document / section | Covers | Primary implementation / evidence |
 |---|---|---|
 | [README](../README.md) | What Warp Scribe is, engine selection and local Whisper Medium, status, requirements, install, key/onboarding, Right Alt snippet, injection modes, recovery, History view/search/paste/clear/usage, media/tones/notifications, Settings panes/onboarding summary, CLI summary, configuration summary, privacy summary, troubleshooting, development, licence | Plan + T01–T39 cards plus the local-engine checkout; `src/`, `crates/warp-scribe-core`, `addon/`, ADRs |
-| [Configuration](configuration.md) | Settings file, all 34 settings fields (+ `schema_version`)/defaults/ranges, FIELDS (33 editable)/panel lists, engine and Live/Batch dictation mode selection, batch options, local Whisper Medium engine/model/retry fallback, Settings UI panes/key verify-store flow/T06 inert labels, injection modes, key precedence, validation, data-file overview | `crates/warp-scribe-core/src/settings.rs`, `whisper/`, `key.rs`, `paths.rs`, `inject.rs`, `session.rs`, `src/ui/settings.rs`, `src/panel.rs` |
-| [CLI reference](cli.md) | GUI flags, all current CLI commands/flags/exit codes, status JSON (`whisper-medium`/`scribe_v3`), addon, doctor check ids (including `language`, `local_model`, `local_runtime`), verify-key, config/history/usage/copy-last/paste-last/media/transcribe (selected engine), settings (33 keys)/retry-last/history clear | `src/bin/warp-scribe-cli.rs`, `core/src/{doctor,addon_install,transcribe,history,usage,media,inject}.rs`, `core/src/whisper/`, `door.rs` |
+| [Configuration](configuration.md) | Settings file, all 35 settings fields (+ `schema_version`)/defaults/ranges, FIELDS (34 editable)/panel lists, engine and Live/Batch dictation mode selection, separate `language`/`whisper_language`, batch options, local Whisper Medium engine/model/retry fallback, Settings UI panes/key verify-store flow/T06 inert labels, injection modes, key precedence, validation, data-file overview | `crates/warp-scribe-core/src/settings.rs`, `whisper/`, `key.rs`, `paths.rs`, `inject.rs`, `session.rs`, `src/ui/settings.rs`, `src/panel.rs` |
+| [CLI reference](cli.md) | GUI flags, all current CLI commands/flags/exit codes, status JSON (`whisper-medium`/`scribe_v3`), addon, doctor check ids (including `language`, `local_model`, `local_runtime`), verify-key, config/history/usage/copy-last/paste-last/media/transcribe (selected engine), settings (34 keys)/retry-last/history clear | `src/bin/warp-scribe-cli.rs`, `core/src/{doctor,addon_install,transcribe,history,usage,media,inject}.rs`, `core/src/whisper/`, `door.rs` |
 | [Privacy](privacy.md) | What leaves the machine (cloud live/retry/transcribe, explicit model download, verify handshake), local route no-audio guarantee, local paths/modes/retention including `models/`, history/recovery, clipboard, notifications, key, addon/door trust, deletion | `paths.rs`, `history.rs`, `recovery.rs`, `media.rs`, `key.rs`, `whisper/`, `addon_install.rs`, `notify.rs` |
 | [Troubleshooting](troubleshooting.md) | Doctor-first workflow, common failures and fixes (including local model/download/fallback/switch-back), notifications/retry/fallback behaviour, logs/evidence, reset/repair | `doctor.rs`, `whisper/`, `snippet.rs`, `autostart.rs`, `host.rs`, `addon_install.rs` |
 | [AGENTS](../AGENTS.md) | Architecture, MIT/provenance/third-party notices, two bins/headless core, host/asset boundaries, dictation engines/local Whisper Medium, door/CLI, addon/focus token, no-Hyprland-IPC, tones/notifications, data paths, packaging, fake-only tests, commands | Repository rules and current code |
@@ -168,9 +168,12 @@ checkout, no release yet):
     recovered locally. There is no silent engine switch.
 11. **No separate local-only mode and no forced `tr`.** `engine = "whisper"`
     is the local selection; it already avoids the cloud without a second
-    "local-only" toggle. `language` stays the user's setting, default `auto`
-    (Whisper detects); a fixed 2–3 letter code pins it and the MVP never forces
-    Turkish. `keyterms` act as Whisper prompt/hotwords.
+    "local-only" toggle. `language` remains the ElevenLabs language and
+    `whisper_language` is the separate local setting, both defaulting to
+    `auto` (Whisper detects and then transcribes in the same pass); a fixed
+    2–3 letter code pins it and the MVP never forces Turkish. `keyterms` act
+    as Whisper prompt/hotwords. Switching engines never rewrites the other
+    engine's language.
 12. **No old-app import or migration (unchanged).** The local-engine work does
     not read or import `~/.config/omarchy-scribe`, its key, history or
     language file, and does not add any import surface. History still stores
@@ -205,7 +208,7 @@ checkout, no release yet):
   approval.
 - Local-engine documentation pass (current checkout): the model path, pin URL,
   size and SHA-256, `.part` download/verification flow, live constants, key
-  handling, retry fallback, 33 editable settings keys, `whisper-medium`
+  handling, retry fallback, 34 editable settings keys, `whisper-medium`
   status/history model, `local_model`/`local_runtime` doctor checks, Settings
   conditional fields, onboarding Finish/Skip conditions, status engine label
   and `PanelServices` model seam were checked against `settings.rs`,

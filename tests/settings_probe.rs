@@ -1317,7 +1317,7 @@ fn settings_dictation_copy_describes_both_engines_honestly() {
     assert!(language.contains("auto"));
     assert!(language.contains("whisper"));
     assert!(language.contains("pins"));
-    assert!(language.contains("does not force a language"));
+    assert!(language.contains("separate"));
 
     let keyterms = WHISPER_KEYTERMS_DESC.to_ascii_lowercase();
     assert!(keyterms.contains("initial-prompt hotwords"));
@@ -1449,7 +1449,7 @@ fn settings_dictation_engine_switches_rows_and_fetches_status(cx: &mut gpui::Tes
         "settings-engine-segmented",
         "settings-model-card",
         "settings-model-status",
-        "settings-row-language",
+        "settings-row-whisper_language",
         "settings-row-keyterms",
         "settings-row-max_session_secs",
     ] {
@@ -1490,6 +1490,63 @@ fn settings_selecting_whisper_writes_engine_through_apply_settings(cx: &mut gpui
     );
 }
 
+#[gpui_kit::gpui::test]
+fn settings_local_language_is_separate_from_the_elevenlabs_language(cx: &mut gpui::TestAppContext) {
+    let local = Settings {
+        engine: Engine::Whisper,
+        language: "tr".to_string(),
+        whisper_language: "en".to_string(),
+        ..Settings::default()
+    };
+    let (probe, _home, _environment) = background_settings_probe(cx, local.clone());
+    let main = open_panel_window(cx, &probe, 1200., 1600.);
+    let view = visual(main, cx);
+    let root = root_entity(view, main);
+
+    click(view, "settings-section-dictation");
+    redraw(view);
+    assert!(view.debug_bounds("settings-row-language").is_none());
+    assert!(
+        view.debug_bounds("settings-row-whisper_language").is_some(),
+        "local mode shows the Whisper language row"
+    );
+    assert_eq!(
+        get_field_value(view, &root, "whisper_language").as_deref(),
+        Some("en")
+    );
+
+    let field = field_focus(view, &root, "whisper_language");
+    focus_and_type(view, &field, "english", true);
+    assert!(
+        view.debug_bounds("settings-error-whisper_language")
+            .is_some()
+    );
+    focus_and_type(view, &field, "de", true);
+    assert_eq!(
+        probe.core.settings_changes().last().cloned(),
+        Some(std::collections::BTreeMap::from([(
+            "whisper_language".to_string(),
+            "de".to_string()
+        )]))
+    );
+    let mut updated = local.clone();
+    updated.whisper_language = "de".to_string();
+    probe.core.accept_settings(&updated);
+    pump(cx, Some(view));
+    redraw(view);
+    assert_eq!(
+        get_field_value(view, &root, "whisper_language").as_deref(),
+        Some("de")
+    );
+    assert_eq!(
+        probe
+            .host
+            .read_with(cx, |host, _| host.settings().language.clone()),
+        "tr",
+        "editing the Whisper language never changes the ElevenLabs language"
+    );
+}
+
 #[test]
 fn settings_engine_and_fallback_validation() {
     assert_eq!(
@@ -1509,6 +1566,12 @@ fn settings_engine_and_fallback_validation() {
         validate_setting("fallback_to_local", "true"),
         Ok("true".to_string())
     );
+    assert_eq!(
+        validate_setting("whisper_language", " en "),
+        Ok("en".to_string())
+    );
+    let invalid = validate_setting("whisper_language", "english").expect_err("bad language");
+    assert!(invalid.contains("language"), "{invalid}");
     assert_eq!(
         validate_setting("fallback_to_local", " FALSE "),
         Ok("false".to_string())
@@ -1718,7 +1781,7 @@ fn settings_local_batch_shows_its_note_and_hides_scribe_batch_options(
     assert!(view.debug_bounds("settings-batch-note").is_none());
     for selector in [
         "settings-model-card",
-        "settings-row-language",
+        "settings-row-whisper_language",
         "settings-row-keyterms",
         "settings-row-max_session_secs",
     ] {
