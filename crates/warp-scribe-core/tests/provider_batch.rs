@@ -503,6 +503,42 @@ async fn batch_controls_drive_no_verbatim_numbers_format_and_audio_tags() {
 }
 
 #[tokio::test]
+async fn no_verbatim_cleans_hesitations_the_model_left_in_the_transcript() {
+    let wav = mono_wav(&[1, -2]);
+    let text = "Şimdi o paneli, eee, paneli kontrol edelim.";
+
+    let server = serve(vec![(
+        200,
+        r#"{"text":"Şimdi o paneli, eee, paneli kontrol edelim."}"#,
+    )])
+    .await;
+    let options = BatchOptions::from_settings(&Settings::default());
+    assert!(options.no_verbatim);
+    let transcript = batch_provider(&server.base, Duration::from_secs(5))
+        .transcribe_batch("take.wav", &wav, &key(), &options)
+        .await
+        .unwrap();
+    assert_eq!(transcript.text, "Şimdi o paneli, paneli kontrol edelim.");
+    server.handle.await.unwrap();
+
+    let server = serve(vec![(
+        200,
+        r#"{"text":"Şimdi o paneli, eee, paneli kontrol edelim."}"#,
+    )])
+    .await;
+    let options = BatchOptions {
+        no_verbatim: false,
+        ..BatchOptions::from_settings(&Settings::default())
+    };
+    let transcript = batch_provider(&server.base, Duration::from_secs(5))
+        .transcribe_batch("take.wav", &wav, &key(), &options)
+        .await
+        .unwrap();
+    assert_eq!(transcript.text, text);
+    server.handle.await.unwrap();
+}
+
+#[tokio::test]
 async fn transcribe_batch_omits_the_language_field_for_auto() {
     let server = serve(vec![(200, r#"{"text":"hello"}"#)]).await;
     let wav = mono_wav(&[0, 1, 2, 3]);

@@ -14,6 +14,7 @@ pub mod control;
 pub mod doctor;
 pub mod door;
 pub mod fcitx;
+pub mod fillers;
 pub mod history;
 pub mod inject;
 pub mod instance;

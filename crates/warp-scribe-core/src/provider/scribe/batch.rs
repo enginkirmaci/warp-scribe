@@ -38,7 +38,7 @@ pub(crate) async fn transcribe_batch(
 
     match post_batch(&client, base, file_name, wav, key, BATCH_MODEL, options).await {
         Ok(text) => Ok(BatchTranscript {
-            text: normalized(&text),
+            text: normalized(&text, options.no_verbatim),
             model: BATCH_MODEL.to_string(),
         }),
         Err(BatchError::ModelRefused { .. }) => {
@@ -54,7 +54,7 @@ pub(crate) async fn transcribe_batch(
             .await
             {
                 Ok(text) => Ok(BatchTranscript {
-                    text: normalized(&text),
+                    text: normalized(&text, options.no_verbatim),
                     model: BATCH_FALLBACK_MODEL.to_string(),
                 }),
                 Err(BatchError::ModelRefused {
@@ -162,6 +162,13 @@ fn map_request_error(error: reqwest::Error) -> BatchError {
     }
 }
 
-fn normalized(text: &str) -> String {
-    text.trim().to_string()
+fn normalized(text: &str, no_verbatim: bool) -> String {
+    let trimmed = text.trim();
+    if no_verbatim {
+        // Scribe's own filler removal is not complete for every language;
+        // drop leftover standalone hesitation sounds such as Turkish "eee".
+        crate::fillers::strip_fillers(trimmed)
+    } else {
+        trimmed.to_string()
+    }
 }
