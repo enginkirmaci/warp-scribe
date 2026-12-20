@@ -331,6 +331,7 @@ fn settings_reports_all_schema_fields_path_and_key_presence_never_the_key() {
         "reconnect_context:",
         "inject:",
         "show_popup:",
+        "overlay_collapse_secs:",
         "tones:",
         "pause_media:",
         "live_preedit:",
@@ -448,6 +449,10 @@ fn settings_set_validates_writes_atomically_and_applies_live() {
             "true",
             "tones",
             "false",
+            "inject",
+            "clipboard",
+            "overlay_collapse_secs",
+            "12",
         ],
     );
     assert!(output.status.success(), "{output:?}");
@@ -462,6 +467,8 @@ fn settings_set_validates_writes_atomically_and_applies_live() {
     assert!(text.contains("batch_numbers_format: words"), "{text}");
     assert!(text.contains("batch_tag_audio_events: true"), "{text}");
     assert!(text.contains("tones: false"), "{text}");
+    assert!(text.contains("inject: clipboard"), "{text}");
+    assert!(text.contains("overlay_collapse_secs: 12"), "{text}");
     let note = stderr(&output);
     assert!(note.contains("saved and applied"), "{note}");
     assert!(!text.contains(SECRET));
@@ -480,6 +487,8 @@ fn settings_set_validates_writes_atomically_and_applies_live() {
     assert_eq!(written["batch_numbers_format"], "words");
     assert_eq!(written["batch_tag_audio_events"], true);
     assert_eq!(written["tones"], false);
+    assert_eq!(written["inject"], "clipboard");
+    assert_eq!(written["overlay_collapse_secs"], 12);
     assert!(
         running
             .state

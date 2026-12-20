@@ -160,6 +160,20 @@ is available, the clipboard-only fallback:
   target, the uncommitted text is copied with `wl-copy` (text via stdin) and
   reported as `copied`; no synthetic key chord is sent (`PASTE_FALLBACK_ENABLED
   = false`).
+- In the explicit `inject = "clipboard"` mode the whole finished transcript is
+  copied once at stop (`wl-copy` on Linux, `CF_UNICODETEXT` on Windows) and
+  reported as `copied`. The addon, focus token and Windows `SendInput` are
+  never called; the take still records normally and live partials stay in the
+  overlay only.
+- In `inject = "overlay"` the same one-time auto-copy happens, and the finished
+  transcript stays on the interactive overlay result card with Copy and New
+  dictation actions. The overlay window is pointer-interactive only for that
+  result/microphone state (never keyboard focusable); Copy writes the same
+  transcript to the clipboard through GPUI, locally. After
+  `overlay_collapse_secs` the card collapses to a microphone button, hover
+  expands it, and clicking the microphone/New dictation starts a new take. No
+  extra file, network request or telemetry is introduced; `show_popup = false`
+  still auto-copies but does not map the interactive overlay.
 - Live typing does not use the clipboard while the token remains valid.
 - `paste-last` and the History view's Paste action use the same target/token
   verified path: when the external target and focus token are still current

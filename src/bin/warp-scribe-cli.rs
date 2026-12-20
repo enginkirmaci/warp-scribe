@@ -220,13 +220,13 @@ running; this command never launches it). `settings` and `settings get` print
 the full settings snapshot; `settings set` validates, writes atomically and
 applies live. `--json` prints the snapshot as one JSON object.
 
-Keys (34): engine, fallback_to_local, dictation_mode, batch_no_verbatim,
+Keys (35): engine, fallback_to_local, dictation_mode, batch_no_verbatim,
 batch_numbers_format, batch_tag_audio_events, model, language,
 whisper_language, commit,
 vad_silence_threshold_secs, keyterms, filter_background_audio, multilang_mode,
 secondary_languages, keepalive_interval_ms, reconnect_context, inject,
 live_preedit, hold_live, commit_timeout_ms, clipboard, paste_settle_ms,
-show_popup, tones, pause_media, max_session_secs, history,
+show_popup, overlay_collapse_secs, tones, pause_media, max_session_secs, history,
 history_retention_days, history_retention_entries, start_at_login,
 close_to_tray, reduce_motion, shortcut.
 
@@ -1157,6 +1157,7 @@ fn render_settings(settings: &SettingsSnapshot, json: bool) -> Result<String, St
         format!("reconnect_context: {}", s.reconnect_context),
         format!("inject: {}", s.inject),
         format!("show_popup: {}", s.show_popup),
+        format!("overlay_collapse_secs: {}", s.overlay_collapse_secs),
         format!("tones: {}", s.tones),
         format!("pause_media: {}", s.pause_media),
         format!("live_preedit: {}", s.live_preedit),

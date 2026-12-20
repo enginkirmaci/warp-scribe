@@ -31,7 +31,7 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use warp_scribe_core::doctor::{Level, Report};
 use warp_scribe_core::key;
 use warp_scribe_core::settings as core_settings;
-use warp_scribe_core::settings::{DictationMode, Engine, Settings};
+use warp_scribe_core::settings::{DictationMode, Engine, InjectMode, Settings};
 use warp_scribe_core::shortcut::Shortcut;
 use warpui_kit_core::palette;
 use warpui_kit_core::settings as kit;
@@ -46,9 +46,9 @@ use crate::theme;
 
 /// The clipboard disclosure shown on the Injection pane.
 #[cfg(not(windows))]
-pub const CLIPBOARD_NOTE: &str = "T06 Option A (owner-approved for v0.1): no-input-context and focus-loss cases are clipboard-only. No synthetic key chord is sent, so `clipboard = restore` and `paste_settle_ms` are guarded-paste-only and currently inert; the transcript stays on the clipboard.";
+pub const CLIPBOARD_NOTE: &str = "T06 Option A (owner-approved for v0.1): no-input-context and focus-loss cases are clipboard-only, and the Clipboard injection mode copies every finished take once at stop without touching fcitx5. No synthetic key chord is sent, so `clipboard = restore` and `paste_settle_ms` are guarded-paste-only and currently inert; the transcript stays on the clipboard.";
 #[cfg(windows)]
-pub const CLIPBOARD_NOTE: &str = "Windows insertion: when target-guarded Unicode SendInput cannot finish, the uncommitted remainder is copied to the clipboard once for you to paste yourself. Warp Scribe never sends a synthetic paste chord. `clipboard = restore` and `paste_settle_ms` are inert and never restore or paste; the copied transcript stays on the clipboard.";
+pub const CLIPBOARD_NOTE: &str = "Windows insertion: when target-guarded Unicode SendInput cannot finish, the uncommitted remainder is copied to the clipboard once for you to paste yourself. The Clipboard injection mode skips SendInput entirely and copies the finished transcript once at stop. Warp Scribe never sends a synthetic paste chord. `clipboard = restore` and `paste_settle_ms` are inert and never restore or paste; the copied transcript stays on the clipboard.";
 /// The guarded-paste-only / inert wording for `paste_settle_ms`.
 #[cfg(not(windows))]
 pub const PASTE_SETTLE_DESC: &str = "Guarded-paste-only and currently inert: under the v0.1 clipboard-only route no synthetic paste is sent, so this delay is not used.";
@@ -66,7 +66,13 @@ pub const CLOUD_BATCH_NOTE: &str = "Cloud batch sends the recording once after s
 /// Shown for the local engine while batch mode is selected.
 pub const WHISPER_BATCH_NOTE: &str = "Local batch transcribes the whole recording once after stop with the final beam. The Scribe-only batch options do not apply to Whisper.";
 /// Shown on the Injection pane while batch mode is selected.
-pub const BATCH_INJECT_NOTE: &str = "Live preedit and Hold live apply to live mode only: batch mode has no live transcript, so the text is inserted once at stop.";
+pub const BATCH_INJECT_NOTE: &str = "Live preedit and Hold live apply to live mode only: batch mode has no live transcript, so the finished text is inserted or copied once at stop.";
+/// Shown on the Injection pane when the Clipboard mode is selected.
+pub const CLIPBOARD_INJECT_NOTE: &str = "Clipboard mode never types or pastes: it records the take, keeps live partials overlay-only, and copies the finished transcript to the clipboard once at stop. No SendInput, synthetic keys or paste are used.";
+/// Shown on the Injection pane when the Overlay mode is selected.
+pub const OVERLAY_INJECT_NOTE: &str = "Overlay mode never types or pastes: it records the take, auto-copies the finished transcript to the clipboard once at stop, and shows it on the overlay with Copy and New dictation actions. After the collapse timeout the card shrinks to a microphone button; hover expands it again, and clicking the microphone or New dictation starts a new take.";
+/// The overlay_collapse_secs row description.
+pub const OVERLAY_COLLAPSE_DESC: &str = "2–120 seconds a finished overlay-mode card stays expanded before it collapses to the microphone button. Hovering expands it again; clicking the microphone or New dictation starts a new take. Applies to the next finished overlay take.";
 /// The retry-only local fallback copy for the cloud engine.
 pub const FALLBACK_TO_LOCAL_DESC: &str = "Off by default. Only affects retry of a failed cloud take (UI Retry / retry-last): when the verified local Whisper Medium model is ready, that retry runs locally. There is no mid-take switch and no take-start fallback; if the local retry also fails, the WAV stays spooled and no automatic cloud retry happens.";
 /// Shown while the cloud engine is selected and no key is present.
@@ -89,11 +95,11 @@ const WINDOWS_START_AT_LOGIN_DESC: &str = "Start Warp Scribe in the background w
 #[cfg(windows)]
 const WINDOWS_KEY_HELP: &str = "A new key is verified in memory with the free realtime handshake (no audio upload) before it is stored in Warp Scribe's private key file, protected for your Windows user account with DPAPI. It is never displayed again.";
 #[cfg(windows)]
-const WINDOWS_INJECT_MODE_DESC: &str = "How committed text reaches the focused app on Windows. Auto types final committed segments with Unicode SendInput while the original target window still has focus and falls back to one clipboard copy when it cannot. Live uses that target-guarded insertion while speaking; deferred holds the text until stop and inserts it once only if the original target is still focused. A refused or failed insertion copies the uncommitted remainder once; no mode pastes or restores the clipboard.";
+const WINDOWS_INJECT_MODE_DESC: &str = "How committed text reaches the focused app on Windows. Auto types final committed segments with Unicode SendInput while the original target window still has focus and falls back to one clipboard copy when it cannot. Live uses that target-guarded insertion while speaking; deferred holds the text until stop and inserts it once only if the original target is still focused. Clipboard records the whole take and copies the finished transcript once at stop without calling SendInput. Overlay does the same copy and shows the transcript on the interactive overlay with Copy and New dictation buttons, collapsing to a microphone after the configured timeout. A refused or failed insertion copies the uncommitted remainder once; no mode pastes or restores the clipboard.";
 #[cfg(windows)]
-const WINDOWS_BATCH_INJECT_MODE_DESC: &str = "How batch text reaches the focused app on Windows: batch inserts once at stop, so Auto, Live and Deferred all take the deferred end-of-take path. That path types with target-guarded Unicode SendInput while the original target window still has focus and copies the uncommitted remainder once when it cannot; no mode pastes or restores the clipboard.";
+const WINDOWS_BATCH_INJECT_MODE_DESC: &str = "How batch text reaches the focused app on Windows: batch inserts once at stop, so Auto, Live and Deferred all take the deferred end-of-take path. That path types with target-guarded Unicode SendInput while the original target window still has focus and copies the uncommitted remainder once when it cannot. Clipboard and Overlay copy the finished transcript once at stop without calling SendInput; Overlay shows it on the interactive overlay. No mode pastes or restores the clipboard.";
 #[cfg(not(windows))]
-const BATCH_INJECT_MODE_DESC: &str = "How batch text reaches the focused app: batch inserts once at stop, so Auto, Live and Deferred all take the deferred end-of-take path: one token-checked fcitx5 insertion when the target token is still current, or one clipboard copy when no input context is available or focus was lost. No mode pastes.";
+const BATCH_INJECT_MODE_DESC: &str = "How batch text reaches the focused app: batch inserts once at stop, so Auto, Live and Deferred all take the deferred end-of-take path: one token-checked fcitx5 insertion when the target token is still current, or one clipboard copy when no input context is available or focus was lost. Clipboard and Overlay copy once at stop and never insert through fcitx5. No mode pastes.";
 #[cfg(windows)]
 const WINDOWS_LIVE_PREEDIT_DESC: &str = "Unsupported and inert on Windows: volatile partial transcripts appear in the Warp Scribe overlay only, never as in-target preedit. Committed final segments still type live; the switch value is retained without effect on insertion.";
 #[cfg(windows)]
@@ -211,6 +217,7 @@ pub struct SettingsUi {
     pub keepalive: Entity<InputState>,
     pub commit_timeout: Entity<InputState>,
     pub paste_settle: Entity<InputState>,
+    pub overlay_collapse: Entity<InputState>,
     pub max_session: Entity<InputState>,
     pub retention_days: Entity<InputState>,
     pub retention_entries: Entity<InputState>,
@@ -362,6 +369,12 @@ impl SettingsUi {
             "100–5000",
         );
         let paste_settle = make_input(window, cx, settings.paste_settle_ms.to_string(), "250");
+        let overlay_collapse = make_input(
+            window,
+            cx,
+            settings.overlay_collapse_secs.to_string(),
+            "2–120",
+        );
         let max_session = make_input(window, cx, settings.max_session_secs.to_string(), "600");
         let retention_days = make_input(
             window,
@@ -424,6 +437,7 @@ impl SettingsUi {
             keepalive,
             commit_timeout,
             paste_settle,
+            overlay_collapse,
             max_session,
             retention_days,
             retention_entries,
@@ -464,6 +478,7 @@ impl SettingsUi {
             ("keepalive_interval_ms", self.keepalive.clone()),
             ("commit_timeout_ms", self.commit_timeout.clone()),
             ("paste_settle_ms", self.paste_settle.clone()),
+            ("overlay_collapse_secs", self.overlay_collapse.clone()),
             ("max_session_secs", self.max_session.clone()),
             ("history_retention_days", self.retention_days.clone()),
             ("history_retention_entries", self.retention_entries.clone()),
@@ -528,6 +543,8 @@ pub fn validate_setting(key: &str, raw: &str) -> Result<String, String> {
         "max_session_secs" => {
             core_settings::validate_max_session_secs(whole(key)?).map(|value| value.to_string())
         }
+        "overlay_collapse_secs" => core_settings::validate_overlay_collapse_secs(whole(key)?)
+            .map(|value| value.to_string()),
         "history_retention_days" => {
             core_settings::validate_retention_days(whole(key)?).map(|value| value.to_string())
         }
@@ -720,6 +737,7 @@ fn display_value(settings: &Settings, key: &str) -> String {
         "keepalive_interval_ms" => settings.keepalive_interval_ms.to_string(),
         "commit_timeout_ms" => settings.commit_timeout_ms.to_string(),
         "paste_settle_ms" => settings.paste_settle_ms.to_string(),
+        "overlay_collapse_secs" => settings.overlay_collapse_secs.to_string(),
         "max_session_secs" => settings.max_session_secs.to_string(),
         "history_retention_days" => settings.history_retention_days.to_string(),
         "history_retention_entries" => settings.history_retention_entries.to_string(),
@@ -851,6 +869,7 @@ impl MainWindow {
             "keepalive_interval_ms" => Some(ui.keepalive.clone()),
             "commit_timeout_ms" => Some(ui.commit_timeout.clone()),
             "paste_settle_ms" => Some(ui.paste_settle.clone()),
+            "overlay_collapse_secs" => Some(ui.overlay_collapse.clone()),
             "max_session_secs" => Some(ui.max_session.clone()),
             "history_retention_days" => Some(ui.retention_days.clone()),
             "history_retention_entries" => Some(ui.retention_entries.clone()),
@@ -2427,7 +2446,15 @@ impl MainWindow {
                 first = false;
             }};
         }
-        let batch = self.host.read(cx).settings().dictation_mode == DictationMode::Batch;
+        let (batch, inject_mode) = {
+            let settings = self.host.read(cx).settings();
+            (
+                settings.dictation_mode == DictationMode::Batch,
+                settings.inject,
+            )
+        };
+        let clipboard_mode = inject_mode == InjectMode::Clipboard;
+        let overlay_mode = inject_mode == InjectMode::Overlay;
         #[cfg(windows)]
         let inject_mode_desc = if batch {
             WINDOWS_BATCH_INJECT_MODE_DESC
@@ -2438,7 +2465,7 @@ impl MainWindow {
         let inject_mode_desc = if batch {
             BATCH_INJECT_MODE_DESC
         } else {
-            "How text reaches the focused app. Auto inserts live through the token-checked fcitx5 addon and copies when no context is available; live never pastes; deferred inserts once at stop when the target token is still current."
+            "How text reaches the focused app. Auto inserts live through the token-checked fcitx5 addon and copies when no context is available; live never pastes; deferred inserts once at stop when the target token is still current; clipboard records the take and copies the finished transcript once at stop without inserting; overlay does the same copy and shows the transcript on the interactive overlay with Copy and New dictation actions, collapsing to a microphone after the configured timeout."
         };
         #[cfg(windows)]
         let live_preedit_desc = WINDOWS_LIVE_PREEDIT_DESC;
@@ -2458,7 +2485,13 @@ impl MainWindow {
             inject_mode_desc,
             "settings-inject",
             "segment:inject",
-            &[("auto", "Auto"), ("live", "Live"), ("deferred", "Deferred")],
+            &[
+                ("auto", "Auto"),
+                ("live", "Live"),
+                ("deferred", "Deferred"),
+                ("clipboard", "Clipboard"),
+                ("overlay", "Overlay"),
+            ],
             first,
             cx,
         ));
@@ -2474,7 +2507,42 @@ impl MainWindow {
                     .child(BATCH_INJECT_NOTE)
                     .into_any_element(),
             );
-        } else {
+        }
+        if clipboard_mode {
+            rows.push(
+                div()
+                    .debug_selector(|| "settings-clipboard-inject-note".into())
+                    .pb_2()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_size(px(theme::font_meta()))
+                    .text_color(theme::text_dim())
+                    .child(CLIPBOARD_INJECT_NOTE)
+                    .into_any_element(),
+            );
+        }
+        if overlay_mode {
+            rows.push(
+                div()
+                    .debug_selector(|| "settings-overlay-inject-note".into())
+                    .pb_2()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_size(px(theme::font_meta()))
+                    .text_color(theme::text_dim())
+                    .child(OVERLAY_INJECT_NOTE)
+                    .into_any_element(),
+            );
+            push!(self.settings_text_row(
+                "overlay_collapse_secs",
+                "Overlay collapse (s)",
+                OVERLAY_COLLAPSE_DESC,
+                first,
+                window,
+                cx,
+            ));
+        }
+        if !batch && !clipboard_mode && !overlay_mode {
             push!(self.settings_switch_row(
                 "live_preedit",
                 "Live preedit",
@@ -2891,7 +2959,14 @@ mod tests {
         assert!(WINDOWS_INJECT_MODE_DESC.contains("Unicode SendInput"));
         assert!(WINDOWS_INJECT_MODE_DESC.contains("original target window"));
         assert!(WINDOWS_INJECT_MODE_DESC.contains("uncommitted remainder once"));
+        assert!(WINDOWS_INJECT_MODE_DESC.contains("Clipboard records"));
+        assert!(WINDOWS_INJECT_MODE_DESC.contains("without calling SendInput"));
         assert!(WINDOWS_INJECT_MODE_DESC.contains("no mode pastes or restores"));
+        assert!(WINDOWS_BATCH_INJECT_MODE_DESC.contains("Clipboard and Overlay copy"));
+        assert!(WINDOWS_BATCH_INJECT_MODE_DESC.contains("without calling SendInput"));
+        assert!(WINDOWS_INJECT_MODE_DESC.contains("Overlay does the same copy"));
+        assert!(OVERLAY_INJECT_NOTE.contains("auto-copies"));
+        assert!(OVERLAY_COLLAPSE_DESC.contains("microphone"));
         assert!(WINDOWS_LIVE_PREEDIT_DESC.contains("Unsupported and inert"));
         assert!(WINDOWS_LIVE_PREEDIT_DESC.contains("overlay only"));
         assert!(WINDOWS_LIVE_PREEDIT_DESC.contains("never as in-target preedit"));

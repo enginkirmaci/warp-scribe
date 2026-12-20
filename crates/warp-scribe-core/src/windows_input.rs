@@ -4732,6 +4732,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn router_clipboard_mode_never_calls_send_input_and_copies_once_at_stop() {
+        for case in [
+            external_observation(),
+            own_observation(),
+            elevated_observation(),
+        ] {
+            let (input, _probe, backend) = fake_input(case);
+            let input = Arc::new(input);
+            let clipboard = RecordingClipboard::default();
+            let notifier = RecordingNotifier::default();
+            let mut router = Router::new(
+                Arc::clone(&input),
+                Arc::clone(&input),
+                WindowsClipboard::with_backend(clipboard.clone()),
+                notifier.clone(),
+                InjectSettings {
+                    mode: InjectMode::Clipboard,
+                    ..InjectSettings::default()
+                },
+            );
+            assert_eq!(
+                router
+                    .start(DictationVerb::Toggle)
+                    .await
+                    .expect("clipboard mode start records without a target"),
+                StartOutcome::Deferred
+            );
+            router
+                .partial("overlay only")
+                .await
+                .expect("partial ignored");
+            router.commit("first part").await.expect("queued");
+            router.commit("second part").await.expect("queued");
+            assert_eq!(
+                router.stop().await.expect("stop copies once"),
+                StopOutcome::Copied
+            );
+            assert_eq!(backend.call_count(), 0, "SendInput is never called");
+            assert_eq!(
+                clipboard.copied(),
+                vec!["first part second part".to_string()]
+            );
+            assert!(
+                lock(&notifier.messages).is_empty(),
+                "clipboard mode has no failure notice"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn router_copies_remainder_when_focus_moves_to_own_window_mid_take() {
         let (input, probe, backend) = fake_input(external_observation());
         let input = Arc::new(input);

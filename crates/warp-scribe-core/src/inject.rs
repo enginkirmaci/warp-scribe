@@ -252,10 +252,14 @@ impl From<&crate::settings::Settings> for InjectSettings {
         // Batch dictation has no live transcript: it keeps the recorded text
         // and inserts it once at stop, so even a saved `inject = live` takes
         // the deferred end-of-take path while batch mode is selected.
-        let mode = if settings.dictation_mode == crate::settings::DictationMode::Batch {
-            InjectMode::Deferred
-        } else {
-            settings.inject
+        // Clipboard and overlay modes keep their no-typing behaviour in both
+        // dictation modes.
+        let mode = match settings.inject {
+            InjectMode::Clipboard | InjectMode::Overlay => settings.inject,
+            _ if settings.dictation_mode == crate::settings::DictationMode::Batch => {
+                InjectMode::Deferred
+            }
+            other => other,
         };
         Self {
             mode,
@@ -364,6 +368,7 @@ enum State {
     Live,
     Deferred,
     LiveUnavailable,
+    Clipboard,
 }
 
 pub struct Router<A, W, P, N> {
@@ -433,6 +438,14 @@ where
 
     pub async fn start(&mut self, verb: DictationVerb) -> Result<StartOutcome, InjectError> {
         self.reset();
+        if self.settings.mode.is_copy_only() {
+            // Clipboard-only and overlay modes never touch the addon, a focus
+            // token or synthetic input. Even with no focused window or with
+            // Warp Scribe itself focused, record normally and copy once at
+            // stop.
+            self.state = State::Clipboard;
+            return Ok(StartOutcome::Deferred);
+        }
         let window = self.window.active().await?;
         let external = !window.is_own_window();
         self.start_window = if external { Some(window.address) } else { None };
@@ -447,7 +460,10 @@ where
                         detail: "Warp Scribe window is focused".to_string(),
                     })
                 }
-                InjectMode::Auto | InjectMode::Deferred => {
+                InjectMode::Auto
+                | InjectMode::Deferred
+                | InjectMode::Clipboard
+                | InjectMode::Overlay => {
                     self.state = State::Deferred;
                     Ok(StartOutcome::Deferred)
                 }
@@ -571,7 +587,7 @@ where
                 }
                 Ok(())
             }
-            State::Deferred | State::LiveUnavailable => {
+            State::Deferred | State::LiveUnavailable | State::Clipboard => {
                 self.pending.push_str(&payload);
                 self.needs_space = true;
                 Ok(())
@@ -586,6 +602,10 @@ where
     pub async fn deliver_recovered(&mut self, text: &str) -> Result<StopOutcome, InjectError> {
         if text.trim().is_empty() {
             return Ok(StopOutcome::Nothing);
+        }
+        if self.settings.mode.is_copy_only() {
+            copy_to_clipboard(&self.paste, text).await?;
+            return Ok(StopOutcome::Copied);
         }
         match self.paste.paste(text).await {
             Ok(()) => Ok(StopOutcome::Committed),
@@ -626,6 +646,14 @@ where
             return Err(InjectError::Paste(
                 "a dictation is in progress; stop it before pasting a history entry".to_string(),
             ));
+        }
+        if self.settings.mode.is_copy_only() {
+            let reason = if self.settings.mode == InjectMode::Overlay {
+                "the Overlay injection mode is selected"
+            } else {
+                "the Clipboard injection mode is selected"
+            };
+            return self.copy_history_fallback(text, reason).await;
         }
         if !self.window.can_verify_target() {
             return self
@@ -735,6 +763,14 @@ where
                     // Re-copy if text was appended after the last copy made
                     // when live failed; copy_remainder is a no-op when the
                     // whole pending text is already on the clipboard.
+                    self.copy_remainder().await?;
+                    StopOutcome::Copied
+                }
+            }
+            State::Clipboard => {
+                if self.pending.is_empty() {
+                    StopOutcome::Nothing
+                } else {
                     self.copy_remainder().await?;
                     StopOutcome::Copied
                 }

@@ -34,7 +34,9 @@ use warp_scribe::tray::TrayPhase;
 use warp_scribe::ui::window::MainWindow;
 use warp_scribe_core::paths::{Env, Paths};
 use warp_scribe_core::session::Phase;
-use warp_scribe_core::settings::{DictationMode, Settings, SettingsSnapshot, WindowBox};
+use warp_scribe_core::settings::{
+    DictationMode, InjectMode, Settings, SettingsSnapshot, WindowBox,
+};
 use warpui_kit_core::about::{self, AppId};
 
 #[derive(Default)]
@@ -1982,6 +1984,162 @@ fn delivered_takes_choose_done_or_copied_from_last_outcome_and_dismiss(cx: &mut 
     advance(cx, Duration::from_millis(COPIED_MS + 100));
     assert_eq!(mode(&probe, cx), OverlayMode::Hidden);
     assert!(overlay_window(&probe, cx).is_none());
+}
+
+#[gpui_kit::gpui::test]
+fn overlay_mode_result_card_collapses_expands_copies_and_starts_a_new_take(
+    cx: &mut TestAppContext,
+) {
+    let settings = Settings {
+        inject: InjectMode::Overlay,
+        overlay_collapse_secs: 2,
+        ..Settings::default()
+    };
+    let core = FakeCore::new();
+    core.set_settings_snapshot(snapshot_of(&settings));
+    let probe = start_probe(
+        cx,
+        Launch { background: true },
+        OverlayPolicy::WaylandLayerShell,
+        core,
+    );
+
+    probe.core.set_phase(Phase::Recording);
+    pump(cx);
+    assert!(overlay_window(&probe, cx).is_some());
+
+    probe
+        .core
+        .push_update(CoreUpdate::Outcome(FinishOutcome::Delivered));
+    probe.core.set_snapshot(CoreSnapshot {
+        phase: Phase::Idle,
+        last_outcome: Some(InsertOutcome::Copied),
+        last_transcript: Some("hello overlay result".into()),
+        ..Default::default()
+    });
+    pump(cx);
+    assert_eq!(mode(&probe, cx), OverlayMode::OverlayResult);
+    assert_eq!(
+        probe
+            .host
+            .read_with(cx, |host, _| host.overlay_result_text().map(str::to_string)),
+        Some("hello overlay result".into())
+    );
+    assert!(!probe.host.read_with(cx, |host, _| host.overlay_collapsed()));
+    let overlay = overlay_window(&probe, cx).expect("overlay mode keeps the result card");
+    let mut view = VisualTestContext::from_window(overlay, cx);
+    view.run_until_parked();
+    view.update(|window, cx| drop(window.draw(cx)));
+    assert!(view.debug_bounds("scribe-overlay-result-text").is_some());
+    assert!(view.debug_bounds("scribe-overlay-copy").is_some());
+    assert!(view.debug_bounds("scribe-overlay-new-dictation").is_some());
+    assert!(view.debug_bounds("scribe-overlay-mic").is_none());
+
+    // After the configured timeout the card is only the microphone button.
+    advance(cx, Duration::from_millis(2_100));
+    assert_eq!(mode(&probe, cx), OverlayMode::OverlayResult);
+    assert!(probe.host.read_with(cx, |host, _| host.overlay_collapsed()));
+    view.run_until_parked();
+    view.update(|window, cx| drop(window.draw(cx)));
+    assert!(view.debug_bounds("scribe-overlay-mic").is_some());
+    assert!(view.debug_bounds("scribe-overlay-result-text").is_none());
+    assert!(view.debug_bounds("scribe-overlay-copy").is_none());
+
+    // Hover expands it again without discarding the result.
+    probe
+        .host
+        .update(cx, |host, cx| host.overlay_hover(true, cx));
+    view.run_until_parked();
+    view.update(|window, cx| drop(window.draw(cx)));
+    assert!(!probe.host.read_with(cx, |host, _| host.overlay_collapsed()));
+    assert!(view.debug_bounds("scribe-overlay-result-text").is_some());
+    assert!(view.debug_bounds("scribe-overlay-new-dictation").is_some());
+
+    // Copy writes the transcript to the clipboard again.
+    let copy_bounds = view
+        .debug_bounds("scribe-overlay-copy")
+        .expect("copy button draws");
+    view.simulate_mouse_move(
+        copy_bounds.center(),
+        None::<gpui::MouseButton>,
+        Modifiers::default(),
+    );
+    view.run_until_parked();
+    view.update(|window, cx| drop(window.draw(cx)));
+    click(&mut view, "scribe-overlay-copy");
+    assert_eq!(
+        view.read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some("hello overlay result")
+    );
+
+    // Leaving after the timeout collapses it again; the microphone click asks
+    // the core for exactly one new take.
+    probe
+        .host
+        .update(cx, |host, cx| host.overlay_hover(false, cx));
+    view.run_until_parked();
+    view.update(|window, cx| drop(window.draw(cx)));
+    assert!(probe.host.read_with(cx, |host, _| host.overlay_collapsed()));
+    let toggles_before = probe
+        .core
+        .commands()
+        .iter()
+        .filter(|command| **command == CoreCommand::Toggle)
+        .count();
+    click(&mut view, "scribe-overlay-mic");
+    let toggles_after = probe
+        .core
+        .commands()
+        .iter()
+        .filter(|command| **command == CoreCommand::Toggle)
+        .count();
+    assert_eq!(
+        toggles_after,
+        toggles_before + 1,
+        "one microphone click requests one new take"
+    );
+    // A second click while the core has not left Idle is ignored.
+    click(&mut view, "scribe-overlay-mic");
+    assert_eq!(
+        probe
+            .core
+            .commands()
+            .iter()
+            .filter(|command| **command == CoreCommand::Toggle)
+            .count(),
+        toggles_after
+    );
+
+    // A fresh take clears the result; its next result can be restarted from
+    // the expanded New dictation button too.
+    probe.core.set_phase(Phase::Recording);
+    pump(cx);
+    assert_eq!(mode(&probe, cx), OverlayMode::Listening);
+    probe
+        .core
+        .push_update(CoreUpdate::Outcome(FinishOutcome::Delivered));
+    probe.core.set_snapshot(CoreSnapshot {
+        phase: Phase::Idle,
+        last_outcome: Some(InsertOutcome::Copied),
+        last_transcript: Some("second result".into()),
+        ..Default::default()
+    });
+    pump(cx);
+    assert_eq!(mode(&probe, cx), OverlayMode::OverlayResult);
+    view.run_until_parked();
+    view.update(|window, cx| drop(window.draw(cx)));
+    click(&mut view, "scribe-overlay-new-dictation");
+    assert_eq!(
+        probe
+            .core
+            .commands()
+            .iter()
+            .filter(|command| **command == CoreCommand::Toggle)
+            .count(),
+        toggles_after + 1
+    );
 }
 
 #[gpui_kit::gpui::test]

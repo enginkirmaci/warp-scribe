@@ -39,15 +39,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, Task, TitlebarOptions,
-    WindowBounds, WindowId, WindowOptions, point, px, size,
+    AnyWindowHandle, App, AppContext as _, Bounds, ClipboardItem, Context, Entity, Task,
+    TitlebarOptions, WindowBounds, WindowId, WindowOptions, point, px, size,
 };
 use warp_scribe_core::autostart;
 use warp_scribe_core::history::History;
 use warp_scribe_core::onboarding;
 use warp_scribe_core::paths::{Env, Paths};
 use warp_scribe_core::session::Phase;
-use warp_scribe_core::settings::{Settings, SettingsSnapshot, WindowBox};
+use warp_scribe_core::settings::{InjectMode, Settings, SettingsSnapshot, WindowBox};
 use warp_scribe_core::shortcut;
 #[cfg(windows)]
 use warp_scribe_core::shortcut::Shortcut;
@@ -299,6 +299,21 @@ pub struct Host {
     panel_services: Arc<dyn PanelServices>,
     overlay_mode: OverlayMode,
     overlay_until: Option<Instant>,
+    /// Overlay-mode result text shown on the interactive result card.
+    overlay_result: Option<String>,
+    /// Overlay mode collapsed to the microphone-only button after the timeout.
+    overlay_collapsed: bool,
+    /// Deadline after which the finished overlay-mode card collapses; the
+    /// deadline stays set while collapsed so hover-leave can collapse again.
+    overlay_collapse_at: Option<Instant>,
+    overlay_hovered: bool,
+    /// Last native window layout applied (size, card bounds, interactivity).
+    overlay_layout_applied: Option<overlay::OverlayLayout>,
+    /// The overlay's New dictation/microphone click asked the core to start;
+    /// a second click is ignored until the phase changes or a short guard
+    /// expires.
+    overlay_start_pending: bool,
+    overlay_start_at: Option<Instant>,
     /// When the active overlay last heard a fresh core report (phase/status
     /// change, partial, level, outcome or heartbeat).
     overlay_report_at: Option<Instant>,
@@ -394,6 +409,13 @@ impl Host {
             panel_services: Arc::new(NoopServices),
             overlay_mode: OverlayMode::Hidden,
             overlay_until: None,
+            overlay_result: None,
+            overlay_collapsed: false,
+            overlay_collapse_at: None,
+            overlay_hovered: false,
+            overlay_layout_applied: None,
+            overlay_start_pending: false,
+            overlay_start_at: None,
             overlay_report_at: None,
             overlay_stale: false,
             overlay_failed_mode: None,
@@ -686,6 +708,12 @@ impl Host {
                     self.level = 0.0;
                     self.target_bands = [0.0; BANDS];
                     self.displayed_bands = [0.0; BANDS];
+                    self.overlay_result = None;
+                    self.overlay_collapsed = false;
+                    self.overlay_collapse_at = None;
+                    self.overlay_hovered = false;
+                    self.overlay_start_pending = false;
+                    self.overlay_start_at = None;
                 }
                 self.overlay_until = None;
                 self.overlay_mode = OverlayMode::from_phase(self.snapshot.phase);
@@ -710,6 +738,10 @@ impl Host {
                     self.level = 0.0;
                     self.target_bands = [0.0; BANDS];
                     self.displayed_bands = [0.0; BANDS];
+                    self.overlay_result = None;
+                    self.overlay_collapsed = false;
+                    self.overlay_collapse_at = None;
+                    self.overlay_hovered = false;
                 }
             }
             Phase::Error => {
@@ -800,15 +832,39 @@ impl Host {
             return;
         }
         self.pending_delivery = false;
-        let mode = match self.snapshot.last_outcome {
-            Some(InsertOutcome::Copied) => OverlayMode::Copied,
-            _ => OverlayMode::Done,
+        let mode = if self.settings.inject == InjectMode::Overlay {
+            OverlayMode::OverlayResult
+        } else {
+            match self.snapshot.last_outcome {
+                Some(InsertOutcome::Copied) => OverlayMode::Copied,
+                _ => OverlayMode::Done,
+            }
         };
         self.start_finished(mode, now);
     }
 
     fn start_finished(&mut self, mode: OverlayMode, now: Instant) {
-        self.overlay_until = mode.finished_duration().map(|duration| now + duration);
+        let overlay_mode = self.settings.inject == InjectMode::Overlay && mode.is_finished();
+        if overlay_mode {
+            let secs = self.settings.overlay_collapse_secs.max(1);
+            self.overlay_collapse_at = Some(now + Duration::from_secs(secs));
+            self.overlay_until = None;
+            self.overlay_collapsed = false;
+            self.overlay_hovered = false;
+            self.overlay_result = if matches!(mode, OverlayMode::OverlayResult) {
+                self.snapshot.last_transcript.clone()
+            } else {
+                None
+            };
+        } else {
+            self.overlay_until = mode.finished_duration().map(|duration| now + duration);
+            self.overlay_collapse_at = None;
+            self.overlay_collapsed = false;
+            self.overlay_hovered = false;
+            self.overlay_result = None;
+        }
+        self.overlay_start_pending = false;
+        self.overlay_start_at = None;
         self.overlay_mode = mode;
         self.overlay_report_at = None;
         self.overlay_stale = false;
@@ -824,6 +880,15 @@ impl Host {
     /// the view draws changed.
     fn advance_overlay(&mut self, now: Instant, cx: &mut Context<Self>) -> bool {
         let mut changed = false;
+        if self.overlay_start_pending
+            && self
+                .overlay_start_at
+                .is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_secs(1))
+        {
+            self.overlay_start_pending = false;
+            self.overlay_start_at = None;
+            changed = true;
+        }
         if self.overlay_mode.is_active() {
             if self.overlay_report_at.is_none() {
                 self.overlay_report_at = Some(now);
@@ -844,6 +909,13 @@ impl Host {
                 );
                 changed = true;
             }
+        }
+        if self
+            .overlay_collapse_at
+            .is_some_and(|at| now >= at && !self.overlay_hovered && !self.overlay_collapsed)
+        {
+            self.overlay_collapsed = true;
+            changed = true;
         }
         if self.overlay_until.is_some_and(|until| now >= until) {
             self.overlay_until = None;
@@ -894,6 +966,7 @@ impl Host {
             self.show_overlay(cx);
             changed = true;
         }
+        self.sync_overlay_layout(cx);
         changed
     }
 
@@ -914,6 +987,175 @@ impl Host {
             }
         } else {
             self.hide_overlay(cx);
+        }
+    }
+
+    fn overlay_actionable(&self) -> bool {
+        self.settings.inject == InjectMode::Overlay && self.overlay_mode.is_overlay_actionable()
+    }
+
+    fn desired_overlay_layout(&self) -> overlay::OverlayLayout {
+        overlay::overlay_layout(
+            &self.overlay_mode,
+            self.settings.inject == InjectMode::Overlay,
+            self.overlay_collapsed,
+        )
+    }
+
+    /// Apply the current window size, card bounds and pointer interactivity to
+    /// the mapped overlay. Normal modes keep the transparent 520×124
+    /// click-through surface; overlay mode's finished card/microphone are
+    /// resized, bottom-centred and made pointer-interactive without asking for
+    /// keyboard focus. The last applied layout is cached so the 40 ms pump does
+    /// not touch native window state unless something actually changed.
+    fn sync_overlay_layout(&mut self, cx: &mut Context<Self>) {
+        let Some(window) = self.overlay_window else {
+            return;
+        };
+        let desired = self.desired_overlay_layout();
+        if self.overlay_layout_applied == Some(desired) {
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if cx.is_test() {
+                let _ = window.update(cx, |_, window, cx| {
+                    window.resize(desired.window_size());
+                    window.bounds_changed(cx);
+                });
+            } else {
+                let applied = window.update(cx, |_, window, _| {
+                    crate::overlay_windows::apply_overlay_window_layout(
+                        window,
+                        desired.interactive,
+                        desired.window_width,
+                        desired.window_height,
+                    )
+                });
+                match applied {
+                    Ok(Ok(applied)) => {
+                        tracing::info!(
+                            "overlay layout: {:.0}x{:.0} logical, interactive={}, bottom-centre at ({}, {}) {}x{} physical px",
+                            desired.window_width,
+                            desired.window_height,
+                            desired.interactive,
+                            applied.placement.x,
+                            applied.placement.y,
+                            applied.placement.width,
+                            applied.placement.height,
+                        );
+                    }
+                    Ok(Err(error)) => {
+                        tracing::warn!("overlay layout could not be applied: {error}");
+                    }
+                    Err(error) => {
+                        tracing::warn!("overlay layout window update failed: {error}");
+                    }
+                }
+            }
+            self.overlay_layout_applied = Some(desired);
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let region = [desired.card_bounds()];
+            let updated = window.update(cx, |_, window, cx| {
+                window.resize(desired.window_size());
+                window.bounds_changed(cx);
+                if desired.interactive {
+                    window.set_input_region(Some(&region));
+                } else {
+                    window.set_input_region(Some(&[]));
+                }
+            });
+            match updated {
+                Ok(()) => {
+                    tracing::info!(
+                        "overlay layout: {:.0}x{:.0} logical, interactive={}",
+                        desired.window_width,
+                        desired.window_height,
+                        desired.interactive
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!("overlay layout could not be applied: {error}");
+                }
+            }
+            self.overlay_layout_applied = Some(desired);
+        }
+    }
+
+    /// Copy the overlay-mode transcript again (the finished take already
+    /// auto-copied it once in the core).
+    pub fn overlay_copy_result(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = self.overlay_result.clone() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            tracing::info!("overlay copy requested the transcript again");
+            cx.notify();
+        }
+    }
+
+    /// Start a new dictation from the overlay's New dictation button or the
+    /// collapsed microphone. A second click before the core leaves Idle is
+    /// ignored so a double click cannot start and stop the new take.
+    pub fn overlay_start_dictation(&mut self, cx: &mut Context<Self>) {
+        if !self.overlay_actionable()
+            || self.overlay_start_pending
+            || !matches!(self.snapshot.phase, Phase::Idle)
+        {
+            return;
+        }
+        self.overlay_start_pending = true;
+        self.overlay_start_at = Some(cx.background_executor().now());
+        self.overlay_hovered = false;
+        self.core.command(CoreCommand::Toggle);
+        tracing::info!("overlay requested a new dictation");
+        cx.notify();
+    }
+
+    /// Hover expands a collapsed overlay; leaving collapses it again once the
+    /// timeout has elapsed. While hovered, the timeout never collapses a
+    /// panel the user is reading.
+    pub fn overlay_hover(&mut self, hovered: bool, cx: &mut Context<Self>) {
+        if !self.overlay_actionable() {
+            return;
+        }
+        let now = cx.background_executor().now();
+        let mut changed = false;
+        if hovered {
+            if !self.overlay_hovered {
+                self.overlay_hovered = true;
+            }
+            if self.overlay_collapsed {
+                self.overlay_collapsed = false;
+                changed = true;
+            }
+        } else {
+            self.overlay_hovered = false;
+            if !self.overlay_collapsed && self.overlay_collapse_at.is_some_and(|at| now >= at) {
+                self.overlay_collapsed = true;
+                changed = true;
+            }
+        }
+        if changed {
+            self.sync_overlay_layout(cx);
+            cx.notify();
+        }
+    }
+
+    /// Any pointer movement over the interactive overlay counts as hover. This
+    /// covers the frame after a collapse where the pointer is already over the
+    /// microphone, and expands as soon as the user moves onto it.
+    pub fn overlay_pointer_moved(&mut self, cx: &mut Context<Self>) {
+        if !self.overlay_actionable() {
+            return;
+        }
+        if !self.overlay_hovered || self.overlay_collapsed {
+            self.overlay_hovered = true;
+            if self.overlay_collapsed {
+                self.overlay_collapsed = false;
+                self.sync_overlay_layout(cx);
+                cx.notify();
+            }
         }
     }
 
@@ -1094,6 +1336,7 @@ impl Host {
                                         host.overlay_window = Some(window);
                                         host.overlay_error = None;
                                         host.overlay_failed_mode = None;
+                                        host.overlay_layout_applied = None;
                                         #[cfg(target_os = "windows")]
                                         tracing::info!(
                                             "overlay shown: Windows topmost tool window (non-activating, click-through)"
@@ -1103,6 +1346,7 @@ impl Host {
                                             "overlay shown: layer-shell namespace {} (focus false, keyboard interactivity none)",
                                             overlay::OVERLAY_NAMESPACE
                                         );
+                                        host.sync_overlay_layout(cx);
                                     }
                                     Err(error) => {
                                         // A failed setup leaves no mapped
@@ -1141,6 +1385,7 @@ impl Host {
         let Some(window) = self.overlay_window.take() else {
             return;
         };
+        self.overlay_layout_applied = None;
         if window
             .update(cx, |_, window, _| {
                 #[cfg(target_os = "windows")]
@@ -1211,6 +1456,7 @@ impl Host {
             .is_some_and(|window| window.window_id() == window_id)
         {
             self.overlay_window = None;
+            self.overlay_layout_applied = None;
             tracing::info!("overlay window closed");
             // If the overlay still has something to show, recreate it;
             // otherwise it stays closed until the next state.
@@ -1285,6 +1531,24 @@ impl Host {
 
     pub fn overlay_until(&self) -> Option<Instant> {
         self.overlay_until
+    }
+
+    /// The overlay-mode transcript shown on the interactive result card.
+    pub fn overlay_result_text(&self) -> Option<&str> {
+        self.overlay_result.as_deref()
+    }
+
+    /// Whether the finished overlay-mode card is collapsed to the microphone.
+    pub fn overlay_collapsed(&self) -> bool {
+        self.overlay_collapsed
+    }
+
+    pub fn overlay_collapse_at(&self) -> Option<Instant> {
+        self.overlay_collapse_at
+    }
+
+    pub fn overlay_is_actionable(&self) -> bool {
+        self.overlay_actionable()
     }
 
     /// Whether the overlay watchdog has hidden an overdue active card.
@@ -1724,6 +1988,30 @@ impl Host {
             }
             cx.notify();
         }
+        if previous.inject != self.settings.inject
+            && self.settings.inject != InjectMode::Overlay
+            && self.overlay_mode.is_overlay_actionable()
+        {
+            // Leaving overlay mode dismisses the persistent overlay result /
+            // error / no-speech card; the next take uses the new mode.
+            self.overlay_mode = OverlayMode::Hidden;
+            self.overlay_until = None;
+            self.overlay_result = None;
+            self.overlay_collapsed = false;
+            self.overlay_collapse_at = None;
+            self.overlay_hovered = false;
+            self.overlay_start_pending = false;
+            self.overlay_start_at = None;
+            self.hide_overlay(cx);
+        }
+        if previous.overlay_collapse_secs != self.settings.overlay_collapse_secs
+            && self.overlay_collapse_at.is_some()
+        {
+            let secs = self.settings.overlay_collapse_secs.max(1);
+            self.overlay_collapse_at =
+                Some(cx.background_executor().now() + Duration::from_secs(secs));
+        }
+        self.sync_overlay_layout(cx);
         cx.notify();
     }
 

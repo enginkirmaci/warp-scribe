@@ -16,16 +16,16 @@ use panel_support::{
 use warp_scribe::host::MainSection;
 use warp_scribe::panel::ModelStatusView;
 use warp_scribe::ui::settings::{
-    BATCH_INJECT_NOTE, CLIPBOARD_NOTE, CLOUD_BATCH_NOTE, CLOUD_MISSING_KEY_HINT,
-    DICTATION_MODE_DESC, ENGINE_ROW_DESC, FALLBACK_TO_LOCAL_DESC, MODEL_CARD_DESC,
-    PASTE_SETTLE_DESC, PROVIDER_NOTE, WHISPER_BATCH_NOTE, WHISPER_KEYTERMS_DESC,
-    WHISPER_LANGUAGE_DESC, validate_setting,
+    BATCH_INJECT_NOTE, CLIPBOARD_INJECT_NOTE, CLIPBOARD_NOTE, CLOUD_BATCH_NOTE,
+    CLOUD_MISSING_KEY_HINT, DICTATION_MODE_DESC, ENGINE_ROW_DESC, FALLBACK_TO_LOCAL_DESC,
+    MODEL_CARD_DESC, OVERLAY_COLLAPSE_DESC, OVERLAY_INJECT_NOTE, PASTE_SETTLE_DESC, PROVIDER_NOTE,
+    WHISPER_BATCH_NOTE, WHISPER_KEYTERMS_DESC, WHISPER_LANGUAGE_DESC, validate_setting,
 };
 use warp_scribe_core::doctor::{Check, Report};
 use warp_scribe_core::onboarding;
 use warp_scribe_core::provider::KeyCheck;
 use warp_scribe_core::session::Phase;
-use warp_scribe_core::settings::{BatchNumbersFormat, DictationMode, Engine, Settings};
+use warp_scribe_core::settings::{BatchNumbersFormat, DictationMode, Engine, InjectMode, Settings};
 
 const FAKE_GOOD_KEY: &str = "probe_fake_good_key_12345";
 const FAKE_BAD_KEY: &str = "probe_fake_bad_key_99999";
@@ -995,6 +995,11 @@ fn settings_injection_pane_fields_inert_note_validation_and_mid_take_refusal(
             && view.debug_bounds("settings-row-clipboard").is_some()
             && view.debug_bounds("settings-row-paste_settle_ms").is_some()
     );
+    assert!(
+        view.debug_bounds("settings-row-overlay_collapse_secs")
+            .is_none(),
+        "the overlay timeout row only appears when Overlay mode is selected"
+    );
     // The copy is platform-specific and has to stay honest about the route the
     // production native/Wayland backend actually implements.
     #[cfg(not(windows))]
@@ -1060,6 +1065,26 @@ fn settings_injection_pane_fields_inert_note_validation_and_mid_take_refusal(
             .and_then(|changes| changes.get("inject"))
             .map(String::as_str),
         Some("auto")
+    );
+    click(view, "settings-inject-clipboard");
+    assert_eq!(
+        probe
+            .core
+            .settings_changes()
+            .last()
+            .and_then(|changes| changes.get("inject"))
+            .map(String::as_str),
+        Some("clipboard")
+    );
+    click(view, "settings-inject-overlay");
+    assert_eq!(
+        probe
+            .core
+            .settings_changes()
+            .last()
+            .and_then(|changes| changes.get("inject"))
+            .map(String::as_str),
+        Some("overlay")
     );
     // Switches.
     click(view, "switch-Live preedit");
@@ -1266,6 +1291,105 @@ fn settings_batch_injection_adapts_inject_row_and_hides_live_only_rows(
     );
 }
 
+#[gpui_kit::gpui::test]
+fn settings_clipboard_injection_mode_hides_live_rows_and_explains_copying(
+    cx: &mut gpui::TestAppContext,
+) {
+    let clipboard = Settings {
+        inject: InjectMode::Clipboard,
+        ..Settings::default()
+    };
+    let (probe, _home, _environment) = background_settings_probe(cx, clipboard);
+    let main = open_panel_window(cx, &probe, 1200., 1600.);
+    let view = visual(main, cx);
+    redraw(view);
+
+    click(view, "settings-section-injection");
+    assert!(view.debug_bounds("settings-row-inject").is_some());
+    assert!(view.debug_bounds("settings-inject-clipboard").is_some());
+    assert!(
+        view.debug_bounds("settings-clipboard-inject-note")
+            .is_some()
+    );
+    assert!(view.debug_bounds("settings-row-live_preedit").is_none());
+    assert!(view.debug_bounds("settings-row-hold_live").is_none());
+    assert!(view.debug_bounds("settings-batch-inject-note").is_none());
+    assert!(view.debug_bounds("settings-clipboard-note").is_some());
+
+    // The picker stays editable and can leave the mode again.
+    click(view, "settings-inject-auto");
+    assert_eq!(
+        probe
+            .core
+            .settings_changes()
+            .last()
+            .and_then(|changes| changes.get("inject"))
+            .map(String::as_str),
+        Some("auto")
+    );
+}
+
+#[gpui_kit::gpui::test]
+fn settings_overlay_injection_mode_shows_collapse_timeout_and_validates_it(
+    cx: &mut gpui::TestAppContext,
+) {
+    let overlay = Settings {
+        inject: InjectMode::Overlay,
+        overlay_collapse_secs: 12,
+        ..Settings::default()
+    };
+    let (probe, _home, _environment) = background_settings_probe(cx, overlay);
+    let main = open_panel_window(cx, &probe, 1200., 1700.);
+    let view = visual(main, cx);
+    let root = root_entity(view, main);
+    redraw(view);
+
+    assert_eq!(
+        validate_setting("overlay_collapse_secs", "2"),
+        Ok("2".into())
+    );
+    assert_eq!(
+        validate_setting("overlay_collapse_secs", "120"),
+        Ok("120".into())
+    );
+    for invalid in ["1", "121", "soon"] {
+        assert!(
+            validate_setting("overlay_collapse_secs", invalid).is_err(),
+            "overlay_collapse_secs={invalid} must be refused"
+        );
+    }
+
+    click(view, "settings-section-injection");
+    assert!(view.debug_bounds("settings-inject-overlay").is_some());
+    assert!(view.debug_bounds("settings-overlay-inject-note").is_some());
+    assert!(
+        view.debug_bounds("settings-row-overlay_collapse_secs")
+            .is_some()
+    );
+    assert!(view.debug_bounds("settings-row-live_preedit").is_none());
+    assert!(view.debug_bounds("settings-row-hold_live").is_none());
+    assert!(view.debug_bounds("settings-batch-inject-note").is_none());
+
+    let before = probe.core.settings_changes().len();
+    let collapse = field_focus(view, &root, "overlay_collapse_secs");
+    focus_and_type(view, &collapse, "1", true);
+    assert_eq!(probe.core.settings_changes().len(), before);
+    assert!(
+        view.debug_bounds("settings-error-overlay_collapse_secs")
+            .is_some()
+    );
+    focus_and_type(view, &collapse, "20", true);
+    assert_eq!(
+        probe
+            .core
+            .settings_changes()
+            .last()
+            .and_then(|changes| changes.get("overlay_collapse_secs"))
+            .map(String::as_str),
+        Some("20")
+    );
+}
+
 #[test]
 fn settings_segmented_rows_do_not_leak_keys_each_render() {
     let settings = include_str!("../src/ui/settings.rs");
@@ -1357,6 +1481,24 @@ fn settings_dictation_copy_describes_both_engines_honestly() {
     let inject_batch = BATCH_INJECT_NOTE.to_ascii_lowercase();
     assert!(inject_batch.contains("live mode only"));
     assert!(inject_batch.contains("once at stop"));
+
+    let clipboard_mode = CLIPBOARD_INJECT_NOTE.to_ascii_lowercase();
+    assert!(clipboard_mode.contains("never types or pastes"));
+    assert!(clipboard_mode.contains("copies"));
+    assert!(clipboard_mode.contains("sendinput"));
+    assert!(clipboard_mode.contains("once at stop"));
+
+    let overlay_mode = OVERLAY_INJECT_NOTE.to_ascii_lowercase();
+    assert!(overlay_mode.contains("never types or pastes"));
+    assert!(overlay_mode.contains("auto-copies"));
+    assert!(overlay_mode.contains("copy"));
+    assert!(overlay_mode.contains("new dictation"));
+    assert!(overlay_mode.contains("microphone"));
+    assert!(overlay_mode.contains("hover"));
+    let collapse = OVERLAY_COLLAPSE_DESC.to_ascii_lowercase();
+    assert!(collapse.contains("2–120"));
+    assert!(collapse.contains("microphone"));
+    assert!(collapse.contains("new take"));
 
     let source = include_str!("../src/ui/settings.rs");
     assert!(

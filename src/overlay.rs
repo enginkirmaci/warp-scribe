@@ -27,22 +27,28 @@
 //! QML: preparing, listening (throttled partial tail + thirteen real audio
 //! bands), transcribing, done/copied (800 ms), no speech (1,200 ms) and error
 //! (1,600 ms). The host owns the phase/outcome machine and the old 80 ms level
-//! and 250 ms partial cadences; this view draws what the host reports and has
-//! no focusable elements or input handlers. In batch mode there is no live
-//! partial, so the card collapses to a compact bottom-anchored pill containing
-//! only the microphone glyph and the 13-band meter: no heading, status or error
-//! text is drawn.
+//! and 250 ms partial cadences; this view draws what the host reports. In
+//! batch mode there is no live partial, so the card collapses to a compact
+//! bottom-anchored pill containing only the microphone glyph and the 13-band
+//! meter: no heading, status or error text is drawn. Normal overlay modes
+//! remain pointer-transparent and non-focusing. `inject = "overlay"` adds an
+//! interactive finished card (Copy, New dictation) and a collapsed microphone
+//! button; the host toggles the native input region / click-through style and
+//! the layer/window size for that state, while the surface still never
+//! requests keyboard focus.
 
 #[cfg(target_os = "linux")]
 use gpui::layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions};
 use gpui::prelude::*;
 use gpui::{
-    Context, Entity, FontWeight, IntoElement, Render, Window, WindowBackgroundAppearance,
-    WindowBounds, WindowKind, WindowOptions, div, point, px, relative, size,
+    AnyElement, App, Context, Entity, FontWeight, IntoElement, MouseMoveEvent, Render, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, point, px, relative,
+    size,
 };
 use warp_scribe_core::session::Phase;
-use warp_scribe_core::settings::DictationMode;
+use warp_scribe_core::settings::{DictationMode, InjectMode};
 use warpui_kit_core::about::{self, AppId};
+use warpui_kit_core::controls::{self, BtnKind};
 use warpui_kit_core::palette;
 
 use crate::host::Host;
@@ -70,6 +76,16 @@ pub const OVERLAY_BATCH_CARD_WIDTH: f32 = 152.;
 /// Vertical inset from the window bottom to the card, so the live and batch
 /// cards share the same bottom edge regardless of their height.
 pub const OVERLAY_CARD_BOTTOM_INSET: f32 = (OVERLAY_HEIGHT - OVERLAY_CARD_HEIGHT) / 2.;
+/// The interactive overlay result card: wider body with transcript, Copy and
+/// New dictation actions. The window keeps the same 20/20 horizontal inset and
+/// 16 px bottom inset as the normal card.
+pub const OVERLAY_RESULT_CARD_HEIGHT: f32 = 164.;
+pub const OVERLAY_RESULT_HEIGHT: f32 = OVERLAY_RESULT_CARD_HEIGHT + 32.;
+/// The collapsed overlay-mode button: only the microphone glyph remains.
+pub const OVERLAY_MIC_CARD_WIDTH: f32 = 64.;
+pub const OVERLAY_MIC_CARD_HEIGHT: f32 = 56.;
+pub const OVERLAY_MIC_WIDTH: f32 = OVERLAY_MIC_CARD_WIDTH + 40.;
+pub const OVERLAY_MIC_HEIGHT: f32 = OVERLAY_MIC_CARD_HEIGHT + 32.;
 /// Linux only: the card (HUD) background is 85% opaque so the desktop shows
 /// faintly through the rounded card. Windows keeps the opaque card.
 #[cfg(target_os = "linux")]
@@ -161,6 +177,9 @@ pub enum OverlayMode {
     Transcribing,
     Done,
     Copied,
+    /// `inject = "overlay"` result: the transcript was copied and the
+    /// interactive overlay shows it with Copy and New dictation actions.
+    OverlayResult,
     NoSpeech,
     Error {
         message: String,
@@ -186,7 +205,17 @@ impl OverlayMode {
     pub fn is_finished(&self) -> bool {
         matches!(
             self,
-            Self::Done | Self::Copied | Self::NoSpeech | Self::Error { .. }
+            Self::Done | Self::Copied | Self::OverlayResult | Self::NoSpeech | Self::Error { .. }
+        )
+    }
+
+    /// Finished states that the overlay mode keeps interactive and collapses
+    /// to a microphone button instead of dismissing after the normal card
+    /// duration.
+    pub fn is_overlay_actionable(&self) -> bool {
+        matches!(
+            self,
+            Self::OverlayResult | Self::NoSpeech | Self::Error { .. }
         )
     }
 
@@ -215,6 +244,7 @@ impl OverlayMode {
             Self::Transcribing => "Transcribing…",
             Self::Done => "Done",
             Self::Copied => "Copied",
+            Self::OverlayResult => "Copied",
             Self::NoSpeech => "No speech",
             Self::Error { .. } => "Error",
         }
@@ -236,9 +266,84 @@ impl OverlayMode {
             Self::Transcribing => "Finishing the take".into(),
             Self::Done => "Inserted at the cursor".into(),
             Self::Copied => "Transcript copied to the clipboard".into(),
+            Self::OverlayResult => "Transcript copied to the clipboard".into(),
             Self::NoSpeech => "Nothing was transcribed".into(),
             Self::Error { message } => message.clone(),
         }
+    }
+}
+
+/// The window/card footprint and pointer interactivity for one overlay state.
+/// Normal modes keep the original transparent 520×124 surface. Overlay mode's
+/// finished card is 480×164 (with a 520×196 window) and its collapsed
+/// microphone is 64×56 (with a 104×88 window); both keep the 16 px bottom and
+/// 20 px side insets so the card stays bottom-centred.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OverlayLayout {
+    pub window_width: f32,
+    pub window_height: f32,
+    pub card_width: f32,
+    pub card_height: f32,
+    pub interactive: bool,
+}
+
+impl OverlayLayout {
+    pub const STANDARD: Self = Self {
+        window_width: OVERLAY_WIDTH,
+        window_height: OVERLAY_HEIGHT,
+        card_width: OVERLAY_CARD_WIDTH,
+        card_height: OVERLAY_CARD_HEIGHT,
+        interactive: false,
+    };
+
+    pub const RESULT: Self = Self {
+        window_width: OVERLAY_WIDTH,
+        window_height: OVERLAY_RESULT_HEIGHT,
+        card_width: OVERLAY_CARD_WIDTH,
+        card_height: OVERLAY_RESULT_CARD_HEIGHT,
+        interactive: true,
+    };
+
+    pub const MIC: Self = Self {
+        window_width: OVERLAY_MIC_WIDTH,
+        window_height: OVERLAY_MIC_HEIGHT,
+        card_width: OVERLAY_MIC_CARD_WIDTH,
+        card_height: OVERLAY_MIC_CARD_HEIGHT,
+        interactive: true,
+    };
+
+    pub fn window_size(self) -> gpui::Size<gpui::Pixels> {
+        size(px(self.window_width), px(self.window_height))
+    }
+
+    /// The card rectangle in window-local logical pixels; the host uses it as
+    /// the interactive input region so the transparent surround stays
+    /// click-through.
+    pub fn card_bounds(self) -> gpui::Bounds<gpui::Pixels> {
+        let x = (self.window_width - self.card_width) / 2.;
+        let y = self.window_height - self.card_height - OVERLAY_CARD_BOTTOM_INSET;
+        gpui::Bounds {
+            origin: point(px(x), px(y)),
+            size: size(px(self.card_width), px(self.card_height)),
+        }
+    }
+}
+
+/// Resolve the overlay window/card state from the presentation mode and the
+/// overlay-mode flags. Only a finished overlay-mode state is interactive.
+pub fn overlay_layout(
+    mode: &OverlayMode,
+    overlay_mode_enabled: bool,
+    collapsed: bool,
+) -> OverlayLayout {
+    if overlay_mode_enabled && mode.is_overlay_actionable() {
+        if collapsed {
+            OverlayLayout::MIC
+        } else {
+            OverlayLayout::RESULT
+        }
+    } else {
+        OverlayLayout::STANDARD
     }
 }
 
@@ -371,18 +476,240 @@ impl OverlayView {
         cx.observe(&host, |_, _, cx| cx.notify()).detach();
         Self { host }
     }
+
+    fn overlay_action_button(
+        &self,
+        selector: &'static str,
+        id: &'static str,
+        label: &'static str,
+        kind: BtnKind,
+        enabled: bool,
+        action: impl Fn(&mut Host, &mut Context<Host>) + 'static,
+    ) -> AnyElement {
+        let host = self.host.downgrade();
+        let on_click = move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
+            if let Some(host) = host.upgrade() {
+                host.update(cx, |host, cx| action(host, cx));
+            }
+        };
+        div()
+            .debug_selector(move || selector.to_string())
+            .child(controls::button(
+                id,
+                label,
+                kind,
+                theme::accent(),
+                theme::font_control(),
+                enabled,
+                on_click,
+            ))
+            .into_any_element()
+    }
+
+    fn render_mic_button(&self) -> AnyElement {
+        let host = self.host.downgrade();
+        let on_click = move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
+            if let Some(host) = host.upgrade() {
+                host.update(cx, |host, cx| host.overlay_start_dictation(cx));
+            }
+        };
+        #[cfg(target_os = "linux")]
+        let card_bg = theme::popup().opacity(OVERLAY_CARD_BG_OPACITY);
+        #[cfg(not(target_os = "linux"))]
+        let card_bg = theme::popup();
+        div()
+            .id("scribe-overlay-mic-button")
+            .debug_selector(|| "scribe-overlay-mic".into())
+            .role(gpui::Role::Button)
+            .aria_label("Start dictation")
+            .w(px(OVERLAY_MIC_CARD_WIDTH))
+            .h(px(OVERLAY_MIC_CARD_HEIGHT))
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .bg(card_bg)
+            .border_1()
+            .border_color(theme::line_strong())
+            .shadow_lg()
+            .hover(|style| style.bg(palette::raised()))
+            .on_click(on_click)
+            .child(about::glyph(
+                AppId::Scribe,
+                px(theme::icon_large()),
+                theme::accent_ink(),
+            ))
+            .into_any_element()
+    }
+
+    fn render_result_card(&self, mode: &OverlayMode, result_text: Option<&str>) -> AnyElement {
+        let error = matches!(mode, OverlayMode::Error { .. });
+        let glyph_color = if error {
+            palette::DANGER
+        } else if matches!(mode, OverlayMode::NoSpeech) {
+            theme::text_muted()
+        } else {
+            theme::accent_ink()
+        };
+        #[cfg(target_os = "linux")]
+        let card_bg = theme::popup().opacity(OVERLAY_CARD_BG_OPACITY);
+        #[cfg(not(target_os = "linux"))]
+        let card_bg = theme::popup();
+
+        let header = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .debug_selector(|| "scribe-overlay-glyph".into())
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .child(about::glyph(
+                        AppId::Scribe,
+                        px(theme::icon_small()),
+                        glyph_color,
+                    )),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "scribe-overlay-heading".into())
+                    .min_w_0()
+                    .flex_1()
+                    .text_size(px(theme::font_meta()))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if error {
+                        palette::DANGER
+                    } else {
+                        theme::accent_ink()
+                    })
+                    .text_ellipsis()
+                    .child(mode.heading()),
+            )
+            .child(self.overlay_action_button(
+                "scribe-overlay-copy",
+                "scribe-overlay-copy-btn",
+                "Copy",
+                BtnKind::Outline,
+                result_text.is_some(),
+                |host, cx| host.overlay_copy_result(cx),
+            ));
+
+        let body = if matches!(mode, OverlayMode::OverlayResult) {
+            div()
+                .debug_selector(|| "scribe-overlay-result-text".into())
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .text_size(px(theme::font_body()))
+                .text_color(theme::text())
+                .line_clamp(3)
+                .text_ellipsis()
+                .child(result_text.unwrap_or_default().to_string())
+        } else {
+            let selector = if error {
+                "scribe-overlay-error"
+            } else {
+                "scribe-overlay-detail"
+            };
+            div()
+                .debug_selector(move || selector.into())
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .text_size(px(theme::font_body()))
+                .text_color(if error {
+                    theme::text()
+                } else {
+                    theme::text_muted()
+                })
+                .line_clamp(3)
+                .text_ellipsis()
+                .child(mode.detail(None))
+        };
+
+        div()
+            .w(px(OVERLAY_CARD_WIDTH))
+            .h(px(OVERLAY_RESULT_CARD_HEIGHT))
+            .debug_selector(|| "scribe-overlay-card".into())
+            .px_4()
+            .py_3()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .overflow_hidden()
+            .bg(card_bg)
+            .border_1()
+            .border_color(theme::line_strong())
+            .rounded(px(14.))
+            .shadow_lg()
+            .child(header)
+            .child(body)
+            .child(
+                div()
+                    .flex()
+                    .justify_center()
+                    .child(self.overlay_action_button(
+                        "scribe-overlay-new-dictation",
+                        "scribe-overlay-new-btn",
+                        "New dictation",
+                        BtnKind::Primary(theme::on_accent()),
+                        true,
+                        |host, cx| host.overlay_start_dictation(cx),
+                    )),
+            )
+            .into_any_element()
+    }
 }
 
 impl Render for OverlayView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (mode, partial, bands, batch) = {
+        let (mode, partial, bands, batch, overlay_enabled, collapsed, result_text) = {
             let host = self.host.read(cx);
             let mode = host.overlay_mode().clone();
             let partial = host.partial().map(str::to_string);
             let bands = host.displayed_bands();
             let batch = host.settings().dictation_mode == DictationMode::Batch;
-            (mode, partial, bands, batch)
+            let overlay_enabled = host.settings().inject == InjectMode::Overlay;
+            let collapsed = host.overlay_collapsed();
+            let result_text = host.overlay_result_text().map(str::to_string);
+            (
+                mode,
+                partial,
+                bands,
+                batch,
+                overlay_enabled,
+                collapsed,
+                result_text,
+            )
         };
+        let root = div()
+            .id("scribe-overlay-root")
+            .size_full()
+            .debug_selector(|| "scribe-overlay".into())
+            .flex()
+            .items_end()
+            .justify_center()
+            .pb(px(OVERLAY_CARD_BOTTOM_INSET))
+            .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
+                let hovered = *hovered;
+                this.host
+                    .update(cx, |host, cx| host.overlay_hover(hovered, cx));
+            }))
+            .on_mouse_move(cx.listener(|this, _event: &MouseMoveEvent, _window, cx| {
+                this.host
+                    .update(cx, |host, cx| host.overlay_pointer_moved(cx));
+            }));
+        if overlay_enabled && mode.is_overlay_actionable() {
+            let card = if collapsed {
+                self.render_mic_button()
+            } else {
+                self.render_result_card(&mode, result_text.as_deref())
+            };
+            return root.child(card);
+        }
         let heading = mode.heading();
         let detail = mode.detail(partial.as_deref());
         let listening = matches!(mode, OverlayMode::Listening);
@@ -391,6 +718,7 @@ impl Render for OverlayView {
             OverlayMode::Listening | OverlayMode::Preparing | OverlayMode::Transcribing => {
                 theme::accent_ink()
             }
+            OverlayMode::OverlayResult => theme::accent_ink(),
             OverlayMode::Error { .. } => palette::DANGER,
             _ => theme::text_muted(),
         };
@@ -533,14 +861,7 @@ impl Render for OverlayView {
         };
 
         let card = card.child(body);
-        div()
-            .size_full()
-            .debug_selector(|| "scribe-overlay".into())
-            .flex()
-            .items_end()
-            .justify_center()
-            .pb(px(OVERLAY_CARD_BOTTOM_INSET))
-            .child(card)
+        root.child(card)
     }
 }
 
@@ -693,6 +1014,7 @@ mod tests {
             (OverlayMode::Transcribing, "Transcribing…", 0),
             (OverlayMode::Done, "Done", DONE_MS),
             (OverlayMode::Copied, "Copied", COPIED_MS),
+            (OverlayMode::OverlayResult, "Copied", 0),
             (OverlayMode::NoSpeech, "No speech", NO_SPEECH_MS),
         ];
         for (mode, heading, _duration) in cases {
@@ -739,6 +1061,52 @@ mod tests {
         assert!(!OverlayMode::Done.is_active());
         assert!(OverlayMode::Listening.is_active());
         assert!(OverlayMode::Done.is_finished());
+        assert!(OverlayMode::OverlayResult.is_finished());
+        assert!(OverlayMode::OverlayResult.is_overlay_actionable());
+        assert_eq!(OverlayMode::OverlayResult.finished_duration(), None);
+        assert_eq!(
+            OverlayMode::OverlayResult.detail(None),
+            "Transcript copied to the clipboard"
+        );
+    }
+
+    #[test]
+    fn overlay_layout_standard_result_and_microphone_bounds() {
+        let standard = overlay_layout(&OverlayMode::Listening, true, false);
+        assert_eq!(standard, OverlayLayout::STANDARD);
+        assert!(!standard.interactive);
+        assert_eq!(standard.window_size(), size(px(520.), px(124.)));
+        assert_eq!(
+            standard.card_bounds(),
+            gpui::Bounds {
+                origin: point(px(20.), px(16.)),
+                size: size(px(480.), px(92.)),
+            }
+        );
+
+        let result = overlay_layout(&OverlayMode::OverlayResult, true, false);
+        assert_eq!(result, OverlayLayout::RESULT);
+        assert!(result.interactive);
+        assert_eq!(result.window_size(), size(px(520.), px(196.)));
+        assert_eq!(result.card_bounds().size, size(px(480.), px(164.)));
+
+        let mic = overlay_layout(&OverlayMode::OverlayResult, true, true);
+        assert_eq!(mic, OverlayLayout::MIC);
+        assert!(mic.interactive);
+        assert_eq!(mic.window_size(), size(px(104.), px(88.)));
+        assert_eq!(
+            mic.card_bounds(),
+            gpui::Bounds {
+                origin: point(px(20.), px(16.)),
+                size: size(px(64.), px(56.)),
+            }
+        );
+
+        // Overlay flags do not make another injection mode interactive.
+        let normal = overlay_layout(&OverlayMode::OverlayResult, false, false);
+        assert_eq!(normal, OverlayLayout::STANDARD);
+        assert!(!normal.interactive);
+        assert!(!OverlayMode::Listening.is_overlay_actionable());
     }
 
     #[test]

@@ -86,13 +86,14 @@ reported. Writes are private and atomic.
 | `multilang_mode` | `false` | boolean | Follow speakers who switch language mid-sentence, each language in its own script. Scribe v3 Live only; omitted on the fallback model. No effect in batch mode or on the local engine. |
 | `keepalive_interval_ms` | `0` | `0` (off) or `500`–`10000` | Ask the server for a keepalive partial on an otherwise quiet connection; useful behind proxies that close idle sockets. Scribe v3 Live only. No effect in batch mode or on the local engine. |
 | `reconnect_context` | `true` | boolean | Scribe Realtime only: when the realtime socket drops mid-take, reconnect and send the last 50 characters already shown as `previous_text` so the sentence continues. Audio captured while the socket is down is replayed (up to two seconds). `false` reconnects without context. A take allows two reconnects before failing and keeping its WAV. Live mode only; the local engine has no network session to reconnect. |
-| `inject` | `"auto"` | `"auto"`, `"live"`, `"deferred"` | How text reaches the focused app. See [Injection modes and focus safety](#injection-modes-and-focus-safety). In batch mode every value takes the deferred end-of-take path. |
+| `inject` | `"auto"` | `"auto"`, `"live"`, `"deferred"`, `"clipboard"`, `"overlay"` | How text reaches the focused app. `clipboard` never types or pastes: it records the take and copies the finished transcript once at stop (recommended on Windows to avoid synthetic input). `overlay` copies the same way and shows the transcript on an interactive overlay with Copy and New dictation actions; after `overlay_collapse_secs` it collapses to a microphone button, hover expands it, and clicking the microphone or New dictation starts a new take. See [Injection modes and focus safety](#injection-modes-and-focus-safety). In batch mode `auto`/`live`/`deferred` take the deferred end-of-take path; `clipboard`/`overlay` stay copy-only. |
 | `live_preedit` | `true` | boolean | Show the volatile partial transcript as underlined fcitx5 preedit while speaking. `false` still commits final segments live but shows no preedit. Ignored in batch mode. |
-| `hold_live` | `true` | boolean | Allow live typing for the push-to-talk `start`/`stop` pair. `false` makes that pair record and insert the text at stop; `toggle` remains live-capable. With `inject = "live"` and `hold_live = false`, live is disabled for the push-to-talk pair (`live_disabled`) and the transcript is copied. Ignored in batch mode. |
+| `hold_live` | `true` | boolean | Allow live typing for the push-to-talk `start`/`stop` pair. `false` makes that pair record and insert the text at stop; `toggle` remains live-capable. With `inject = "live"` and `hold_live = false`, live is disabled for the push-to-talk pair (`live_disabled`) and the transcript is copied. Ignored in batch mode and in `clipboard`/`overlay` modes. |
 | `commit_timeout_ms` | `500` | `100`–`5000` | How long one fcitx5 addon D-Bus call may take before it is reported as `commit_failed`. Values outside the range are clamped on load with a warning and refused when edited. |
 | `clipboard` | `"keep"` | `"keep"`, `"restore"` | Clipboard policy for the paste path. In v0.1 the approved T06 route is clipboard-only, so the transcript is left on the clipboard and `restore` is inert (no paste or restore is attempted); see [Injection modes and focus safety](#injection-modes-and-focus-safety). |
 | `paste_settle_ms` | `250` | non-negative integer | Delay around a paste in the old paste path. Reserved: under the v0.1 clipboard-only route no synthetic paste is sent, so this value is not used. |
-| `show_popup` | `true` | boolean | Show the overlay for preparing, listening, transcribing, done, copied, no-speech and error states. `false` prevents overlay creation for all states; the tray and main window still carry state. This is the old `osd` setting renamed. |
+| `show_popup` | `true` | boolean | Show the overlay for preparing, listening, transcribing, done, copied, no-speech and error states, and the interactive result/microphone in `overlay` mode. `false` prevents overlay creation for all states; `overlay` still auto-copies the transcript, but the tray and main window carry state instead of the interactive overlay. This is the old `osd` setting renamed. |
+| `overlay_collapse_secs` | `8` | `2`–`120` seconds | Seconds a finished `inject = "overlay"` card stays expanded before it collapses to the microphone button. Hovering expands it again; clicking the microphone or New dictation starts a new take. Out-of-range values are clamped on load with a warning and refused when edited. |
 | `tones` | `true` | boolean | Play the generated start/stop/error tone cues. A missing `pw-play` is non-fatal. |
 | `pause_media` | `true` | boolean | Pause playing MPRIS media while a dictation runs and give it back afterwards; players that cannot pause are muted. `false` disables pausing, but a leftover crash ticket is still recovered on start. |
 | `max_session_secs` | `600` | positive integer seconds | Stop recording at this limit even if the hold key was not released. The take is still transcribed. `0` is replaced by the default on load and refused when edited. |
@@ -115,7 +116,7 @@ and `pause_media` — plus `live_preedit`, `hold_live`, `commit_timeout_ms`,
 `history_retention_days`, `history_retention_entries`, `start_at_login`,
 `close_to_tray`, `reduce_motion`, `shortcut`, `engine`, `fallback_to_local`,
 `dictation_mode`, `batch_no_verbatim`, `batch_numbers_format`,
-`batch_tag_audio_events` and `whisper_language`: 34 keys in total (`FIELDS`). `keep_audio`,
+`batch_tag_audio_events`, `whisper_language` and `overlay_collapse_secs`: 35 keys in total (`FIELDS`). `keep_audio`,
 `key_file` and the old `osd` name are not settings here.
 
 ## Recognizer options
@@ -178,7 +179,9 @@ selected engine.
   Whisper runs the whole-WAV final-beam path. The finished transcript is
   delivered once at stop through the target-guarded deferred path:
   `inject = "auto"`, `"live"` and `"deferred"` all behave as deferred, and
-  `inject = "live"` never live-types. Media pause, tones, `max_session_secs`,
+  `inject = "live"` never live-types; `inject = "clipboard"` and `"overlay"`
+  copy the finished transcript once at stop without typing (overlay also shows
+  the interactive result card). Media pause, tones, `max_session_secs`,
   history and spool semantics are unchanged: a successful or empty take
   deletes its WAV and a failed take keeps it for `retry-last`. History and
   status record the model as `scribe_v3` for cloud batch (the configured
@@ -301,12 +304,35 @@ clipboard fallback. The engine choice does not change injection.
 | `auto` (default) | Live preedit and committed segments through the token. | Record; at stop insert once through the token if the same target still has a fresh token, otherwise copy the text (clipboard-only). |
 | `live` | Live only. | Never paste. On missing context or addon/focus failure, copy the transcript (or the uncommitted remainder) once and report the state. |
 | `deferred` | Record the whole text and insert it once at stop through the token if it is still current; otherwise copy. | Same token-checked insertion or clipboard-only copy. |
+| `clipboard` | Never touch the addon or a focus token: record the take, keep live partials overlay-only, and copy the finished transcript once at stop. | Same; works even with no focused window or Warp Scribe focused. |
+| `overlay` | Never touch the addon or a focus token: record the take, keep live partials overlay-only, auto-copy the finished transcript once at stop, and show it on the interactive overlay with Copy and New dictation actions. | Same; works even with no focused window or Warp Scribe focused. |
 
 In `dictation_mode = "batch"` there is no live transcript: every `inject`
-value (`auto`, `live` or `deferred`) takes the deferred end-of-take path, the
+value except `clipboard`/`overlay` (`auto`, `live` or `deferred`) takes the deferred end-of-take path, the
 finished transcript is inserted once at stop when the target token is still
-current (otherwise copied once, clipboard-only), and `live_preedit` and
-`hold_live` have no effect.
+current (otherwise copied once, clipboard-only), `clipboard`/`overlay` copy once at
+stop without inserting (`overlay` also shows the result card), and `live_preedit` and `hold_live` have no effect.
+
+`inject = "clipboard"` is the explicit clipboard-only mode: it never calls
+`SendInput` or a synthetic key chord on Windows and never touches the fcitx5
+addon on Linux. The take is recorded normally (overlay, tones, media pause,
+history and spool semantics apply), commits accumulate in memory, and
+`stop` writes the joined transcript to the clipboard once with `last_outcome =
+"copied"`. History re-paste and `retry-last` also copy instead of inserting.
+T06 controlled-paste remains disabled.
+
+`inject = "overlay"` is the interactive copy-only mode: it has the same
+no-typing, auto-copy and batch behaviour as `clipboard`, then keeps the result
+on the overlay. The result card shows the transcript, a **Copy** button (copy
+the transcript again) and a **New dictation** button. After
+`overlay_collapse_secs` it collapses to a microphone button; hovering expands
+the card again and clicking the microphone (or New dictation) starts a new
+take. The overlay surface stays pointer-interactive only for that
+result/microphone state and still never requests keyboard focus; the normal
+preparing/listening/transcribing overlay stays click-through. If
+`show_popup = false`, the copy still happens but no interactive overlay is
+shown. Overlay mode is the recommended choice when the subject prefers
+reviewing/copying on the overlay instead of direct typing.
 
 Live insertion uses the focus token from the addon (`GetFocusToken`,
 `SetPreeditFor`, `CommitStringFor`): the token is captured at take start and
@@ -388,7 +414,11 @@ and `paste_settle_ms` are marked guarded-paste-only/currently inert because no
 synthetic paste or restore is attempted in v0.1.
 In batch mode it hides `live_preedit` and `hold_live` and explains that the
 transcript is inserted once at stop (every `inject` value takes the deferred
-path).
+path). With `inject = "clipboard"` or `"overlay"` it also hides
+`live_preedit` and `hold_live` and explains that the finished transcript is
+copied to the clipboard once at stop without typing; `overlay` additionally
+shows the collapse-timeout field and the Copy/New dictation/microphone
+behaviour.
 
 Editing `settings.json` by hand while the app is running is not watched:
 restart Warp Scribe (or change it through the app) to load the file. Malformed

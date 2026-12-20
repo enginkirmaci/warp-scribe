@@ -60,6 +60,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::BOOL;
 
 use crate::overlay::{OVERLAY_BOTTOM_MARGIN, OVERLAY_HEIGHT, OVERLAY_WIDTH};
+#[cfg(test)]
+use crate::overlay::{OVERLAY_MIC_HEIGHT, OVERLAY_MIC_WIDTH, OVERLAY_RESULT_HEIGHT};
 
 /// The overlay footprint and position in physical virtual-screen pixels, ready
 /// for `SetWindowPos`.
@@ -239,8 +241,15 @@ fn logical_to_physical(rect: LogicalRect, dpi: u32) -> OverlayPlacement {
 /// overlay stays anchored to where the work area begins and the surplus
 /// extends right/down).
 pub fn place_bottom_centre(work_area: LogicalRect) -> LogicalRect {
-    let width = f64::from(OVERLAY_WIDTH);
-    let height = f64::from(OVERLAY_HEIGHT);
+    place_bottom_centre_for(work_area, OVERLAY_WIDTH, OVERLAY_HEIGHT)
+}
+
+/// [`place_bottom_centre`] for an explicit logical footprint. The interactive
+/// overlay result and collapsed microphone use different footprints while
+/// keeping the same bottom margin and horizontal centring.
+pub fn place_bottom_centre_for(work_area: LogicalRect, width: f32, height: f32) -> LogicalRect {
+    let width = f64::from(width);
+    let height = f64::from(height);
     let margin = f64::from(OVERLAY_BOTTOM_MARGIN);
     let centred_x = work_area.x + (work_area.width - width) / 2.0;
     let bottom_y = work_area.y + work_area.height - height - margin;
@@ -257,8 +266,18 @@ pub fn place_bottom_centre(work_area: LogicalRect) -> LogicalRect {
 /// pixels, the card is placed bottom-centre with its bottom margin and
 /// clamped, then the result is scaled back to physical pixels for Win32.
 pub fn overlay_placement(work_area: PixelRect, dpi: u32) -> OverlayPlacement {
+    overlay_placement_for(work_area, dpi, OVERLAY_WIDTH, OVERLAY_HEIGHT)
+}
+
+/// [`overlay_placement`] for an explicit logical footprint.
+pub fn overlay_placement_for(
+    work_area: PixelRect,
+    dpi: u32,
+    width: f32,
+    height: f32,
+) -> OverlayPlacement {
     let dpi = effective_dpi(dpi);
-    let logical = place_bottom_centre(physical_to_logical(work_area, dpi));
+    let logical = place_bottom_centre_for(physical_to_logical(work_area, dpi), width, height);
     logical_to_physical(logical, dpi)
 }
 
@@ -396,10 +415,13 @@ fn enumerate_monitors() -> Vec<MonitorGeometry> {
     monitors
 }
 
-/// The extended styles the native overlay contract requires.
-const fn required_overlay_styles() -> u32 {
+/// The extended styles the native overlay contract requires. Interactive
+/// overlay mode deliberately clears `WS_EX_TRANSPARENT` so pointer events
+/// reach the result card / microphone; it stays non-activating, tool-window,
+/// topmost, layered and on the DirectComposition path.
+const fn required_overlay_styles(interactive: bool) -> u32 {
     WS_EX_LAYERED.0
-        | WS_EX_TRANSPARENT.0
+        | if interactive { 0 } else { WS_EX_TRANSPARENT.0 }
         | WS_EX_NOACTIVATE.0
         | WS_EX_TOOLWINDOW.0
         | WS_EX_TOPMOST.0
@@ -410,7 +432,12 @@ const fn required_overlay_styles() -> u32 {
 /// DirectComposition), drop the taskbar/Alt+Tab opt-in, and add the layered
 /// click-through, no-activate, tool-window and topmost bits.
 pub fn overlay_ex_style(current: u32) -> u32 {
-    (current & !WS_EX_APPWINDOW.0) | required_overlay_styles()
+    overlay_ex_style_for(current, false)
+}
+
+/// [`overlay_ex_style`] for an interactive or click-through overlay.
+pub fn overlay_ex_style_for(current: u32, interactive: bool) -> u32 {
+    (current & !WS_EX_APPWINDOW.0 & !WS_EX_TRANSPARENT.0) | required_overlay_styles(interactive)
 }
 
 /// Check the styles read back from the native window after applying them.
@@ -418,12 +445,16 @@ pub fn overlay_ex_style(current: u32) -> u32 {
 /// empty vector means the window is topmost, non-activating, out of the
 /// taskbar/Alt+Tab, click-through and still on the per-pixel composition path.
 pub fn overlay_ex_style_problems(style: u32) -> Vec<&'static str> {
+    overlay_ex_style_problems_for(style, false)
+}
+
+/// [`overlay_ex_style_problems`] for an interactive or click-through overlay.
+pub fn overlay_ex_style_problems_for(style: u32, interactive: bool) -> Vec<&'static str> {
     let mut problems = Vec::new();
     for (bit, name) in [
         (WS_EX_NOACTIVATE.0, "WS_EX_NOACTIVATE"),
         (WS_EX_TOOLWINDOW.0, "WS_EX_TOOLWINDOW"),
         (WS_EX_TOPMOST.0, "WS_EX_TOPMOST"),
-        (WS_EX_TRANSPARENT.0, "WS_EX_TRANSPARENT"),
         (WS_EX_LAYERED.0, "WS_EX_LAYERED"),
         (
             WS_EX_NOREDIRECTIONBITMAP.0,
@@ -433,6 +464,13 @@ pub fn overlay_ex_style_problems(style: u32) -> Vec<&'static str> {
         if style & bit == 0 {
             problems.push(name);
         }
+    }
+    if interactive {
+        if style & WS_EX_TRANSPARENT.0 != 0 {
+            problems.push("WS_EX_TRANSPARENT must be cleared for an interactive overlay");
+        }
+    } else if style & WS_EX_TRANSPARENT.0 == 0 {
+        problems.push("WS_EX_TRANSPARENT");
     }
     if style & WS_EX_APPWINDOW.0 != 0 {
         problems.push("WS_EX_APPWINDOW must be cleared");
@@ -464,8 +502,22 @@ fn win32_hwnd(window: &Window) -> anyhow::Result<HWND> {
 /// have no Win32 handle, and the host skips this adapter when
 /// `App::is_test()` is true.
 pub fn apply_overlay_window(window: &Window) -> anyhow::Result<OverlayApplied> {
+    apply_overlay_window_layout(window, false, OVERLAY_WIDTH, OVERLAY_HEIGHT)
+}
+
+/// Apply the native overlay contract with an explicit pointer interactivity
+/// and logical footprint. Interactive clickable overlays clear
+/// `WS_EX_TRANSPARENT` and are positioned at the bottom-centre for their
+/// current result/microphone size; non-overlay overlays stay click-through at
+/// the standard footprint.
+pub fn apply_overlay_window_layout(
+    window: &Window,
+    interactive: bool,
+    logical_width: f32,
+    logical_height: f32,
+) -> anyhow::Result<OverlayApplied> {
     let hwnd = win32_hwnd(window)?;
-    apply_to_hwnd(hwnd)
+    apply_to_hwnd_layout(hwnd, interactive, logical_width, logical_height)
 }
 
 /// Hide the native overlay window immediately. Called by the host before
@@ -479,10 +531,16 @@ pub fn hide_overlay_window(window: &Window) {
     }
 }
 
-/// Native half of [`apply_overlay_window`]. Hides the window if any step
-/// fails so a half-styled, possibly activatable window is never left mapped.
-fn apply_to_hwnd(hwnd: HWND) -> anyhow::Result<OverlayApplied> {
-    match apply_to_hwnd_inner(hwnd) {
+/// Native half of [`apply_overlay_window_layout`]. Hides the window if any
+/// step fails so a half-styled, possibly activatable window is never left
+/// mapped.
+fn apply_to_hwnd_layout(
+    hwnd: HWND,
+    interactive: bool,
+    logical_width: f32,
+    logical_height: f32,
+) -> anyhow::Result<OverlayApplied> {
+    match apply_to_hwnd_inner(hwnd, interactive, logical_width, logical_height) {
         Ok(applied) => Ok(applied),
         Err(error) => {
             // SAFETY: `hwnd` is the window GPUI created on this UI thread.
@@ -494,7 +552,12 @@ fn apply_to_hwnd(hwnd: HWND) -> anyhow::Result<OverlayApplied> {
     }
 }
 
-fn apply_to_hwnd_inner(hwnd: HWND) -> anyhow::Result<OverlayApplied> {
+fn apply_to_hwnd_inner(
+    hwnd: HWND,
+    interactive: bool,
+    logical_width: f32,
+    logical_height: f32,
+) -> anyhow::Result<OverlayApplied> {
     // SAFETY: `hwnd` is the window GPUI created on this UI thread.
     if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
         bail!("the GPUI overlay HWND is no longer valid");
@@ -505,7 +568,7 @@ fn apply_to_hwnd_inner(hwnd: HWND) -> anyhow::Result<OverlayApplied> {
         bail!("no display monitor is available to position the overlay");
     };
     let dpi = effective_dpi(monitor.dpi);
-    let placement = overlay_placement(monitor.work_area, dpi);
+    let placement = overlay_placement_for(monitor.work_area, dpi, logical_width, logical_height);
     ensure!(
         placement.width > 0 && placement.height > 0,
         "the overlay footprint is empty at {dpi} DPI"
@@ -514,7 +577,7 @@ fn apply_to_hwnd_inner(hwnd: HWND) -> anyhow::Result<OverlayApplied> {
     // SAFETY: `hwnd` is a live window owned by this process. Reading its
     // extended style has no side effects.
     let current_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
-    let desired_style = overlay_ex_style(current_style);
+    let desired_style = overlay_ex_style_for(current_style, interactive);
     if desired_style != current_style {
         // SAFETY: changing GWL_EXSTYLE on our own window does not activate or
         // repaint it; SetWindowPos below flushes the cached frame styles.
@@ -548,7 +611,7 @@ fn apply_to_hwnd_inner(hwnd: HWND) -> anyhow::Result<OverlayApplied> {
     // overlay ready.
     // SAFETY: `hwnd` is still a live window owned by this process.
     let actual_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
-    let problems = overlay_ex_style_problems(actual_style);
+    let problems = overlay_ex_style_problems_for(actual_style, interactive);
     ensure!(
         problems.is_empty(),
         "the overlay window rejected required native styles: {}",
@@ -902,6 +965,61 @@ mod tests {
         assert_eq!(
             overlay_ex_style_problems(complete | WS_EX_APPWINDOW.0),
             vec!["WS_EX_APPWINDOW must be cleared"]
+        );
+    }
+
+    #[test]
+    fn interactive_overlay_clears_click_through_and_keeps_the_other_bits() {
+        let gpui_popup = WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0 | WS_EX_NOREDIRECTIONBITMAP.0;
+        let interactive = overlay_ex_style_for(gpui_popup, true);
+        assert_eq!(
+            interactive & WS_EX_TRANSPARENT.0,
+            0,
+            "interactive overlay mode must receive pointer input"
+        );
+        for required in [
+            WS_EX_NOACTIVATE.0,
+            WS_EX_TOOLWINDOW.0,
+            WS_EX_TOPMOST.0,
+            WS_EX_LAYERED.0,
+            WS_EX_NOREDIRECTIONBITMAP.0,
+        ] {
+            assert_eq!(interactive & required, required, "missing {required:#x}");
+        }
+        assert!(
+            overlay_ex_style_problems_for(interactive, true).is_empty(),
+            "interactive style passes its own validation"
+        );
+        assert_eq!(
+            overlay_ex_style_problems_for(overlay_ex_style(gpui_popup), true),
+            vec!["WS_EX_TRANSPARENT must be cleared for an interactive overlay"]
+        );
+        assert_eq!(
+            overlay_ex_style_problems_for(interactive, false),
+            vec!["WS_EX_TRANSPARENT"],
+            "interactive style is not accepted as click-through"
+        );
+    }
+
+    #[test]
+    fn interactive_result_and_microphone_keep_bottom_centred_placement() {
+        let work = LogicalRect::new(0.0, 0.0, 1920.0, 1040.0);
+        let result = place_bottom_centre_for(work, OVERLAY_WIDTH, OVERLAY_RESULT_HEIGHT);
+        assert_eq!(result.width, 520.0);
+        assert_eq!(result.height, 196.0);
+        assert_eq!(result.x, 700.0);
+        assert_eq!(
+            result.y + result.height + f64::from(OVERLAY_BOTTOM_MARGIN),
+            1040.0
+        );
+
+        let mic = place_bottom_centre_for(work, OVERLAY_MIC_WIDTH, OVERLAY_MIC_HEIGHT);
+        assert_eq!(mic.width, 104.0);
+        assert_eq!(mic.height, 88.0);
+        assert_eq!(mic.x, 908.0);
+        assert_eq!(
+            mic.y + mic.height + f64::from(OVERLAY_BOTTOM_MARGIN),
+            1040.0
         );
     }
 }

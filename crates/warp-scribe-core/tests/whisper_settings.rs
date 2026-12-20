@@ -53,7 +53,8 @@ fn defaults_are_cloud_with_no_local_retry_fallback() {
     assert!(FIELDS.contains(&"batch_no_verbatim"));
     assert!(FIELDS.contains(&"batch_numbers_format"));
     assert!(FIELDS.contains(&"batch_tag_audio_events"));
-    assert_eq!(FIELDS.len(), 34);
+    assert!(FIELDS.contains(&"overlay_collapse_secs"));
+    assert_eq!(FIELDS.len(), 35);
 }
 
 #[test]

@@ -1341,6 +1341,20 @@ fn addon_error_check(error: &AddonError, inject: InjectMode) -> Check {
 
 #[cfg(not(windows))]
 fn inject_fallback_check(settings: &Settings, report: Option<&AddonStatusReport>) -> Check {
+    if settings.inject.is_copy_only() {
+        let (message, hint) = if settings.inject == InjectMode::Overlay {
+            (
+                "inject = overlay: the finished transcript is copied to the clipboard once at stop; no addon, focus token or synthetic input is used",
+                "overlay mode never inserts into an app; the interactive overlay offers Copy and New dictation",
+            )
+        } else {
+            (
+                "inject = clipboard: the finished transcript is copied to the clipboard once at stop; no addon, focus token or synthetic input is used",
+                "clipboard mode never inserts into an app; no fcitx5 addon or focus token is needed",
+            )
+        };
+        return Check::ok(ids::INJECT_FALLBACK, message, hint);
+    }
     let fallback =
         "no-input-context fallback: clipboard-only (owner-approved T06 gate; no synthetic paste)";
     let live_needs_addon = settings.inject == InjectMode::Live

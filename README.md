@@ -604,6 +604,8 @@ both platforms, and the CLI accepts the same strings, e.g.
 | `auto` (default) | Live preedit and commits through the token. | Record; at stop insert once through the token if the same target still has a fresh token, otherwise copy once (clipboard-only). |
 | `live` | Live only. | Never paste; copy the transcript/remainder once and report the state. |
 | `deferred` | Record and insert once at stop through the token if still current, else copy. | Same. |
+| `clipboard` | Never touch the addon: record the take and copy the finished transcript once at stop. | Same; works with no focused window or Warp Scribe focused. |
+| `overlay` | Never touch the addon: record the take, auto-copy the finished transcript and show it on the interactive overlay with Copy and New dictation actions. | Same; works with no focused window or Warp Scribe focused. |
 
 `hold_live = false` makes the Right Alt `start`/`stop` pair deferred in `auto`
 (and `live_disabled` in `live`); `toggle` stays live-capable. `live_preedit`
@@ -617,7 +619,29 @@ approved paste route exists.
 In `dictation_mode = "batch"` there is no live transcript: `auto`, `live` and
 `deferred` all take the deferred end-of-take path, the finished transcript is
 inserted once at stop (or copied once, clipboard-only, when the target is gone
-or has no input context), and `live_preedit`/`hold_live` have no effect.
+or has no input context), `clipboard`/`overlay` copy once at stop without
+inserting, and `live_preedit`/`hold_live` have no effect.
+
+`inject = "clipboard"` is the explicit clipboard-only mode: it never calls
+`SendInput` or sends a synthetic key chord on Windows, and never touches the
+fcitx5 addon on Linux. The take records normally (overlay, tones, media pause,
+history and spool semantics); live partials stay overlay-only, and `stop`
+copies the finished transcript to the clipboard once (`last_outcome =
+"copied"`). History re-paste and `retry-last` also copy instead of inserting.
+This is the recommended Windows mode when corporate policy or AV/EDR should
+not see synthetic input; the keyboard shortcut hook still applies for the
+trigger.
+
+`inject = "overlay"` does the same copy-only capture and adds an interactive
+result card: the finished transcript is auto-copied once, shown on the overlay
+with **Copy** and **New dictation** buttons, and collapses to a microphone
+button after `overlay_collapse_secs` (default 8, range 2–120 s). Hovering
+expands the card again; clicking the microphone or New dictation starts a new
+take. The result/microphone overlay is pointer-interactive but still never
+requests keyboard focus; preparing/listening/transcribing stays click-through.
+History re-paste and `retry-last` also copy instead of inserting. If
+`show_popup = false`, overlay mode still auto-copies but no interactive overlay
+appears.
 
 The fcitx5 addon is `warp_scribe_commit` / `libwarp_scribe_commit.so`, object
 `/warp_scribe`, interface `io.github.enginkirmaci.WarpScribe1`; see
@@ -732,7 +756,7 @@ Two binaries: `warp-scribe` (GUI/core/tray/overlay) and `warp-scribe-cli`
 | `warp-scribe-cli paste-last [--id <entry>]` | App-required target/token-verified re-paste of the newest/selected history entry: one focus-token commit (`Pasted N characters.`) or one clipboard copy fallback (`Copied to clipboard instead: <reason>.`); never both, never the transcript printed, busy take refused. |
 | `warp-scribe-cli media [status] [--json]` / `media resume` | Standalone passive MPRIS ticket view / release; works with the app stopped. |
 | `warp-scribe-cli transcribe --file <wav> [--mode batch\|realtime] [--json] [--events] [--pace realtime\|none]` | Standalone file transcription with the selected engine (default realtime): Scribe cloud (paid network request) or local Whisper Medium (no key, no network); batch mode uses the Scribe batch options from settings; never opens the mic/app. |
-| `warp-scribe-cli settings [--json]` / `settings get` / `settings set <key> <value> ...` | App-required full settings snapshot or validated atomic live edit; includes `engine`, `fallback_to_local`, `dictation_mode`, the Scribe batch keys, `language`/`whisper_language` and `shortcut` (34 editable keys); `keyterms`/`secondary_languages` are comma-separated; mid-take only `keyterms`. Implemented in T34. |
+| `warp-scribe-cli settings [--json]` / `settings get` / `settings set <key> <value> ...` | App-required full settings snapshot or validated atomic live edit; includes `engine`, `fallback_to_local`, `dictation_mode`, the Scribe batch keys, `language`/`whisper_language`, `overlay_collapse_secs` and `shortcut` (35 editable keys); `keyterms`/`secondary_languages` are comma-separated; mid-take only `keyterms`. Implemented in T34. |
 | `warp-scribe-cli retry-last` | App-required one-shot retry of the newest failed WAV; follows the app's engine and retry-fallback logic; prints the safe controller summary, never the transcript; implemented in T34. |
 | `warp-scribe-cli --version` / `--help` | Support line before any state / usage. |
 
@@ -754,7 +778,8 @@ Highlights: `engine` (`elevenlabs`/`whisper`), `fallback_to_local` (retry-only,
 off by default), `dictation_mode` (`live` default/`batch`), the Scribe batch
 options (`batch_no_verbatim` default true, `batch_numbers_format` default
 `digits`, `batch_tag_audio_events` default false), `inject`
-(`auto`/`live`/`deferred`), `language` (ElevenLabs; `auto` or a code),
+(`auto`/`live`/`deferred`/`clipboard`/`overlay`), `overlay_collapse_secs`
+(default 8, range 2–120), `language` (ElevenLabs; `auto` or a code),
 `whisper_language` (Whisper; `auto` or a code), `commit`
 (`turn_prediction`/`vad`/`manual`), `clipboard`, `show_popup`
 (old `osd`), `tones`, `pause_media`, `history` and retention,
@@ -782,8 +807,10 @@ The Settings UI (T30–T31) is implemented with six sections: **General**
   options do not apply; inline validation and the provider fallback note),
   **Injection** (injection mode, live preedit and hold live in live mode,
   commit timeout, clipboard policy and paste settle with explicit T06 Option A
-  inert labels/notes; batch mode hides live preedit/hold live and explains
-  that the transcript is inserted once at stop), **History** (history enable,
+  inert labels/notes; batch or clipboard/overlay mode hides live preedit/hold
+  live, clipboard mode explains the copy-only path, and overlay mode adds the
+  collapse timeout plus Copy/New dictation/microphone behaviour),
+  **History** (history enable,
   retention days/entries, Open
 History and the Clear-history link to the History page's exact-count
   confirmation), **Feedback** (tones, pause media, held media players

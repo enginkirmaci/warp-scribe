@@ -50,6 +50,11 @@ pub const MAX_RETENTION_DAYS: u64 = 3_650;
 pub const MAX_RETENTION_ENTRIES: usize = 100_000;
 /// The default `max_session_secs`; 0 is not a positive limit.
 pub const DEFAULT_MAX_SESSION_SECS: u64 = 600;
+/// Default seconds after a finished overlay-mode take before the overlay
+/// collapses to its microphone-only button.
+pub const DEFAULT_OVERLAY_COLLAPSE_SECS: u64 = 8;
+pub const MIN_OVERLAY_COLLAPSE_SECS: u64 = 2;
+pub const MAX_OVERLAY_COLLAPSE_SECS: u64 = 120;
 /// `keepalive_interval_ms`: 0 disables it, otherwise 500-10000 ms.
 pub const MIN_KEEPALIVE_MS: u64 = 500;
 pub const MAX_KEEPALIVE_MS: u64 = 10_000;
@@ -67,6 +72,13 @@ pub enum InjectMode {
     Auto,
     Live,
     Deferred,
+    /// Never type or paste: keep the whole transcript and copy it to the
+    /// clipboard once at stop (used on Windows to avoid synthetic input).
+    Clipboard,
+    /// Copy the finished transcript and show it on the interactive overlay
+    /// with Copy and New dictation actions; the overlay can collapse to a
+    /// microphone button after a timeout.
+    Overlay,
 }
 
 impl InjectMode {
@@ -75,7 +87,17 @@ impl InjectMode {
             Self::Auto => "auto",
             Self::Live => "live",
             Self::Deferred => "deferred",
+            Self::Clipboard => "clipboard",
+            Self::Overlay => "overlay",
         }
+    }
+}
+
+impl InjectMode {
+    /// Both explicit copy-only modes never touch the addon, focus tokens or
+    /// Windows `SendInput`; the overlay mode adds the interactive surface.
+    pub const fn is_copy_only(self) -> bool {
+        matches!(self, Self::Clipboard | Self::Overlay)
     }
 }
 
@@ -256,6 +278,9 @@ pub struct Settings {
     pub paste_settle_ms: u64,
     /// The old `osd` setting, renamed: show the live overlay/popup.
     pub show_popup: bool,
+    /// Seconds a finished overlay-mode card stays expanded before it collapses
+    /// to the microphone button (default 8).
+    pub overlay_collapse_secs: u64,
     pub tones: bool,
     pub pause_media: bool,
     pub max_session_secs: u64,
@@ -301,6 +326,7 @@ impl Default for Settings {
             clipboard: ClipboardMode::Keep,
             paste_settle_ms: 250,
             show_popup: true,
+            overlay_collapse_secs: DEFAULT_OVERLAY_COLLAPSE_SECS,
             tones: true,
             pause_media: true,
             max_session_secs: DEFAULT_MAX_SESSION_SECS,
@@ -338,7 +364,7 @@ pub const PANEL_FIELDS: [&str; 14] = [
 /// Every app setting and switch, accepted by
 /// [`apply_changes`]. `keep_audio`, `key_file` and the old `osd` name are not
 /// settings in Warp Scribe.
-pub const FIELDS: [&str; 34] = [
+pub const FIELDS: [&str; 35] = [
     "engine",
     "fallback_to_local",
     "dictation_mode",
@@ -363,6 +389,7 @@ pub const FIELDS: [&str; 34] = [
     "clipboard",
     "paste_settle_ms",
     "show_popup",
+    "overlay_collapse_secs",
     "tones",
     "pause_media",
     "max_session_secs",
@@ -622,6 +649,20 @@ impl Settings {
                 "{label}: max_session_secs must be positive; using {DEFAULT_MAX_SESSION_SECS}"
             ));
             self.max_session_secs = DEFAULT_MAX_SESSION_SECS;
+        }
+
+        if self.overlay_collapse_secs < MIN_OVERLAY_COLLAPSE_SECS {
+            warnings.push(format!(
+                "{label}: overlay_collapse_secs {} is below {MIN_OVERLAY_COLLAPSE_SECS} s; using {MIN_OVERLAY_COLLAPSE_SECS}",
+                self.overlay_collapse_secs
+            ));
+            self.overlay_collapse_secs = MIN_OVERLAY_COLLAPSE_SECS;
+        } else if self.overlay_collapse_secs > MAX_OVERLAY_COLLAPSE_SECS {
+            warnings.push(format!(
+                "{label}: overlay_collapse_secs {} is above {MAX_OVERLAY_COLLAPSE_SECS} s; using {MAX_OVERLAY_COLLAPSE_SECS}",
+                self.overlay_collapse_secs
+            ));
+            self.overlay_collapse_secs = MAX_OVERLAY_COLLAPSE_SECS;
         }
 
         if let Some(stored) = self.window_box {
@@ -967,14 +1008,27 @@ pub fn validate_max_session_secs(value: u64) -> Result<u64, String> {
     }
 }
 
-/// Parse an injection mode name (`auto`, `live` or `deferred`).
+pub fn validate_overlay_collapse_secs(value: u64) -> Result<u64, String> {
+    if (MIN_OVERLAY_COLLAPSE_SECS..=MAX_OVERLAY_COLLAPSE_SECS).contains(&value) {
+        Ok(value)
+    } else {
+        Err(format!(
+            "overlay_collapse_secs must be between {MIN_OVERLAY_COLLAPSE_SECS} and {MAX_OVERLAY_COLLAPSE_SECS} seconds"
+        ))
+    }
+}
+
+/// Parse an injection mode name (`auto`, `live`, `deferred`, `clipboard` or
+/// `overlay`).
 pub fn parse_inject_mode(raw: &str) -> Result<InjectMode, String> {
     match raw.trim() {
         "auto" => Ok(InjectMode::Auto),
         "live" => Ok(InjectMode::Live),
         "deferred" => Ok(InjectMode::Deferred),
+        "clipboard" => Ok(InjectMode::Clipboard),
+        "overlay" => Ok(InjectMode::Overlay),
         other => Err(format!(
-            "inject must be auto, live or deferred, not `{other}`"
+            "inject must be auto, live, deferred, clipboard or overlay, not `{other}`"
         )),
     }
 }
@@ -1081,6 +1135,11 @@ fn apply_change(settings: &mut Settings, key: &str, raw: &str) -> Result<(), Set
         }
         "paste_settle_ms" => {
             settings.paste_settle_ms = parse_u64(key, raw)?;
+        }
+        "overlay_collapse_secs" => {
+            let value = parse_u64(key, raw)?;
+            settings.overlay_collapse_secs =
+                validate_overlay_collapse_secs(value).map_err(invalid)?;
         }
         "max_session_secs" => {
             let value = parse_u64(key, raw)?;

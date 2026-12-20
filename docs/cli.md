@@ -104,7 +104,7 @@ Unknown commands/flags exit 2.
 | `media resume` | `[--json]` (ignored) | no | Give held players back and retire the ticket; works with the app stopped. |
 | `transcribe --file <wav>` | `[--mode batch\|realtime] [--json] [--events] [--pace realtime\|none]` | no | Transcribe a 16 kHz mono 16-bit WAV with the selected engine (default realtime): Scribe cloud or local Whisper Medium. |
 | `settings` / `settings get` | `[--json]` | yes | Read the full settings snapshot through the running app (path + values + key presence; never the key). |
-| `settings set <key> <value> ...` | `[--json]` | yes | Validate, write atomically and apply settings live through the running app (34 keys, including `engine`, `fallback_to_local`, `dictation_mode`, the batch keys, `language`/`whisper_language` and `shortcut`). |
+| `settings set <key> <value> ...` | `[--json]` | yes | Validate, write atomically and apply settings live through the running app (35 keys, including `engine`, `fallback_to_local`, `dictation_mode`, the batch keys, `language`/`whisper_language`, `overlay_collapse_secs` and `shortcut`). |
 | `retry-last` | none | yes | Ask the running app to transcribe and deliver the newest failed recording once, using the app's engine and retry-fallback logic. |
 
 `start`, `stop`, `toggle` and `quit` accept no arguments (an extra argument is
@@ -226,7 +226,7 @@ The stable check ids emitted by the current code are:
 | `addon_loader` | Discovered systemd user drop-in current; warn if missing/stale or route unavailable with manual fallback. |
 | `addon_loaded` | Warp Scribe addon installed and loaded; warn/fail depending on `inject = live` and exact installed/restart-needed state. |
 | `addon_probe` | Token probe: loaded addon answers and a focused input context has a fresh token (empty token is a warn; addon/fcitx errors are reported with the `live` severity). |
-| `inject_fallback` | Names the T06 clipboard-only fallback and warns when `inject = live` lacks fcitx5/addon. |
+| `inject_fallback` | Names the T06 clipboard-only fallback, reports `inject = clipboard`/`"overlay"` explicitly, and warns when `inject = live` lacks fcitx5/addon. |
 | `app` | Running app door answers status; missing app is a fail (doctor never launches it). |
 | `media_ticket` | `media-pause.json` readability/version/held players; warns for stale/corrupt ticket or players held while app is not running. |
 | `recovery` | Newest failed take available for retry (ok; names size/path), or spool read error (warn). |
@@ -422,17 +422,17 @@ App-required (the running app must own the door; never launches it). `settings`
 and `settings get` show the full snapshot; `settings set` sends validated
 key/value changes through the door. Missing app prints `Warp Scribe is not
 running` (exit 1); invalid subcommand/odd or empty key/value pairs/extra
-arguments exit 2. `settings --help` lists the 34 keys, including the four
+arguments exit 2. `settings --help` lists the 35 keys, including the four
 dictation-mode/batch keys and `shortcut`.
 
 - Snapshot JSON (`--json`) is one compact object with the flattened schema
-  fields (the 34 editable keys plus `window_box`) plus `path` and
+  fields (the 35 editable keys plus `window_box`) plus `path` and
   `key_present`; the key value is never present. Human output lists
   `config: <path>`, `engine`, `fallback_to_local`, `dictation_mode`, the three
   batch keys and `shortcut` in addition to every other field (lists as
   comma-separated or `none`, `window_box` as `x=… y=… w=… h=…` or `none`), and
   `key: present|missing`. `--json` may appear anywhere in the arguments.
-- `settings set <key> <value> [<key> <value> ...]`: keys are the 34 editable
+- `settings set <key> <value> [<key> <value> ...]`: keys are the 35 editable
   fields listed in [Configuration](configuration.md#keys) (`engine`,
   `fallback_to_local`, `dictation_mode`, `batch_no_verbatim`,
   `batch_numbers_format`, `batch_tag_audio_events`, `model`, `language`,
@@ -440,6 +440,7 @@ dictation-mode/batch keys and `shortcut`.
   `filter_background_audio`, `multilang_mode`, `secondary_languages`,
   `keepalive_interval_ms`, `reconnect_context`, `inject`, `live_preedit`,
   `hold_live`, `commit_timeout_ms`, `clipboard`, `paste_settle_ms`,
+  `overlay_collapse_secs`,
   `show_popup`, `tones`, `pause_media`, `max_session_secs`, `history`,
   `history_retention_days`, `history_retention_entries`, `start_at_login`,
   `close_to_tray`, `reduce_motion`, `shortcut`). `keyterms`/`secondary_languages`

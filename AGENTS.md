@@ -78,7 +78,9 @@ the provenance rules that are easy to break.
   `batch_tag_audio_events` (default `false`). `language` is the ElevenLabs
   language and `whisper_language` is the separate local Whisper language
   (both default `auto`; switching engines never rewrites the other value).
-  `FIELDS` is 34 editable keys and
+  `overlay_collapse_secs` defaults to `8` (range 2–120 s; `inject = "overlay"`
+  collapses its result card to the microphone after this many seconds).
+  `FIELDS` is 35 editable keys and
   `Settings::display_model()` returns `whisper-medium` for the local engine
   and `scribe_v3` for cloud batch (the configured live `model` otherwise).
 
@@ -100,8 +102,9 @@ the provenance rules that are easy to break.
   model refusal) with `language`, `keyterms` and the three batch options, or
   the local whole-WAV final-beam path. There is no live partial/preedit/live
   insertion; injection takes the deferred end-of-take path for every saved
-  `inject` value (`inject = live` never live-types), and the finished
-  transcript is inserted once at stop through the target-guarded path.
+  `inject` value except `clipboard`/`overlay` (which stay copy-only;
+  `inject = live` never live-types), and the finished transcript is inserted
+  once at stop through the target-guarded path.
   Successful/empty batch takes delete their WAV; failed batch takes keep it
   for `retry-last`; media pause, tones, `max_session_secs`, history and spool
   semantics are unchanged. History and status record `scribe_v3` for cloud
@@ -194,7 +197,11 @@ the provenance rules that are easy to break.
   language (`whisper_language`),
   keyterms and `max_session_secs` with a note that the Scribe-only batch
   options do not apply. The Injection pane hides `live_preedit`/`hold_live` in
-  batch mode and explains that insertion happens once at stop. Onboarding
+  batch mode and in `inject = "clipboard"`/`"overlay"` mode, and explains that
+  insertion happens once at stop (clipboard mode copies once at stop and never
+  types; overlay mode adds the collapse-timeout field and the interactive
+  Copy/New dictation/microphone behaviour).
+  Onboarding
   offers Cloud (ElevenLabs) / Local (Whisper Medium) with conditional cards.
   Local Finish requires model ready + addon (loaded or restart-needed) +
   snippet on Linux, or model ready + platform readiness on Windows; cloud
@@ -226,6 +233,37 @@ the provenance rules that are easy to break.
   `paste_settle_ms` are inert under this route; do not claim paste or restore
   in docs. Warp Scribe's own windows (`warp-scribe*` app-id) are never injection
   targets.
+- **Explicit clipboard-only injection mode (Windows
+  `inject = "clipboard"`).** The router records the take, keeps live partials
+  overlay-only, and copies the finished transcript once at stop
+  (`last_outcome = "copied"`). It never touches the fcitx5 addon/focus token
+  and never calls Windows `SendInput`, so it works even with no focused target
+  or Warp Scribe focused; this is the mode for Windows machines where AV/EDR
+  should not see synthetic input. It stays clipboard-only in batch mode (only
+  `auto`/`live`/`deferred` map to the deferred end-of-take path there), and
+  history re-paste/`retry-last` copy instead of inserting. The keyboard
+  shortcut trigger hook still runs.
+- **Interactive overlay mode (`inject = "overlay"`).** It has the same
+  copy-only core route as `clipboard` (auto-copy once at stop, no addon/focus
+  token/`SendInput`, copy-only history re-paste/`retry-last`, preserved in
+  batch mode) and uses the finished snapshot's `last_transcript`. The host
+  keeps the result on the overlay (`OverlayMode::OverlayResult`): a 480×164
+  interactive card (same 520 wide window) with the transcript, Copy (re-copy
+  through GPUI's clipboard) and New dictation, and a collapsed 64×56
+  microphone button (104×88 window). After `overlay_collapse_secs` without
+  hover it collapses; hover expands again; clicking the collapsed microphone
+  or New dictation sends `CoreCommand::Toggle` once (a pending guard prevents
+  a double click from starting then stopping the new take). Error/no-speech
+  states in overlay mode also stay interactive/collapsible (Copy disabled).
+  Only these finished states are pointer-interactive: preparing/listening/
+  transcribing keep the click-through 520×124 surface. The host resizes the
+  layer-shell surface / Windows tool window, sets the Linux input region to
+  the card only, and on Windows clears `WS_EX_TRANSPARENT` while keeping
+  `WS_EX_NOACTIVATE`/tool window/topmost/layered/DirectComposition; the
+  overlay still never requests keyboard focus. Leaving overlay mode dismisses
+  the persistent result; `show_popup = false` still auto-copies but hides the
+  interactive surface, and `overlay_collapse_secs` changes reset the
+  deadline.
 - Addon installation is user-local: payload in
   `$XDG_DATA_HOME/warp-scribe/fcitx5`, `.conf` in
   `$XDG_DATA_HOME/fcitx5/addon`, and a user systemd drop-in for the **discovered**
@@ -426,7 +464,8 @@ the provenance rules that are easy to break.
   yet finalising picks it up, and a take already finalising keeps its snapshot
   with a door note saying so), and every other key is refused without
   touching the running config or file. The CLI `settings` text output prints
-  `dictation_mode`, the three batch keys, `whisper_language` and `shortcut`; its help lists the 34
+  `dictation_mode`, the three batch keys, `whisper_language`,
+  `overlay_collapse_secs` and `shortcut`; its help lists the 35
   keys. The key is `ELEVENLABS_API_KEY` then
   `~/.warp/scribe/api-key` (`0600`, `Debug` redacted). Never log or print a
   key/transcript; `status` intentionally exposes `last_transcript`, and logs

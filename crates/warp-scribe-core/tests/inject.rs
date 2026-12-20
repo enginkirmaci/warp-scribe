@@ -1314,6 +1314,127 @@ fn batch_mode_forces_the_deferred_end_of_take_injection_path() {
         warp_scribe_core::settings::InjectMode::Deferred,
         "batch has no live transcript, so even inject=live inserts once at stop"
     );
+    let clipboard = warp_scribe_core::settings::Settings {
+        dictation_mode: warp_scribe_core::settings::DictationMode::Batch,
+        inject: warp_scribe_core::settings::InjectMode::Clipboard,
+        ..warp_scribe_core::settings::Settings::default()
+    };
+    assert_eq!(
+        InjectSettings::from(&clipboard).mode,
+        warp_scribe_core::settings::InjectMode::Clipboard,
+        "clipboard mode stays clipboard-only in batch mode"
+    );
+    let overlay = warp_scribe_core::settings::Settings {
+        dictation_mode: warp_scribe_core::settings::DictationMode::Batch,
+        inject: warp_scribe_core::settings::InjectMode::Overlay,
+        ..warp_scribe_core::settings::Settings::default()
+    };
+    assert_eq!(
+        InjectSettings::from(&overlay).mode,
+        warp_scribe_core::settings::InjectMode::Overlay,
+        "overlay mode stays copy-only in batch mode"
+    );
+}
+
+#[tokio::test]
+async fn overlay_mode_copies_once_without_addon_or_window_target() {
+    let addon = FakeAddon::new(Some("t1"));
+    let paste = Arc::new(FakePaste::default());
+    let notify = Arc::new(FakeNotify::default());
+    let mut router = Router::new(
+        addon.clone(),
+        FakeWindow::empty(),
+        paste.clone(),
+        notify.clone(),
+        settings(InjectMode::Overlay),
+    );
+
+    assert_eq!(
+        router.start(DictationVerb::Toggle).await.unwrap(),
+        StartOutcome::Deferred
+    );
+    router.partial("volatile").await.unwrap();
+    router.commit("merhaba").await.unwrap();
+    router.commit("dünya").await.unwrap();
+    assert_eq!(router.stop().await.unwrap(), StopOutcome::Copied);
+    assert_eq!(paste.copied(), vec!["merhaba dünya"]);
+    assert!(paste.pasted().is_empty());
+    assert!(addon.calls().is_empty());
+    assert!(notify.messages().is_empty());
+
+    let history = router.paste_history("geçmiş").await.unwrap();
+    assert!(!history.is_committed());
+    assert_eq!(history.outcome.as_str(), "copied");
+    assert!(
+        history.message.contains("Overlay injection mode"),
+        "{}",
+        history.message
+    );
+    assert_eq!(paste.copied(), vec!["merhaba dünya", "geçmiş"]);
+    assert!(addon.calls().is_empty());
+}
+
+#[tokio::test]
+async fn clipboard_mode_copies_once_without_addon_or_window_target() {
+    for window in [
+        FakeWindow::empty(),
+        FakeWindow::new("own-1", "warp-scribe"),
+        external_window(),
+    ] {
+        let addon = FakeAddon::new(Some("t1"));
+        let paste = Arc::new(FakePaste::default());
+        let notify = Arc::new(FakeNotify::default());
+        let mut router = Router::new(
+            addon.clone(),
+            window,
+            paste.clone(),
+            notify.clone(),
+            settings(InjectMode::Clipboard),
+        );
+
+        assert_eq!(
+            router.start(DictationVerb::Toggle).await.unwrap(),
+            StartOutcome::Deferred
+        );
+        router.partial("volatile").await.unwrap();
+        router.commit("merhaba").await.unwrap();
+        router.commit("dünya").await.unwrap();
+        assert_eq!(
+            router.stop().await.unwrap(),
+            StopOutcome::Copied,
+            "the finished transcript is copied once at stop"
+        );
+        assert_eq!(paste.copied(), vec!["merhaba dünya"]);
+        assert!(paste.pasted().is_empty(), "clipboard mode never pastes");
+        assert!(addon.calls().is_empty(), "no addon or focus token is used");
+        assert!(
+            notify.messages().is_empty(),
+            "there is no failure notice in clipboard mode"
+        );
+        assert_eq!(router.stop().await.unwrap(), StopOutcome::Nothing);
+        assert_eq!(paste.copied().len(), 1, "a second stop does not re-copy");
+
+        // Recovered retry and history re-paste also copy instead of inserting.
+        assert_eq!(
+            router.deliver_recovered("kurtarılan").await.unwrap(),
+            StopOutcome::Copied
+        );
+        let history = router.paste_history("geçmiş").await.unwrap();
+        assert!(!history.is_committed());
+        assert_eq!(history.outcome.as_str(), "copied");
+        assert!(
+            history.message.contains("Clipboard injection mode"),
+            "{}",
+            history.message
+        );
+        assert_eq!(
+            paste.copied(),
+            vec!["merhaba dünya", "kurtarılan", "geçmiş"]
+        );
+        assert!(paste.pasted().is_empty());
+        assert!(addon.calls().is_empty());
+        assert!(notify.messages().is_empty());
+    }
 }
 
 #[cfg(unix)]

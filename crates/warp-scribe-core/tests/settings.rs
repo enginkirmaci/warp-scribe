@@ -64,6 +64,7 @@ fn defaults_match_the_old_configuration() {
     assert_eq!(settings.keepalive_interval_ms, 0);
     assert!(settings.reconnect_context);
     assert_eq!(settings.inject, InjectMode::Auto);
+    assert_eq!(settings.overlay_collapse_secs, 8);
     assert!(settings.live_preedit);
     assert!(settings.hold_live);
     assert_eq!(settings.commit_timeout_ms, 500);
@@ -235,18 +236,23 @@ fn timeouts_and_retention_are_clamped_like_the_old_config() {
     let (_dir, paths) = temp_home();
     write_settings(
         &paths,
-        r#"{"schema_version":1,"commit_timeout_ms":20,"history_retention_days":0,"history_retention_entries":0,"max_session_secs":0}"#,
+        r#"{"schema_version":1,"commit_timeout_ms":20,"history_retention_days":0,"history_retention_entries":0,"max_session_secs":0,"overlay_collapse_secs":1}"#,
     );
     let (settings, warnings) = Settings::load(&paths.settings_file).unwrap();
     assert_eq!(settings.commit_timeout_ms, 100);
     assert_eq!(settings.history_retention_days, 30);
     assert_eq!(settings.history_retention_entries, 1000);
     assert_eq!(settings.max_session_secs, 600);
+    assert_eq!(
+        settings.overlay_collapse_secs,
+        settings::MIN_OVERLAY_COLLAPSE_SECS
+    );
     for needle in [
         "commit_timeout_ms",
         "history_retention_days",
         "history_retention_entries",
         "max_session_secs",
+        "overlay_collapse_secs",
     ] {
         assert!(
             warnings.iter().any(|w| w.contains(needle)),
@@ -256,12 +262,16 @@ fn timeouts_and_retention_are_clamped_like_the_old_config() {
 
     write_settings(
         &paths,
-        r#"{"schema_version":1,"commit_timeout_ms":99999,"history_retention_days":99999,"history_retention_entries":99999999}"#,
+        r#"{"schema_version":1,"commit_timeout_ms":99999,"history_retention_days":99999,"history_retention_entries":99999999,"overlay_collapse_secs":99999}"#,
     );
     let (settings, _) = Settings::load(&paths.settings_file).unwrap();
     assert_eq!(settings.commit_timeout_ms, 5000);
     assert_eq!(settings.history_retention_days, 30);
     assert_eq!(settings.history_retention_entries, 1000);
+    assert_eq!(
+        settings.overlay_collapse_secs,
+        settings::MAX_OVERLAY_COLLAPSE_SECS
+    );
 }
 
 #[test]
@@ -485,6 +495,8 @@ fn validation_accepts_the_documented_values() {
         ("vad_silence_threshold_secs", "2.5"),
         ("vad_silence_threshold_secs", "3"),
         ("inject", "deferred"),
+        ("inject", "clipboard"),
+        ("inject", "overlay"),
         ("show_popup", "false"),
         ("tones", "TRUE"),
         ("start_at_login", "false"),
@@ -497,6 +509,9 @@ fn validation_accepts_the_documented_values() {
         ("history_retention_days", "3650"),
         ("history_retention_entries", "100000"),
         ("max_session_secs", "1"),
+        ("overlay_collapse_secs", "2"),
+        ("overlay_collapse_secs", "8"),
+        ("overlay_collapse_secs", "120"),
         ("clipboard", "restore"),
         ("paste_settle_ms", "0"),
     ] {
@@ -530,11 +545,16 @@ fn validation_rejects_bad_values_with_a_readable_message() {
         ("vad_silence_threshold_secs", "nan"),
         ("vad_silence_threshold_secs", "soon"),
         ("inject", "sometimes"),
+        ("inject", "copy"),
+        ("inject", "overlays"),
         ("show_popup", "yes"),
         ("commit_timeout_ms", "20"),
         ("history_retention_days", "0"),
         ("history_retention_entries", "0"),
         ("max_session_secs", "0"),
+        ("overlay_collapse_secs", "1"),
+        ("overlay_collapse_secs", "121"),
+        ("overlay_collapse_secs", "soon"),
         ("shortcut", "a"),
         ("shortcut", "ctrl+shift"),
         ("shortcut", "ctrl+;"),
