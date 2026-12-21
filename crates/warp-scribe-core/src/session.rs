@@ -37,6 +37,12 @@ use crate::tones::{Cue, TonePlayer};
 /// The cap on the pre-roll window (and the reconnect gap replay): two seconds
 /// of 100 ms chunks.
 pub const MAX_PRE_ROLL_CHUNKS: usize = PRE_ROLL_CHUNKS;
+/// The local Whisper model loads in-process before the live session exists.
+/// Keep up to two minutes of audio captured during that connect so the first
+/// words are replayed to Whisper once it is ready instead of being evicted by
+/// the cloud-tuned two-second ring. This is only the connect replay bound; the
+/// local model's own segmentation and preview windows are unchanged.
+pub const LOCAL_CONNECT_PRE_ROLL_CHUNKS: usize = 1_200;
 /// How many times one take may re-open its socket before it gives up.
 pub const MAX_RECONNECTS: usize = 2;
 /// How long one reconnect (connect + `session_started`) may take.
@@ -60,6 +66,18 @@ fn drain_timeout_for(settings: &Settings) -> Duration {
     match settings.engine {
         Engine::Whisper => LOCAL_DRAIN_TIMEOUT,
         Engine::ElevenLabs => crate::provider::DRAIN_TIMEOUT + DRAIN_GRACE,
+    }
+}
+
+/// The pre-roll replay ring for a connection that uses `model`: the cloud
+/// engine keeps the two-second cap, while the in-process local model keeps all
+/// audio captured while it loads (bounded to two minutes) so a first take is
+/// not silently truncated before Whisper starts listening.
+fn connect_pre_roll(model: &str) -> PreRoll {
+    if model == crate::whisper::MODEL_ID {
+        PreRoll::with_capacity(LOCAL_CONNECT_PRE_ROLL_CHUNKS)
+    } else {
+        PreRoll::new()
     }
 }
 
@@ -612,6 +630,15 @@ pub trait SessionControl {
     async fn stop(&mut self) -> Result<Snapshot, SessionError>;
     async fn update_keyterms(&mut self, keyterms: &[String]) -> Result<(), SessionError>;
     async fn cancel(&mut self);
+    /// Abort a local Whisper finalisation on the user's request. The default
+    /// falls back to the full take cancel for scripted sessions.
+    async fn cancel_transcription(&mut self) {
+        self.cancel().await;
+    }
+    /// Abort a take that is still capturing (the overlay's dictation X).
+    async fn cancel_dictation(&mut self) {
+        self.cancel().await;
+    }
     async fn abort_connecting(&mut self);
     fn status(&self) -> Snapshot;
     fn phase(&self) -> Phase;
@@ -672,6 +699,14 @@ where
 
     async fn cancel(&mut self) {
         Session::cancel(self).await;
+    }
+
+    async fn cancel_transcription(&mut self) {
+        Session::cancel_transcription(self).await;
+    }
+
+    async fn cancel_dictation(&mut self) {
+        Session::cancel_dictation(self).await;
     }
 
     async fn abort_connecting(&mut self) {
@@ -953,7 +988,7 @@ where
             self.last_heartbeat = tokio::time::Instant::now();
             return Ok(());
         }
-        let mut pre_roll = PreRoll::new();
+        let mut pre_roll = connect_pre_roll(&self.config.model);
 
         let connector = &mut self.connector;
         let mut connect = Box::pin(connector.connect());
@@ -1359,6 +1394,101 @@ where
         self.last_outcome = None;
         self.set_phase(Phase::Idle);
         self.started = None;
+        let snapshot = self.status();
+        self.effects.panel(&snapshot).await;
+    }
+
+    /// Cancel an in-flight local transcription immediately. The local
+    /// inference worker cannot be interrupted inside whisper.cpp, so its
+    /// background task is aborted and any eventual text is discarded instead
+    /// of being committed, copied or written to history. The take's private
+    /// WAV is removed, pending injection is dropped without copying, and the
+    /// session returns to Idle so the overlay disappears at once.
+    pub async fn cancel_transcription(&mut self) {
+        if self.phase != Phase::Finalising {
+            return;
+        }
+        if let Some(handle) = self.finalisation.take() {
+            handle.abort();
+        }
+        self.finish_tail = None;
+        if let Some(source) = self.source.as_mut() {
+            source.stop().await;
+        }
+        if let Some(client) = self.client.as_mut() {
+            client.close().await;
+        }
+        self.source = None;
+        self.client = None;
+        self.injector.cancel().await;
+        if let Some(spool) = self.spool.take() {
+            let path = spool.path().to_path_buf();
+            if let Err(error) = spool.settle(TakeOutcome::Empty) {
+                tracing::warn!("could not delete a cancelled transcription's recording: {error}");
+                self.spool_path = Some(path);
+            } else {
+                self.spool_path = None;
+            }
+        } else if let Some(path) = self.spool_path.clone() {
+            if let Err(error) = settle_path(&path, TakeOutcome::Empty) {
+                tracing::warn!("could not delete a cancelled transcription's recording: {error}");
+                self.spool_path = Some(path);
+            } else {
+                self.spool_path = None;
+            }
+        }
+        self.last_transcript = None;
+        self.last_partial = None;
+        self.last_outcome = None;
+        self.started = None;
+        self.reconnects = 0;
+        self.set_phase(Phase::Idle);
+        let snapshot = self.status();
+        self.effects.panel(&snapshot).await;
+    }
+
+    /// Cancel a take that is still capturing or connecting, without
+    /// finalising it. The microphone and live client are closed immediately,
+    /// pending injection is dropped without copying, the private WAV is
+    /// removed, and the session returns to Idle so overlay mode shows its
+    /// standby microphone again. This is the dictation-card X in overlay mode.
+    pub async fn cancel_dictation(&mut self) {
+        if !matches!(self.phase, Phase::Connecting | Phase::Recording) {
+            return;
+        }
+        self.finish_tail = None;
+        if let Some(source) = self.source.as_mut() {
+            source.stop().await;
+        }
+        if let Some(client) = self.client.as_mut() {
+            client.close().await;
+        }
+        self.source = None;
+        self.client = None;
+        self.injector.cancel().await;
+        if let Some(spool) = self.spool.take() {
+            let path = spool.path().to_path_buf();
+            if let Err(error) = spool.settle(TakeOutcome::Empty) {
+                tracing::warn!("could not delete a cancelled dictation's recording: {error}");
+                self.spool_path = Some(path);
+            } else {
+                self.spool_path = None;
+            }
+        } else if let Some(path) = self.spool_path.clone() {
+            if let Err(error) = settle_path(&path, TakeOutcome::Empty) {
+                tracing::warn!("could not delete a cancelled dictation's recording: {error}");
+                self.spool_path = Some(path);
+            } else {
+                self.spool_path = None;
+            }
+        }
+        self.last_error = None;
+        self.last_transcript = None;
+        self.last_partial = None;
+        self.last_outcome = None;
+        self.started = None;
+        self.reconnects = 0;
+        self.set_phase(Phase::Idle);
         let snapshot = self.status();
         self.effects.panel(&snapshot).await;
     }

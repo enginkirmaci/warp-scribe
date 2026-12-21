@@ -89,14 +89,14 @@ The example shows the Linux default for `shortcut`; on Windows the default is
 | `multilang_mode` | `false` | boolean | Follow speakers who switch language mid-sentence, each language in its own script. Scribe v3 Live only; omitted on the fallback model. No effect in batch mode or on the local engine. |
 | `keepalive_interval_ms` | `0` | `0` (off) or `500`–`10000` | Ask the server for a keepalive partial on an otherwise quiet connection; useful behind proxies that close idle sockets. Scribe v3 Live only. No effect in batch mode or on the local engine. |
 | `reconnect_context` | `true` | boolean | Scribe Realtime only: when the realtime socket drops mid-take, reconnect and send the last 50 characters already shown as `previous_text` so the sentence continues. Audio captured while the socket is down is replayed (up to two seconds). `false` reconnects without context. A take allows two reconnects before failing and keeping its WAV. Live mode only; the local engine has no network session to reconnect. |
-| `inject` | `"auto"` | `"auto"`, `"live"`, `"deferred"`, `"clipboard"`, `"overlay"` | How text reaches the focused app. `clipboard` never types or pastes: it records the take and copies the finished transcript once at stop (recommended on Windows to avoid synthetic input). `overlay` copies the same way and shows the transcript on an interactive overlay with Copy and New dictation actions; after `overlay_collapse_secs` it collapses to a microphone button, hover expands it, and clicking the microphone or New dictation starts a new take. See [Injection modes and focus safety](#injection-modes-and-focus-safety). In batch mode `auto`/`live`/`deferred` take the deferred end-of-take path; `clipboard`/`overlay` stay copy-only. |
+| `inject` | `"auto"` | `"auto"`, `"live"`, `"deferred"`, `"clipboard"`, `"overlay"` | How text reaches the focused app. `clipboard` never types or pastes: it records the take and copies the finished transcript once at stop (recommended on Windows to avoid synthetic input). `overlay` copies the same way and shows the transcript on an interactive overlay with Copy and New dictation actions; after `overlay_collapse_secs` it collapses to a persistent microphone button. The microphone is visible at startup whenever overlay is selected and returns whenever the overlay is idle. Hover never opens it: click the idle microphone to start dictation, click a collapsed result microphone to expand the card again, on Windows drag it to move the overlay elsewhere on screen (Linux layer-shell drag is not implemented), and use New dictation to start a new take. While overlay-mode dictation is recording, the card shows a right-hand X for both cloud and local engines; clicking it cancels the take immediately without transcribing, copying or recording history and returns to the standby microphone. With the local Whisper engine, the Transcribing… card also has a right-hand X that cancels finalisation without copying or recording history. See [Injection modes and focus safety](#injection-modes-and-focus-safety). In batch mode `auto`/`live`/`deferred` take the deferred end-of-take path; `clipboard`/`overlay` stay copy-only. |
 | `live_preedit` | `true` | boolean | Show the volatile partial transcript as underlined fcitx5 preedit while speaking. `false` still commits final segments live but shows no preedit. Ignored in batch mode. |
 | `hold_live` | `true` | boolean | Allow live typing for the push-to-talk `start`/`stop` pair. `false` makes that pair record and insert the text at stop; `toggle` remains live-capable. With `inject = "live"` and `hold_live = false`, live is disabled for the push-to-talk pair (`live_disabled`) and the transcript is copied. Ignored in batch mode and in `clipboard`/`overlay` modes. |
 | `commit_timeout_ms` | `500` | `100`–`5000` | How long one fcitx5 addon D-Bus call may take before it is reported as `commit_failed`. Values outside the range are clamped on load with a warning and refused when edited. |
 | `clipboard` | `"keep"` | `"keep"`, `"restore"` | Clipboard policy for the paste path. In v0.1 the approved T06 route is clipboard-only, so the transcript is left on the clipboard and `restore` is inert (no paste or restore is attempted); see [Injection modes and focus safety](#injection-modes-and-focus-safety). |
 | `paste_settle_ms` | `250` | non-negative integer | Delay around a paste in the old paste path. Reserved: under the v0.1 clipboard-only route no synthetic paste is sent, so this value is not used. |
 | `show_popup` | `true` | boolean | Show the overlay for preparing, listening, transcribing, done, copied, no-speech and error states, and the interactive result/microphone in `overlay` mode. `false` prevents overlay creation for all states; `overlay` still auto-copies the transcript, but the tray and main window carry state instead of the interactive overlay. This is the old `osd` setting renamed. |
-| `overlay_collapse_secs` | `8` | `2`–`120` seconds | Seconds a finished `inject = "overlay"` card stays expanded before it collapses to the microphone button. Hovering expands it again; clicking the microphone or New dictation starts a new take. Out-of-range values are clamped on load with a warning and refused when edited. |
+| `overlay_collapse_secs` | `8` | `2`–`120` seconds | Seconds a finished `inject = "overlay"` card stays expanded before it collapses to the persistent microphone button. The microphone is also shown at startup while overlay mode is selected. Hovering never expands it and never postpones the timeout; clicking the idle microphone starts dictation, clicking a collapsed result microphone expands the result card again, dragging the microphone on Windows repositions the overlay (Linux layer-shell drag is not implemented), and New dictation starts a new take. Out-of-range values are clamped on load with a warning and refused when edited. |
 | `tones` | `true` | boolean | Play the generated start/stop/error tone cues. A missing `pw-play` is non-fatal. |
 | `pause_media` | `true` | boolean | Pause playing MPRIS media while a dictation runs and give it back afterwards; players that cannot pause are muted. `false` disables pausing, but a leftover crash ticket is still recovered on start. |
 | `max_session_secs` | `600` | positive integer seconds | Stop recording at this limit even if the hold key was not released. The take is still transcribed. `0` is replaced by the default on load and refused when edited. |
@@ -242,7 +242,11 @@ during a take only `keyterms` may change.
   order. A stop flushes the remaining buffer only when at least 0.5 s is
   buffered and the speech gate passed. Silence or too-short audio produces no
   output. Previews refresh periodically and final text arrives at a segment
-  boundary: this is not a streaming recognizer.
+  boundary: this is not a streaming recognizer. Audio captured while the
+  in-process model is still loading at the start of a live take is kept and
+  replayed to Whisper once it is ready (up to two minutes), so the opening
+  words of a cold take are not lost; the cloud engine keeps its two-second
+  connect pre-roll.
 - **Language and keyterms:** `whisper_language = "auto"` lets Whisper detect
   the language and transcribe with it in the same pass; a fixed 2–3 letter
   code pins it. This is separate from the ElevenLabs `language`; switching
@@ -328,14 +332,32 @@ T06 controlled-paste remains disabled.
 no-typing, auto-copy and batch behaviour as `clipboard`, then keeps the result
 on the overlay. The result card shows the transcript, a **Copy** button (copy
 the transcript again) and a **New dictation** button. After
-`overlay_collapse_secs` it collapses to a microphone button; hovering expands
-the card again and clicking the microphone (or New dictation) starts a new
-take. The overlay surface stays pointer-interactive only for that
-result/microphone state and still never requests keyboard focus; the normal
-preparing/listening/transcribing overlay stays click-through. If
-`show_popup = false`, the copy still happens but no interactive overlay is
-shown. Overlay mode is the recommended choice when the subject prefers
-reviewing/copying on the overlay instead of direct typing.
+`overlay_collapse_secs` it collapses to a persistent 64×64 circular microphone
+button with no stray shadow or border line. The
+microphone is mapped immediately when overlay injection is selected (including
+at app startup) and returns whenever the overlay is idle, after a
+result-less/cancelled take, or when the local transcribing X cancels
+finalisation. Hover does not open the card or hold it open. Clicking the idle
+microphone starts dictation; clicking a collapsed result microphone expands
+the result again. On Windows dragging it — including a single fast flick
+released immediately outside the old window rectangle — moves the overlay to
+another position on the screen (clamped to the monitor work area; Linux layer-shell drag is not
+implemented). New dictation starts a new take. The
+overlay surface stays pointer-interactive only for that result/microphone
+state and still never requests keyboard focus. Active overlay-mode dictation is
+the other interactive state: while preparing or recording, the listening card
+(or compact batch pill) stays on top only to expose an X at the far right.
+Clicking it cancels that take at once — Connecting/Recording closes capture,
+drops pending injection without copying, deletes the private WAV and returns
+directly to Idle without transcribing or writing history, so the overlay goes
+back to its standby microphone. This dictation X is available for both cloud
+and local engines. With the local Whisper engine, its `Transcribing…` card is
+also interactive with the X; clicking it aborts that finalisation immediately
+and returns to the microphone as described above. Cloud transcribing and all
+non-overlay active cards keep their click-through, non-cancellable drain. If `show_popup = false`, the copy still
+happens but no interactive overlay is shown. Overlay mode is the recommended
+choice when the subject prefers reviewing/copying on the overlay instead of
+direct typing.
 
 Live insertion uses the focus token from the addon (`GetFocusToken`,
 `SetPreeditFor`, `CommitStringFor`): the token is captured at take start and

@@ -496,6 +496,20 @@ impl CoreHandle {
         self.enqueue(Command::Toggle)
     }
 
+    /// Cancel an in-progress local Whisper transcription on the user's
+    /// request (non-blocking). The controller only accepts it while the
+    /// selected engine is local (`whisper`) and the phase is `Finalising`.
+    pub fn cancel_transcription(&self) -> bool {
+        self.enqueue(Command::CancelTranscription)
+    }
+
+    /// Cancel an in-progress dictation without transcribing it (the overlay's
+    /// right-hand X while listening). Accepted only while Connecting or
+    /// Recording; finalising keeps the dedicated local cancel route.
+    pub fn cancel_dictation(&self) -> bool {
+        self.enqueue(Command::CancelDictation)
+    }
+
     /// Retry the newest failed recording (non-blocking; same serialized queue
     /// as the door). Results are visible in the next status snapshot.
     pub fn retry_last(&self) -> bool {
@@ -549,6 +563,8 @@ impl CoreHandle {
                 | Command::Toggle
                 | Command::RetryLast
                 | Command::MediaResume
+                | Command::CancelTranscription
+                | Command::CancelDictation
         ) {
             return false;
         }
@@ -1096,6 +1112,8 @@ impl<S: SessionControl> Controller<S> {
             Command::SettingsSet => self.cmd_settings_set(settings.unwrap_or_default()).await,
             Command::RetryLast => self.cmd_retry_last().await,
             Command::MediaResume => self.cmd_media_resume().await,
+            Command::CancelTranscription => self.cmd_cancel_transcription().await,
+            Command::CancelDictation => self.cmd_cancel_dictation().await,
             Command::HistoryClear => self.cmd_history_clear(confirm),
             Command::PasteLast => self.cmd_paste_last(id).await,
             Command::WindowBox => self.cmd_window_box(window_box),
@@ -1211,6 +1229,55 @@ impl<S: SessionControl> Controller<S> {
             return door::Response::error(message);
         }
         door::Response::ok(status).with_note(result.line())
+    }
+
+    /// The overlay's right-hand X during a local `Transcribing…` card. Only a
+    /// local Whisper finalisation is cancellable here: the cloud drain and
+    /// every other phase keep their existing contracts. Cancelling discards
+    /// the eventual transcript, drops pending injection without copying,
+    /// removes the private WAV and returns the session to Idle immediately.
+    async fn cmd_cancel_transcription(&mut self) -> door::Response {
+        if self.settings.engine != settings::Engine::Whisper {
+            return door::Response::error(
+                "transcription can only be cancelled while the local Whisper model is selected",
+            );
+        }
+        if self.session.phase() != Phase::Finalising {
+            return door::Response::error("no local transcription is in progress");
+        }
+        let started = std::time::Instant::now();
+        self.session.cancel_transcription().await;
+        self.prune_recordings();
+        let status = self.refresh_status();
+        tracing::info!(
+            "local transcription cancelled after {:.2}s",
+            started.elapsed().as_secs_f64()
+        );
+        door::Response::ok(status).with_note("transcription cancelled")
+    }
+
+    /// The overlay's right-hand X while dictation is still in progress.
+    /// Unlike Stop, this never drains or transcribes the buffered audio: it
+    /// closes capture, drops pending injection without copying, deletes the
+    /// private WAV and returns straight to Idle (where overlay mode shows its
+    /// persistent microphone again). Finalising is not cancellable here;
+    /// local finalisation keeps its dedicated route above.
+    async fn cmd_cancel_dictation(&mut self) -> door::Response {
+        if !matches!(self.session.phase(), Phase::Connecting | Phase::Recording) {
+            return door::Response::error("no dictation is in progress to cancel");
+        }
+        let started = std::time::Instant::now();
+        self.session.cancel_dictation().await;
+        self.schedule_media_release();
+        self.refresh_media_summaries().await;
+        self.prune_recordings();
+        self.last_notified_failure = None;
+        let status = self.refresh_status();
+        tracing::info!(
+            "dictation cancelled after {:.2}s",
+            started.elapsed().as_secs_f64()
+        );
+        door::Response::ok(status).with_note("dictation cancelled")
     }
 
     fn record_retry_history(&self, result: &RetryResult) {

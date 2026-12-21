@@ -1464,6 +1464,24 @@ impl Drop for ClipboardSession {
     }
 }
 
+/// Interpret `GlobalUnlock`'s Win32 return convention.
+///
+/// `GlobalUnlock` returns FALSE when the last lock is released even though
+/// that is success; its documented failure signal is a zero return with a
+/// non-zero last error. The windows crate's `Result<()>` wrapper turns every
+/// zero BOOL into `Err`, so a successful unlock arrives here as an `Err` whose
+/// HRESULT is `S_OK` (0). That case must be accepted, or every real clipboard
+/// copy fails with "The operation completed successfully. (0x00000000)".
+fn finish_global_unlock(result: windows::core::Result<()>) -> Result<(), ClipboardAttemptError> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) if error.code().is_ok() => Ok(()),
+        Err(error) => Err(ClipboardAttemptError::fatal(format!(
+            "cannot unlock clipboard memory: {error}"
+        ))),
+    }
+}
+
 /// One blocking Win32 clipboard transaction. The HGLOBAL is freed on every
 /// failure path and ownership transfers to the clipboard only after
 /// `SetClipboardData` succeeds. Errors never include the text.
@@ -1494,9 +1512,7 @@ fn write_clipboard_once(units: &[u16]) -> Result<(), ClipboardAttemptError> {
             )));
         }
         std::ptr::copy_nonoverlapping(units.as_ptr(), destination.cast::<u16>(), units.len());
-        GlobalUnlock(handle).map_err(|error| {
-            ClipboardAttemptError::fatal(format!("cannot unlock clipboard memory: {error}"))
-        })?;
+        finish_global_unlock(GlobalUnlock(handle))?;
 
         OpenClipboard(None).map_err(|error| {
             ClipboardAttemptError::retryable(format!("cannot open the clipboard: {error}"))
@@ -2990,6 +3006,41 @@ mod tests {
         assert_eq!(result.expect_err("fatal").detail, "out of memory");
         assert_eq!(tries, 1);
         assert!(sleeps.is_empty());
+    }
+
+    #[test]
+    fn movable_global_memory_unlock_accepts_the_win32_false_with_no_error() {
+        // SAFETY: allocate a private movable block, take its one lock, copy
+        // nothing, then release it through the same helper as the clipboard
+        // writer. No clipboard API is touched; GlobalAllocation frees the
+        // block on every exit path.
+        unsafe {
+            let handle = GlobalAlloc(GMEM_MOVEABLE, 64).expect("64-byte movable block");
+            let _allocation = GlobalAllocation {
+                handle,
+                owned: true,
+            };
+            let destination = GlobalLock(handle);
+            assert!(!destination.is_null(), "the fresh block locks");
+            let raw = GlobalUnlock(handle);
+            assert!(
+                raw.is_err(),
+                "windows 0.62 maps GlobalUnlock's zero return to Err"
+            );
+            let error = raw.expect_err("zero BOOL");
+            assert!(
+                error.code().is_ok(),
+                "a zero BOOL with last error NO_ERROR is S_OK, got {error:?}"
+            );
+            finish_global_unlock(Err(error)).expect("the last lock was released");
+        }
+
+        finish_global_unlock(Ok(())).expect("nonzero BOOL is success");
+        let failed =
+            windows::core::Error::from_hresult(windows::core::HRESULT(0x8000_4005u32 as i32));
+        let error = finish_global_unlock(Err(failed)).expect_err("a real failure is fatal");
+        assert!(!error.retryable);
+        assert!(error.detail.starts_with("cannot unlock clipboard memory:"));
     }
 
     #[tokio::test]

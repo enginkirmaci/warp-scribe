@@ -164,8 +164,14 @@ the provenance rules that are easy to break.
   Paused media is released 2 s after capture actually ends, independent of
   transcription, on normal stop, natural source end and failure paths. The
   finish steps (tail commit, injector stop, history, spool settle) run outside
-  the controller select loop so a command cannot cancel them; `Session::stop`
-  remains the blocking wrapper used by direct callers and quit.
+  the controller select loop so an ordinary tick or shortcut command cannot
+  cancel them; `Session::stop` remains the blocking wrapper used by direct
+  callers and quit. The one explicit mid-finalisation cancellation is the
+  local-only `CancelTranscription`: it aborts the background task, drops
+  pending injector text without copying, deletes the private WAV and returns
+  to Idle. A whisper.cpp inference already executing may finish on its worker
+  thread, but its result is discarded and never reaches the clipboard or
+  history. Cloud finalisation is never cancellable.
 - The local route needs no API key and sends no dictation audio over the
   network; its only network action is the user-initiated pinned model download
   from Hugging Face. `transcribe --file` (both modes), `retry-last`,
@@ -253,14 +259,58 @@ the provenance rules that are easy to break.
   batch mode) and uses the finished snapshot's `last_transcript`. The host
   keeps the result on the overlay (`OverlayMode::OverlayResult`): a 480×164
   interactive card (same 520 wide window) with the transcript, Copy (re-copy
-  through GPUI's clipboard) and New dictation, and a collapsed 64×56
-  microphone button (104×88 window). After `overlay_collapse_secs` without
-  hover it collapses; hover expands again; clicking the collapsed microphone
-  or New dictation sends `CoreCommand::Toggle` once (a pending guard prevents
-  a double click from starting then stopping the new take). Error/no-speech
-  states in overlay mode also stay interactive/collapsible (Copy disabled).
-  Only these finished states are pointer-interactive: preparing/listening/
-  transcribing keep the click-through 520×124 surface. The host resizes the
+  through GPUI's clipboard) and New dictation, and a collapsed 64×64 true-circle
+  microphone button (96×96 window with a 16 px transparent surround; no drop
+  shadow on this tiny surface, where its blur would clip). GPUI's transparent
+  Windows client paints a stray dark top row across its 80×72 content area
+  above content that sits below it (also a hazard from Windows 11's restored
+  DWM popup outline). `overlay_windows` clears `DWMWA_BORDER_COLOR`
+  (`DWMWA_COLOR_NONE`) through `dwmapi` after the native placement/show pass,
+  and while the overlay is mic-only installs a native circular window region
+  (`SetWindowRgn`/`CreateEllipticRgn`, 42 logical-px radius centred in the
+  96×96 window) that clips that top row and the transparent surround. Any
+  non-mic layout clears the region with `SetWindowRgn(hwnd, None)` so the full
+  result/listening card and its buttons remain visible and clickable. Pixel
+  tests over a solid topmost backdrop must verify no stray pixels outside the
+  64×64 silhouette.
+  Overlay mode is never completely
+  invisible while idle: `OverlayMode::IdleMic` maps that microphone immediately
+  when the first/updated settings select `inject = "overlay"` (including at app
+  startup) and again whenever a take ends without a result card, is cancelled,
+  or the local transcribing X aborts finalisation; leaving overlay mode hides
+  it, and `show_popup = false` suppresses mapping while keeping the state.
+  After `overlay_collapse_secs` a finished card collapses to the microphone
+  regardless of hover. Hover never expands or postpones the collapse. A still
+  click on the idle microphone sends `CoreCommand::Toggle` to start dictation;
+  a still click on a collapsed result microphone expands the result card again
+  and resets the collapse deadline (no core command). Dragging the microphone
+  past the 4 px threshold moves the collapsed/idle microphone window on Windows;
+  window-wide pointer listeners registered from a zero-size canvas during paint
+  (not a hover-gated root listener) follow one fast fling that immediately
+  leaves the old window rectangle and releases, without treating it as a click.
+  The dragged window moves to the drop point, clamped to the monitor work
+  area, and keeps that
+  bottom-centre anchor across collapse/expand and later overlays in the
+  process. Linux layer-shell drag is not implemented. Only New dictation (or
+  the idle microphone) sends `CoreCommand::Toggle`; a pending guard prevents a
+  double click from starting then stopping the new take. Error/no-speech states
+  in overlay mode also stay interactive/collapsible (Copy disabled). Finished
+  states are pointer-interactive. Active cards are click-through except for
+  two cancel-X states: (1) overlay-mode dictation while preparing/listening
+  (Connecting/Recording), for both cloud and local engines, is interactive on
+  the standard card with an X at the far right (batch pill widens from 152 to
+  184 logical px for it); clicking X sends `CoreCommand::CancelDictation`, and
+  the controller accepts it only while Connecting/Recording, closes capture,
+  drops pending injection without copying, deletes the private WAV and returns
+  directly to Idle without draining/transcribing/writing history or playing a
+  failure; (2) with local Whisper the `Transcribing…` card is interactive with
+  an X; clicking X sends `CoreCommand::CancelTranscription`, accepted only for
+  `engine = whisper` while `Finalising`, which aborts the background
+  finalisation, discards pending text without copying, deletes the private WAV
+  and returns to Idle without history. Non-overlay dictation and cloud
+  finalisation stay click-through and non-cancellable. Both X clicks use the
+  same `overlay_cancel_pending` guard, and the Idle transition restores the
+  persistent microphone. The host resizes the
   layer-shell surface / Windows tool window, sets the Linux input region to
   the card only, and on Windows clears `WS_EX_TRANSPARENT` while keeping
   `WS_EX_NOACTIVATE`/tool window/topmost/layered/DirectComposition; the

@@ -199,6 +199,12 @@ pub enum Command {
     HistoryClear,
     PasteLast,
     WindowBox,
+    /// Internal host command: abort a local Whisper finalisation. It is not
+    /// part of the public door/CLI vocabulary (`ALL` omits it).
+    CancelTranscription,
+    /// Internal host command: abort an overlay-mode take that is still
+    /// dictating, without transcribing or copying it. Also omitted from `ALL`.
+    CancelDictation,
 }
 
 impl Command {
@@ -235,6 +241,8 @@ impl Command {
             Self::HistoryClear => "history_clear",
             Self::PasteLast => "paste_last",
             Self::WindowBox => "window_box",
+            Self::CancelTranscription => "cancel_transcription",
+            Self::CancelDictation => "cancel_dictation",
         }
     }
 
@@ -1210,7 +1218,9 @@ async fn handle_connection(mut stream: TokioTcpStream, state: DoorState) -> io::
         | Command::MediaResume
         | Command::HistoryClear
         | Command::PasteLast
-        | Command::WindowBox => {
+        | Command::WindowBox
+        | Command::CancelTranscription
+        | Command::CancelDictation => {
             let (reply_tx, reply_rx) = oneshot::channel();
             let (finished_tx, finished_rx) = oneshot::channel();
             if state

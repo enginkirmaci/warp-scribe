@@ -170,8 +170,23 @@ is available, the clipboard-only fallback:
   dictation actions. The overlay window is pointer-interactive only for that
   result/microphone state (never keyboard focusable); Copy writes the same
   transcript to the clipboard through GPUI, locally. After
-  `overlay_collapse_secs` the card collapses to a microphone button, hover
-  expands it, and clicking the microphone/New dictation starts a new take. No
+  `overlay_collapse_secs` the card collapses to a persistent microphone button
+  that is also shown at startup whenever overlay mode is selected and returns
+  whenever the overlay is idle. Hover never opens it; clicking the idle
+  microphone starts dictation, clicking a collapsed result microphone expands
+  the result card again, on Windows dragging the microphone (also a fast flick)
+  repositions the overlay (Linux drag is not implemented), and New dictation
+  starts a new take. The microphone is a plain 64×64 circle; its small
+  transparent window draws no drop shadow or native popup border.
+  While overlay-mode dictation is preparing or recording, the card is
+  pointer-interactive only for its right-hand cancel X (both engines). That X
+  cancels the take immediately: it closes capture, discards buffered audio
+  without transcribing or copying it, deletes the private WAV, writes no
+  history and restores the standby microphone. When local Whisper is selected,
+  the `Transcribing…` card is also pointer-interactive only for its right-hand
+  cancel X; cancelling aborts the finalisation, discards the eventual text
+  without copying or writing history, deletes the private WAV and restores the
+  standby microphone. No
   extra file, network request or telemetry is introduced; `show_popup = false`
   still auto-copies but does not map the interactive overlay.
 - Live typing does not use the clipboard while the token remains valid.

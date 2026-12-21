@@ -132,6 +132,7 @@ struct FakeConnector {
     connect_calls: Arc<Mutex<usize>>,
     batch_calls: Arc<Mutex<Vec<String>>>,
     batch_fail: bool,
+    batch_hang: bool,
     delay: Duration,
     reconnect_delay: Duration,
     fail: bool,
@@ -197,6 +198,11 @@ impl Connector for FakeConnector {
     ) -> warp_scribe_core::session::BatchTask {
         self.batch_calls.lock().unwrap().push(file_name);
         warp_scribe_core::audio::parse_wav(&wav).expect("the batch take sends a finished WAV");
+        if self.batch_hang {
+            return Box::pin(async {
+                std::future::pending::<Result<BatchTranscript, BatchError>>().await
+            });
+        }
         if self.batch_fail {
             return Box::pin(async { Err(BatchError::ServerError { status: 500 }) });
         }
@@ -370,6 +376,7 @@ impl SessionEffects for FakeEffects {
 
 #[derive(Clone)]
 struct Options {
+    model: String,
     connect_delay: Duration,
     reconnect_delay: Duration,
     fail_connect: bool,
@@ -384,6 +391,7 @@ struct Options {
     batch_text: Option<String>,
     mode: DictationMode,
     batch_fail: bool,
+    batch_hang: bool,
     drained: Vec<String>,
     drain_timeout: Duration,
 }
@@ -391,6 +399,7 @@ struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            model: "scribe_v3_live".to_string(),
             connect_delay: Duration::ZERO,
             reconnect_delay: Duration::ZERO,
             fail_connect: false,
@@ -405,6 +414,7 @@ impl Default for Options {
             batch_text: None,
             mode: DictationMode::Live,
             batch_fail: false,
+            batch_hang: false,
             drained: Vec::new(),
             drain_timeout: Duration::from_secs(4),
         }
@@ -502,6 +512,7 @@ fn harness(options: Options) -> Harness {
             connect_calls: connect_calls.clone(),
             batch_calls: batch_calls.clone(),
             batch_fail: options.batch_fail,
+            batch_hang: options.batch_hang,
             delay: options.connect_delay,
             reconnect_delay: options.reconnect_delay,
             fail: options.fail_connect,
@@ -516,7 +527,7 @@ fn harness(options: Options) -> Harness {
         injector.clone(),
         effects.clone(),
         SessionConfig {
-            model: "scribe_v3_live".to_string(),
+            model: options.model.clone(),
             mode: options.mode,
             reconnect_context: options.reconnect_context,
             recordings_dir: recordings.path().join("recordings"),
@@ -704,6 +715,44 @@ async fn pre_roll_is_capped_and_flushed_before_live_audio() {
             .iter()
             .any(|panel| panel == "idle:Some(\"merhaba dünya son\")"),
         "{panels:?}"
+    );
+}
+
+#[tokio::test]
+async fn local_whisper_keeps_all_speech_captured_while_the_model_connects() {
+    let harness = harness(Options {
+        model: "whisper-medium".to_string(),
+        connect_delay: Duration::from_millis(30),
+        drained: vec!["local tail".to_string()],
+        ..Options::default()
+    });
+    // Five seconds of speech arrive while the in-process model is still
+    // loading. The cloud-tuned two-second ring would drop the first three
+    // seconds; the local engine must receive every chunk in order.
+    for index in 0..50 {
+        push_chunk(&harness.chunks, index);
+    }
+    started(&harness);
+
+    let mut session = harness.session;
+    session.start(DictationVerb::Toggle).await.unwrap();
+    assert_eq!(session.status().phase, Phase::Recording);
+    {
+        let sent = harness.sent.lock().unwrap();
+        assert_eq!(sent.len(), 50, "all local connect pre-roll is replayed");
+        assert_eq!(sent[0][0], 0);
+        assert_eq!(sent[49][0], 49);
+    }
+
+    send_event(
+        &harness.events,
+        TranscriptEvent::Committed("local result".to_string()),
+    );
+    assert_eq!(session.pump().await.unwrap(), Pump::Continue);
+    let snapshot = session.stop().await.unwrap();
+    assert_eq!(
+        snapshot.last_transcript.as_deref(),
+        Some("local result local tail")
     );
 }
 
@@ -1262,6 +1311,171 @@ async fn cancel_deletes_the_spool_and_resets_the_phase() {
     assert!(snapshot.elapsed.is_zero());
     assert!(!spool.exists());
     assert!(harness.injector.calls().contains(&"cancel".to_string()));
+}
+
+#[tokio::test]
+async fn cancel_transcription_aborts_a_local_live_final_without_delivering_it() {
+    let harness = harness(Options {
+        model: "whisper-medium".to_string(),
+        drain_hang: true,
+        ..Options::default()
+    });
+    started(&harness);
+    let mut drain_started = harness.drain_started.unwrap();
+    let mut session = harness.session;
+    session.start(DictationVerb::Toggle).await.unwrap();
+    let spool = session.status().spool.unwrap();
+    session.stop_capture().await.unwrap();
+    drain_started.recv().await.unwrap();
+    assert_eq!(session.phase(), Phase::Finalising);
+    assert!(
+        harness
+            .effects
+            .calls()
+            .iter()
+            .any(|call| call == "transcribing")
+    );
+
+    session.cancel_transcription().await;
+    let snapshot = session.status();
+    assert_eq!(snapshot.phase, Phase::Idle);
+    assert!(snapshot.elapsed.is_zero());
+    assert!(snapshot.spool.is_none());
+    assert!(snapshot.last_transcript.is_none());
+    assert!(snapshot.last_error.is_none());
+    assert!(!spool.exists(), "a cancelled final deletes its private WAV");
+    let injector_calls = harness.injector.calls();
+    assert!(injector_calls.contains(&"cancel".to_string()));
+    assert!(
+        !injector_calls.contains(&"stop".to_string()),
+        "cancel must not copy or commit pending text"
+    );
+    let effects = harness.effects.calls();
+    for finished in ["done", "no_speech"] {
+        assert!(!effects.iter().any(|call| call == finished));
+    }
+    assert!(!effects.iter().any(|call| call.starts_with("history:")));
+    assert!(!effects.iter().any(|call| call.starts_with("error:")));
+
+    // The aborted background task cannot later commit into the session or
+    // move it out of Idle.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(session.phase(), Phase::Idle);
+    assert!(session.status().last_transcript.is_none());
+}
+
+#[tokio::test]
+async fn cancel_transcription_aborts_a_local_batch_final_and_drops_its_text() {
+    let harness = harness(Options {
+        model: "whisper-medium".to_string(),
+        mode: DictationMode::Batch,
+        batch_hang: true,
+        ..Options::default()
+    });
+    started(&harness);
+    push_chunk(&harness.chunks, 2);
+    let mut session = harness.session;
+    session.start(DictationVerb::Toggle).await.unwrap();
+    assert_eq!(session.pump().await.unwrap(), Pump::Continue);
+    let spool = session.status().spool.unwrap();
+    session.stop_capture().await.unwrap();
+    assert_eq!(session.phase(), Phase::Finalising);
+
+    session.cancel_transcription().await;
+    let snapshot = session.status();
+    assert_eq!(snapshot.phase, Phase::Idle);
+    assert!(snapshot.spool.is_none());
+    assert!(!spool.exists());
+    assert!(snapshot.last_transcript.is_none());
+    assert!(harness.injector.calls().contains(&"cancel".to_string()));
+    let effects = harness.effects.calls();
+    assert!(!effects.iter().any(|call| call == "done"));
+    assert!(!effects.iter().any(|call| call.starts_with("history:")));
+
+    // Nothing from the aborted task can arrive later; the idle session is
+    // immediately usable for another take.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(session.phase(), Phase::Idle);
+    assert!(session.status().last_transcript.is_none());
+}
+
+#[tokio::test]
+async fn cancel_dictation_discards_an_active_live_take_without_copying_or_history() {
+    let harness = harness(Options::default());
+    started(&harness);
+    let mut session = harness.session;
+    session.start(DictationVerb::Toggle).await.unwrap();
+    assert_eq!(session.phase(), Phase::Recording);
+    let spool = session.status().spool.unwrap();
+    send_event(&harness.events, TranscriptEvent::Partial("sam".to_string()));
+    send_event(
+        &harness.events,
+        TranscriptEvent::Committed("sample".to_string()),
+    );
+    for _ in 0..8 {
+        let _ = session.pump().await.unwrap();
+        if session.status().last_transcript.is_some() {
+            break;
+        }
+    }
+    assert_eq!(session.status().last_transcript.as_deref(), Some("sample"));
+
+    session.cancel_dictation().await;
+    let snapshot = session.status();
+    assert_eq!(snapshot.phase, Phase::Idle);
+    assert!(snapshot.spool.is_none());
+    assert!(snapshot.last_transcript.is_none());
+    assert!(snapshot.last_error.is_none());
+    assert!(!spool.exists(), "cancelling a take deletes its private WAV");
+    let injector = harness.injector.calls();
+    assert!(injector.contains(&"cancel".to_string()));
+    assert!(
+        !injector.contains(&"stop".to_string()),
+        "cancel must not copy or commit pending live text"
+    );
+    let effects = harness.effects.calls();
+    for finished in ["done", "no_speech"] {
+        assert!(!effects.iter().any(|call| call == finished));
+    }
+    assert!(!effects.iter().any(|call| call.starts_with("history:")));
+    assert!(!effects.iter().any(|call| call.starts_with("error:")));
+
+    // It is a real discard, not a finalisation: no drain or late result can
+    // arrive, and another take can start immediately.
+    assert_eq!(session.pump().await.unwrap(), Pump::Finished);
+    assert_eq!(session.phase(), Phase::Idle);
+    assert!(session.status().last_transcript.is_none());
+}
+
+#[tokio::test]
+async fn cancel_dictation_discards_an_active_batch_take_before_local_inference() {
+    let harness = harness(Options {
+        model: "whisper-medium".to_string(),
+        mode: DictationMode::Batch,
+        batch_hang: true,
+        ..Options::default()
+    });
+    started(&harness);
+    let mut session = harness.session;
+    session.start(DictationVerb::Toggle).await.unwrap();
+    let spool = session.status().spool.unwrap();
+    push_chunk(&harness.chunks, 2);
+    assert_eq!(session.pump().await.unwrap(), Pump::Continue);
+    assert!(harness.batch_calls.lock().unwrap().is_empty());
+
+    session.cancel_dictation().await;
+    let snapshot = session.status();
+    assert_eq!(snapshot.phase, Phase::Idle);
+    assert!(snapshot.spool.is_none());
+    assert!(!spool.exists());
+    assert!(session.status().last_transcript.is_none());
+    assert!(
+        harness.batch_calls.lock().unwrap().is_empty(),
+        "cancelling while recording must not start whole-file transcription"
+    );
+    let effects = harness.effects.calls();
+    assert!(!effects.iter().any(|call| call == "done"));
+    assert!(!effects.iter().any(|call| call.starts_with("history:")));
 }
 
 #[tokio::test]

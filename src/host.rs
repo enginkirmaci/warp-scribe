@@ -39,15 +39,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyWindowHandle, App, AppContext as _, Bounds, ClipboardItem, Context, Entity, Task,
-    TitlebarOptions, WindowBounds, WindowId, WindowOptions, point, px, size,
+    AnyWindowHandle, App, AppContext as _, Bounds, ClipboardItem, Context, Entity, Pixels, Point,
+    Task, TitlebarOptions, WindowBounds, WindowId, WindowOptions, point, px, size,
 };
 use warp_scribe_core::autostart;
 use warp_scribe_core::history::History;
 use warp_scribe_core::onboarding;
 use warp_scribe_core::paths::{Env, Paths};
 use warp_scribe_core::session::Phase;
-use warp_scribe_core::settings::{InjectMode, Settings, SettingsSnapshot, WindowBox};
+use warp_scribe_core::settings::{Engine, InjectMode, Settings, SettingsSnapshot, WindowBox};
 use warp_scribe_core::shortcut;
 #[cfg(windows)]
 use warp_scribe_core::shortcut::Shortcut;
@@ -326,11 +326,24 @@ pub struct Host {
     /// Overlay mode collapsed to the microphone-only button after the timeout.
     overlay_collapsed: bool,
     /// Deadline after which the finished overlay-mode card collapses; the
-    /// deadline stays set while collapsed so hover-leave can collapse again.
+    /// deadline is reset when the user clicks the microphone to expand again.
     overlay_collapse_at: Option<Instant>,
-    overlay_hovered: bool,
+    /// The bottom-centre anchor remembered after the microphone is dragged to
+    /// another screen position. `None` keeps the default bottom-centre spot.
+    overlay_anchor: Option<overlay::OverlayAnchor>,
+    /// The bottom-centre position Windows actually applied, in logical units.
+    /// Dragging uses this measured anchor so it follows the pointer exactly.
+    overlay_native_anchor: Option<overlay::OverlayAnchor>,
+    /// Left-button press on the collapsed microphone: a still pointer is a
+    /// click that expands the card, movement past the threshold is a drag.
+    overlay_mic_press: Option<OverlayMicPress>,
+    /// The local `Transcribing…` cancel X was clicked and the core has not
+    /// yet left Finalising; ignore duplicate clicks during that window.
+    overlay_cancel_pending: bool,
     /// Last native window layout applied (size, card bounds, interactivity).
     overlay_layout_applied: Option<overlay::OverlayLayout>,
+    /// Last custom microphone anchor applied natively (`None` = default spot).
+    overlay_anchor_applied: Option<overlay::OverlayAnchor>,
     /// The overlay's New dictation/microphone click asked the core to start;
     /// a second click is ignored until the phase changes or a short guard
     /// expires.
@@ -368,6 +381,12 @@ pub struct Host {
     /// controller append/delete) repaint the open History view.
     history_signature: Option<(usize, Option<String>)>,
     quitting: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct OverlayMicPress {
+    grab: (f32, f32),
+    moved: bool,
 }
 
 impl Host {
@@ -437,8 +456,12 @@ impl Host {
             overlay_result: None,
             overlay_collapsed: false,
             overlay_collapse_at: None,
-            overlay_hovered: false,
+            overlay_anchor: None,
+            overlay_native_anchor: None,
+            overlay_mic_press: None,
+            overlay_cancel_pending: false,
             overlay_layout_applied: None,
+            overlay_anchor_applied: None,
             overlay_start_pending: false,
             overlay_start_at: None,
             overlay_report_at: None,
@@ -737,7 +760,8 @@ impl Host {
                     self.overlay_result = None;
                     self.overlay_collapsed = false;
                     self.overlay_collapse_at = None;
-                    self.overlay_hovered = false;
+                    self.overlay_mic_press = None;
+                    self.overlay_cancel_pending = false;
                     self.overlay_start_pending = false;
                     self.overlay_start_at = None;
                 }
@@ -752,12 +776,15 @@ impl Host {
                 }
             }
             Phase::Idle => {
+                self.overlay_mic_press = None;
+                self.overlay_cancel_pending = false;
                 if self.pending_delivery {
                     self.finalize_delivery(now);
                 } else if self.overlay_mode.is_active() {
                     // A take that ended without a delivered/empty callback
                     // (for example a cancelled connecting attempt) leaves no
-                    // stale active card.
+                    // stale active card. In overlay mode it settles back to
+                    // the persistent microphone instead of disappearing.
                     self.overlay_mode = OverlayMode::Hidden;
                     self.overlay_until = None;
                     self.partial = None;
@@ -767,13 +794,25 @@ impl Host {
                     self.overlay_result = None;
                     self.overlay_collapsed = false;
                     self.overlay_collapse_at = None;
-                    self.overlay_hovered = false;
+                }
+                if self.settings.inject == InjectMode::Overlay
+                    && matches!(self.overlay_mode, OverlayMode::Hidden)
+                {
+                    self.enter_idle_mic();
                 }
             }
             Phase::Error => {
+                self.overlay_mic_press = None;
+                self.overlay_cancel_pending = false;
                 let new_failure = phase_changed || self.snapshot.last_error != previous_error;
                 if new_failure {
                     self.overlay_failed_mode = None;
+                    // A retry started from an error card that failed again
+                    // must leave the buttons immediately usable; waiting for
+                    // the one-second orphan guard would otherwise swallow the
+                    // next New dictation click.
+                    self.overlay_start_pending = false;
+                    self.overlay_start_at = None;
                     let message = overlay::safe_error(self.snapshot.last_error.as_deref());
                     match &mut self.overlay_mode {
                         OverlayMode::Error { message: existing } => {
@@ -876,7 +915,6 @@ impl Host {
             self.overlay_collapse_at = Some(now + Duration::from_secs(secs));
             self.overlay_until = None;
             self.overlay_collapsed = false;
-            self.overlay_hovered = false;
             self.overlay_result = if matches!(mode, OverlayMode::OverlayResult) {
                 self.snapshot.last_transcript.clone()
             } else {
@@ -886,9 +924,10 @@ impl Host {
             self.overlay_until = mode.finished_duration().map(|duration| now + duration);
             self.overlay_collapse_at = None;
             self.overlay_collapsed = false;
-            self.overlay_hovered = false;
             self.overlay_result = None;
         }
+        self.overlay_mic_press = None;
+        self.overlay_cancel_pending = false;
         self.overlay_start_pending = false;
         self.overlay_start_at = None;
         self.overlay_mode = mode;
@@ -936,10 +975,9 @@ impl Host {
                 changed = true;
             }
         }
-        if self
-            .overlay_collapse_at
-            .is_some_and(|at| now >= at && !self.overlay_hovered && !self.overlay_collapsed)
-        {
+        if self.overlay_collapse_at.is_some_and(|at| {
+            now >= at && self.overlay_mic_press.is_none() && !self.overlay_collapsed
+        }) {
             self.overlay_collapsed = true;
             changed = true;
         }
@@ -1036,11 +1074,42 @@ impl Host {
         self.settings.inject == InjectMode::Overlay && self.overlay_mode.is_overlay_actionable()
     }
 
+    /// Enter the persistent-overlay standby state: a collapsed microphone with
+    /// no pending result. It appears as soon as overlay injection is selected
+    /// and after a take or transcription ends without a result card.
+    fn enter_idle_mic(&mut self) {
+        self.overlay_mode = OverlayMode::IdleMic;
+        self.overlay_until = None;
+        self.overlay_result = None;
+        self.overlay_collapsed = true;
+        self.overlay_collapse_at = None;
+        self.overlay_mic_press = None;
+        self.overlay_start_pending = false;
+        self.overlay_start_at = None;
+        self.overlay_cancel_pending = false;
+        self.overlay_report_at = None;
+        self.overlay_stale = false;
+        self.pending_delivery = false;
+        self.partial = None;
+        self.level = 0.0;
+        self.target_bands = [0.0; BANDS];
+        self.displayed_bands = [0.0; BANDS];
+    }
+
+    /// Whether the visible microphone is currently a gesture target: either
+    /// the standby microphone or the collapsed form of a finished card.
+    fn overlay_mic_target(&self) -> bool {
+        self.settings.inject == InjectMode::Overlay
+            && (matches!(self.overlay_mode, OverlayMode::IdleMic)
+                || (self.overlay_mode.is_overlay_actionable() && self.overlay_collapsed))
+    }
+
     fn desired_overlay_layout(&self) -> overlay::OverlayLayout {
-        overlay::overlay_layout(
+        overlay::overlay_layout_for(
             &self.overlay_mode,
             self.settings.inject == InjectMode::Overlay,
             self.overlay_collapsed,
+            self.settings.engine == Engine::Whisper,
         )
     }
 
@@ -1055,9 +1124,12 @@ impl Host {
             return;
         };
         let desired = self.desired_overlay_layout();
-        if self.overlay_layout_applied == Some(desired) {
+        let anchor = self.overlay_anchor;
+        if self.overlay_layout_applied == Some(desired) && self.overlay_anchor_applied == anchor {
             return;
         }
+        self.overlay_layout_applied = Some(desired);
+        self.overlay_anchor_applied = anchor;
         #[cfg(target_os = "windows")]
         {
             if cx.is_test() {
@@ -1066,36 +1138,102 @@ impl Host {
                     window.bounds_changed(cx);
                 });
             } else {
-                let applied = window.update(cx, |_, window, _| {
-                    crate::overlay_windows::apply_overlay_window_layout(
-                        window,
+                // Never resize/restyle the Windows overlay from inside a GPUI
+                // update. The synchronous WM_MOVE/WM_SIZE/WM_SHOWWINDOW
+                // callbacks would try to re-enter the already borrowed App
+                // (and an overlay hover listener would ask GPUI to update the
+                // very window it is currently dispatching: "window not
+                // found"). Queue a foreground task: it reads the raw HWND in a
+                // short update, releases the lease, then calls Win32.
+                cx.spawn(async move |host, cx| {
+                    if !host
+                        .read_with(cx, |host, _| {
+                            host.overlay_window == Some(window)
+                                && host.overlay_layout_applied == Some(desired)
+                                && host.overlay_anchor_applied == anchor
+                        })
+                        .unwrap_or(false)
+                    {
+                        return;
+                    }
+                    let hwnd = match window.update(cx, |_, window, _| {
+                        crate::overlay_windows::overlay_window_hwnd(window)
+                    }) {
+                        Ok(Ok(hwnd)) => hwnd,
+                        Ok(Err(error)) => {
+                            tracing::warn!("overlay layout could not read the native HWND: {error}");
+                            return;
+                        }
+                        Err(error) => {
+                            if host
+                                .read_with(cx, |host, _| host.overlay_window == Some(window))
+                                .unwrap_or(false)
+                            {
+                                tracing::warn!(
+                                    "overlay layout window update failed: {error}"
+                                );
+                            }
+                            return;
+                        }
+                    };
+                    // The handle lookup released the App borrow. Apply the
+                    // native layout outside any GPUI update so event callbacks
+                    // can schedule the shown frame normally.
+                    if !host
+                        .read_with(cx, |host, _| {
+                            host.overlay_window == Some(window)
+                                && host.overlay_layout_applied == Some(desired)
+                                && host.overlay_anchor_applied == anchor
+                        })
+                        .unwrap_or(false)
+                    {
+                        return;
+                    }
+                    match crate::overlay_windows::apply_overlay_hwnd_layout(
+                        hwnd,
                         desired.interactive,
                         desired.window_width,
                         desired.window_height,
-                    )
-                });
-                match applied {
-                    Ok(Ok(applied)) => {
-                        tracing::info!(
-                            "overlay layout: {:.0}x{:.0} logical, interactive={}, bottom-centre at ({}, {}) {}x{} physical px",
-                            desired.window_width,
-                            desired.window_height,
-                            desired.interactive,
-                            applied.placement.x,
-                            applied.placement.y,
-                            applied.placement.width,
-                            applied.placement.height,
-                        );
+                        anchor,
+                    ) {
+                        Ok(applied) => {
+                            let measured_anchor = applied.logical_anchor();
+                            let _ = host.update(cx, |host, _| {
+                                if host.overlay_window == Some(window)
+                                    && host.overlay_layout_applied == Some(desired)
+                                    && host.overlay_anchor_applied == anchor
+                                {
+                                    host.overlay_native_anchor = Some(measured_anchor);
+                                    tracing::info!(
+                                        "overlay layout: {:.0}x{:.0} logical, interactive={}, at ({}, {}) {}x{} physical px{}",
+                                        desired.window_width,
+                                        desired.window_height,
+                                        desired.interactive,
+                                        applied.placement.x,
+                                        applied.placement.y,
+                                        applied.placement.width,
+                                        applied.placement.height,
+                                        if anchor.is_some() { " (dragged anchor)" } else { " (bottom-centre)" },
+                                    );
+                                }
+                            });
+                        }
+                        Err(error) => {
+                            if host
+                                .read_with(cx, |host, _| {
+                                    host.overlay_window == Some(window)
+                                        && host.overlay_layout_applied == Some(desired)
+                                        && host.overlay_anchor_applied == anchor
+                                })
+                                .unwrap_or(false)
+                            {
+                                tracing::warn!("overlay layout could not be applied: {error}");
+                            }
+                        }
                     }
-                    Ok(Err(error)) => {
-                        tracing::warn!("overlay layout could not be applied: {error}");
-                    }
-                    Err(error) => {
-                        tracing::warn!("overlay layout window update failed: {error}");
-                    }
-                }
+                })
+                .detach();
             }
-            self.overlay_layout_applied = Some(desired);
         }
         #[cfg(not(target_os = "windows"))]
         {
@@ -1122,7 +1260,6 @@ impl Host {
                     tracing::warn!("overlay layout could not be applied: {error}");
                 }
             }
-            self.overlay_layout_applied = Some(desired);
         }
     }
 
@@ -1137,68 +1274,168 @@ impl Host {
     }
 
     /// Start a new dictation from the overlay's New dictation button or the
-    /// collapsed microphone. A second click before the core leaves Idle is
-    /// ignored so a double click cannot start and stop the new take.
+    /// collapsed microphone. `Idle` is the normal case; `Error` is accepted
+    /// because a failed take has ended and the core allows a fresh start from
+    /// it (the error card's buttons must work). A second click before the
+    /// core leaves that resting phase is ignored so a double click cannot
+    /// start and stop the new take.
     pub fn overlay_start_dictation(&mut self, cx: &mut Context<Self>) {
-        if !self.overlay_actionable()
+        if !(self.overlay_actionable()
+            || (self.settings.inject == InjectMode::Overlay
+                && matches!(self.overlay_mode, OverlayMode::IdleMic)))
             || self.overlay_start_pending
-            || !matches!(self.snapshot.phase, Phase::Idle)
+            || !matches!(self.snapshot.phase, Phase::Idle | Phase::Error)
         {
             return;
         }
         self.overlay_start_pending = true;
         self.overlay_start_at = Some(cx.background_executor().now());
-        self.overlay_hovered = false;
         self.core.command(CoreCommand::Toggle);
         tracing::info!("overlay requested a new dictation");
         cx.notify();
     }
 
-    /// Hover expands a collapsed overlay; leaving collapses it again once the
-    /// timeout has elapsed. While hovered, the timeout never collapses a
-    /// panel the user is reading.
-    pub fn overlay_hover(&mut self, hovered: bool, cx: &mut Context<Self>) {
-        if !self.overlay_actionable() {
+    /// The user pressed the left button on the collapsed microphone. Nothing
+    /// opens yet: release without moving expands the card, while movement past
+    /// [`overlay::OVERLAY_MIC_DRAG_THRESHOLD`] turns the gesture into a drag.
+    pub fn overlay_mic_pointer_down(
+        &mut self,
+        position: Point<Pixels>,
+        _window_origin: Point<Pixels>,
+        _cx: &mut Context<Self>,
+    ) {
+        if !self.overlay_mic_target() {
             return;
         }
-        let now = cx.background_executor().now();
-        let mut changed = false;
-        if hovered {
-            if !self.overlay_hovered {
-                self.overlay_hovered = true;
-            }
-            if self.overlay_collapsed {
-                self.overlay_collapsed = false;
-                changed = true;
-            }
-        } else {
-            self.overlay_hovered = false;
-            if !self.overlay_collapsed && self.overlay_collapse_at.is_some_and(|at| now >= at) {
-                self.overlay_collapsed = true;
-                changed = true;
-            }
+        self.overlay_mic_press = Some(OverlayMicPress {
+            grab: (position.x.as_f32(), position.y.as_f32()),
+            moved: false,
+        });
+    }
+
+    /// Follow the pointer with the collapsed microphone window. The window
+    /// origin comes from GPUI's latest window bounds; using it plus the local
+    /// grab offset keeps the drag stable even when several moves coalesce
+    /// before Windows reports the previous position.
+    pub fn overlay_mic_pointer_moved(
+        &mut self,
+        position: Point<Pixels>,
+        window_origin: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mut press) = self.overlay_mic_press else {
+            return;
+        };
+        if !self.overlay_mic_target() {
+            self.overlay_mic_press = None;
+            return;
         }
-        if changed {
-            self.sync_overlay_layout(cx);
+        let dx = position.x.as_f32() - press.grab.0;
+        let dy = position.y.as_f32() - press.grab.1;
+        if !press.moved && dx.hypot(dy) < overlay::OVERLAY_MIC_DRAG_THRESHOLD {
+            return;
+        }
+        press.moved = true;
+        self.overlay_mic_press = Some(press);
+        let layout = self.desired_overlay_layout();
+        // Windows reports the measured native anchor. GPUI's window origin can
+        // differ from GetWindowRect by the invisible popup resize border, which
+        // would make the dropped microphone lag the pointer by that offset.
+        // Headless probes and non-Windows backends fall back to window bounds.
+        let base = self
+            .overlay_native_anchor
+            .unwrap_or(overlay::OverlayAnchor {
+                x: window_origin.x.as_f32() + layout.window_width / 2.0,
+                y: window_origin.y.as_f32() + layout.window_height,
+            });
+        let anchor = overlay::OverlayAnchor {
+            x: base.x + dx,
+            y: base.y + dy,
+        };
+        if self.overlay_anchor != Some(anchor) {
+            self.overlay_anchor = Some(anchor);
+            self.sync_overlay_layout_deferred(cx);
             cx.notify();
         }
     }
 
-    /// Any pointer movement over the interactive overlay counts as hover. This
-    /// covers the frame after a collapse where the pointer is already over the
-    /// microphone, and expands as soon as the user moves onto it.
-    pub fn overlay_pointer_moved(&mut self, cx: &mut Context<Self>) {
-        if !self.overlay_actionable() {
+    /// Release the left button on the collapsed microphone: a click expands
+    /// the result card again, a completed drag leaves the microphone where it
+    /// was dropped. Hover never opens or collapses the card.
+    pub fn overlay_mic_pointer_up(&mut self, cx: &mut Context<Self>) {
+        let Some(press) = self.overlay_mic_press.take() else {
+            return;
+        };
+        if press.moved {
+            cx.notify();
+        } else if matches!(self.overlay_mode, OverlayMode::IdleMic) {
+            self.overlay_start_dictation(cx);
+        } else {
+            self.overlay_expand_from_mic(cx);
+        }
+    }
+
+    /// A release outside the microphone or a new press elsewhere abandons the
+    /// gesture without opening anything; any drag distance already applied is
+    /// kept so the microphone never snaps back mid-gesture.
+    pub fn overlay_mic_pointer_cancel(&mut self, cx: &mut Context<Self>) {
+        if self.overlay_mic_press.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn overlay_expand_from_mic(&mut self, cx: &mut Context<Self>) {
+        if !self.overlay_actionable() || !self.overlay_collapsed {
             return;
         }
-        if !self.overlay_hovered || self.overlay_collapsed {
-            self.overlay_hovered = true;
-            if self.overlay_collapsed {
-                self.overlay_collapsed = false;
-                self.sync_overlay_layout(cx);
-                cx.notify();
-            }
+        let now = cx.background_executor().now();
+        let secs = self.settings.overlay_collapse_secs.max(1);
+        self.overlay_collapsed = false;
+        self.overlay_collapse_at = Some(now + Duration::from_secs(secs));
+        self.overlay_mic_press = None;
+        self.sync_overlay_layout_deferred(cx);
+        cx.notify();
+    }
+
+    /// Apply a layout change requested from a pointer event after that event's
+    /// window borrow ends. The headless and Linux paths resize the GPUI window
+    /// in place, which cannot be nested inside the window currently dispatching
+    /// the click or drag.
+    fn sync_overlay_layout_deferred(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |host, cx| {
+            let _ = host.update(cx, |host, cx| host.sync_overlay_layout(cx));
+        })
+        .detach();
+    }
+
+    /// The right-hand X on an active card. In overlay mode a dictation that
+    /// is still connecting/recording is cancelled without transcription,
+    /// copying or history; a local Whisper `Transcribing…` card keeps its
+    /// local-only finalisation cancel. The pending guard stops a double click
+    /// from queueing the command twice before the phase returns to Idle.
+    pub fn overlay_cancel_active(&mut self, cx: &mut Context<Self>) {
+        let local_final = self.settings.engine == Engine::Whisper
+            && self.snapshot.phase == Phase::Finalising
+            && matches!(self.overlay_mode, OverlayMode::Transcribing);
+        let overlay_dictation = self.settings.inject == InjectMode::Overlay
+            && matches!(self.snapshot.phase, Phase::Connecting | Phase::Recording)
+            && matches!(
+                self.overlay_mode,
+                OverlayMode::Preparing | OverlayMode::Listening
+            );
+        if self.overlay_cancel_pending || !(local_final || overlay_dictation) {
+            return;
         }
+        self.overlay_cancel_pending = true;
+        self.overlay_mic_press = None;
+        if local_final {
+            self.core.command(CoreCommand::CancelTranscription);
+            tracing::info!("overlay requested cancellation of the local transcription");
+        } else {
+            self.core.command(CoreCommand::CancelDictation);
+            tracing::info!("overlay requested cancellation of the dictation");
+        }
+        cx.notify();
     }
 
     fn push_tray_state(&self) {
@@ -1328,7 +1565,7 @@ impl Host {
             // A finish timeout, settings change or quit while this request sat
             // in the effect queue makes it stale: never map an overlay for a
             // host that no longer wants one.
-            let (wanted, quitting, active, already_open, fail_input_region) = host.read_with(
+            let (wanted, quitting, active, already_open, _fail_input_region) = host.read_with(
                 &*cx,
                 |host, _| {
                     (
@@ -1353,68 +1590,220 @@ impl Host {
             let opening = open_overlay_window(&host, cx);
             cx.spawn(async move |cx| {
                 let opened = opening.await;
-                // Revalidate, apply the native overlay setup and assign the
-                // handle in one host update: there is no await between the
-                // stale check and the Windows show-after-styling step, so a
-                // request that went stale while the window was being created
-                // can never flash a mapped overlay.
-                host.update(cx, |host, cx| {
-                    host.overlay_open_scheduled = false;
-                    match opened {
-                        Ok(window) => {
-                            if !host.overlay_should_show() || host.overlay_window.is_some() {
-                                // Stale by the time the window was built: remove
-                                // it so a quit/phase change cannot leave a mapped
-                                // layer behind.
+                #[cfg(target_os = "windows")]
+                {
+                    use crate::overlay_windows;
+
+                    let window = match opened {
+                        Ok(window) => window,
+                        Err(error) => {
+                            host.update(cx, |host, cx| {
+                                host.overlay_open_scheduled = false;
+                                host.overlay_error = Some(error.to_string());
+                                host.overlay_failed_mode = Some(host.overlay_mode.clone());
+                                tracing::warn!("overlay unavailable: {error}");
+                                cx.notify();
+                            });
+                            return;
+                        }
+                    };
+
+                    // Read the current request from the host, then release
+                    // its lease. Native Win32 placement and visibility calls
+                    // raise synchronous move/resize/visibility notifications;
+                    // they must run with no GPUI App borrow held, otherwise
+                    // GPUI's callbacks fail with "RefCell already borrowed".
+                    let mut wanted = false;
+                    let mut quitting = false;
+                    let mut active = false;
+                    let mut already_open = false;
+                    let mut desired = overlay::OverlayLayout::STANDARD;
+                    let mut anchor = None;
+                    let mut fail_input_region = false;
+                    let mut is_test = false;
+                    host.update(cx, |host, cx| {
+                        wanted = host.overlay_should_show();
+                        quitting = host.quitting;
+                        active = host.overlay_mode.is_visible();
+                        already_open = host.overlay_window.is_some();
+                        desired = host.desired_overlay_layout();
+                        anchor = host.overlay_anchor;
+                        fail_input_region = host.overlay_input_region_failure;
+                        is_test = cx.is_test();
+                    });
+                    if !wanted || quitting || !active || already_open {
+                        // Stale by the time the window was built: remove it
+                        // outside the host lease so a quit/phase change cannot
+                        // leave a mapped window behind.
+                        let _ = window.update(cx, |_, window, _| {
+                            overlay_windows::hide_overlay_window(window);
+                            window.remove_window();
+                        });
+                        host.update(cx, |host, cx| {
+                            host.overlay_open_scheduled = false;
+                            if !host.quitting && host.overlay_mode.is_visible() {
+                                tracing::info!("discarding a stale overlay open request");
+                            }
+                            cx.notify();
+                        });
+                        return;
+                    }
+
+                    // Headless probes have no HWND; they only exercise the
+                    // simulated input-region failure seam. Production reads
+                    // the raw HWND in a short window update and applies the
+                    // layered attributes, native styles, size, position and
+                    // show while no GPUI App borrow is held.
+                    let prepared: anyhow::Result<Option<overlay_windows::OverlayApplied>> = if is_test {
+                        if fail_input_region {
+                            Err(anyhow::anyhow!(
+                                "overlay input region could not be cleared: simulated failure"
+                            ))
+                        } else {
+                            Ok(None)
+                        }
+                    } else {
+                        match window.update(cx, |_, window, _| {
+                            overlay_windows::overlay_window_hwnd(window)
+                        }) {
+                            Ok(Ok(hwnd)) => overlay_windows::apply_overlay_hwnd_layout(
+                                hwnd,
+                                desired.interactive,
+                                desired.window_width,
+                                desired.window_height,
+                                anchor,
+                            )
+                            .map(Some),
+                            Ok(Err(error)) => Err(error),
+                            Err(error) => Err(anyhow::anyhow!(
+                                "overlay native window could not be read: {error}"
+                            )),
+                        }
+                    };
+
+                    match prepared {
+                        Ok(applied) => {
+                            // Publish the handle only after the native window
+                            // passed the style/opacity/visibility checks.
+                            let mut accepted = false;
+                            host.update(cx, |host, cx| {
+                                host.overlay_open_scheduled = false;
+                                if host.overlay_should_show() && host.overlay_window.is_none() {
+                                    host.overlay_window = Some(window);
+                                    host.overlay_error = None;
+                                    host.overlay_failed_mode = None;
+                                    host.overlay_layout_applied = Some(desired);
+                                    host.overlay_anchor_applied = anchor;
+                                    host.overlay_native_anchor =
+                                        applied.map(|applied| applied.logical_anchor());
+                                    accepted = true;
+                                }
+                                cx.notify();
+                            });
+                            if accepted {
+                                if let Some(applied) = applied {
+                                    tracing::info!(
+                                        "overlay native window ready: topmost, non-activating, layered alpha {}; dpi {}, bottom-centre at ({}, {}) {}x{} physical px{}",
+                                        overlay_windows::OVERLAY_LAYERED_ALPHA,
+                                        applied.dpi,
+                                        applied.placement.x,
+                                        applied.placement.y,
+                                        applied.placement.width,
+                                        applied.placement.height,
+                                        if applied.monitor_primary {
+                                            " on the primary monitor"
+                                        } else {
+                                            ""
+                                        }
+                                    );
+                                }
+                                tracing::info!(
+                                    "overlay shown: Windows topmost tool window (non-activating, layered)"
+                                );
+                                // A hover/layout change during the native call
+                                // may have left a newer request queued.
+                                host.update(cx, |host, cx| host.sync_overlay_layout(cx));
+                            } else {
                                 let _ = window.update(cx, |_, window, _| {
-                                    #[cfg(target_os = "windows")]
-                                    crate::overlay_windows::hide_overlay_window(window);
+                                    overlay_windows::hide_overlay_window(window);
                                     window.remove_window();
                                 });
                                 tracing::info!("discarding a stale overlay open request");
-                            } else {
-                                match prepare_overlay_window(window, cx, fail_input_region) {
-                                    Ok(()) => {
-                                        host.overlay_window = Some(window);
-                                        host.overlay_error = None;
-                                        host.overlay_failed_mode = None;
-                                        host.overlay_layout_applied = None;
-                                        #[cfg(target_os = "windows")]
-                                        tracing::info!(
-                                            "overlay shown: Windows topmost tool window (non-activating, click-through)"
-                                        );
-                                        #[cfg(not(target_os = "windows"))]
-                                        tracing::info!(
-                                            "overlay shown: layer-shell namespace {} (focus false, keyboard interactivity none)",
-                                            overlay::OVERLAY_NAMESPACE
-                                        );
-                                        host.sync_overlay_layout(cx);
-                                    }
-                                    Err(error) => {
-                                        // A failed setup leaves no mapped
-                                        // overlay behind: hide/remove the
-                                        // window we just created.
-                                        let _ = window.update(cx, |_, window, _| {
-                                            #[cfg(target_os = "windows")]
-                                            crate::overlay_windows::hide_overlay_window(window);
-                                            window.remove_window();
-                                        });
-                                        host.overlay_error = Some(error.to_string());
-                                        host.overlay_failed_mode =
-                                            Some(host.overlay_mode.clone());
-                                        tracing::warn!("overlay unavailable: {error}");
-                                    }
-                                }
                             }
                         }
                         Err(error) => {
-                            host.overlay_error = Some(error.to_string());
-                            host.overlay_failed_mode = Some(host.overlay_mode.clone());
-                            tracing::warn!("overlay unavailable: {error}");
+                            let _ = window.update(cx, |_, window, _| {
+                                overlay_windows::hide_overlay_window(window);
+                                window.remove_window();
+                            });
+                            host.update(cx, |host, cx| {
+                                host.overlay_open_scheduled = false;
+                                host.overlay_error = Some(error.to_string());
+                                host.overlay_failed_mode = Some(host.overlay_mode.clone());
+                                tracing::warn!("overlay unavailable: {error}");
+                                cx.notify();
+                            });
                         }
                     }
-                    cx.notify();
-                });
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    // Revalidate, apply the native overlay setup and assign the
+                    // handle in one host update: there is no await between the
+                    // stale check and the layer-shell setup, so a request that
+                    // went stale while the window was being created can never
+                    // flash a mapped layer.
+                    host.update(cx, |host, cx| {
+                        host.overlay_open_scheduled = false;
+                        match opened {
+                            Ok(window) => {
+                                if !host.overlay_should_show() || host.overlay_window.is_some() {
+                                    // Stale by the time the window was built: remove
+                                    // it so a quit/phase change cannot leave a mapped
+                                    // layer behind.
+                                    let _ = window.update(cx, |_, window, _| {
+                                        window.remove_window();
+                                    });
+                                    tracing::info!("discarding a stale overlay open request");
+                                } else {
+                                    match prepare_overlay_window(window, cx, _fail_input_region) {
+                                        Ok(()) => {
+                                            host.overlay_window = Some(window);
+                                            host.overlay_error = None;
+                                            host.overlay_failed_mode = None;
+                                            host.overlay_layout_applied = None;
+                                            host.overlay_anchor_applied = None;
+                                            host.overlay_native_anchor = None;
+                                            tracing::info!(
+                                                "overlay shown: layer-shell namespace {} (focus false, keyboard interactivity none)",
+                                                overlay::OVERLAY_NAMESPACE
+                                            );
+                                            host.sync_overlay_layout(cx);
+                                        }
+                                        Err(error) => {
+                                            // A failed setup leaves no mapped
+                                            // overlay behind: remove the window
+                                            // we just created.
+                                            let _ = window.update(cx, |_, window, _| {
+                                                window.remove_window();
+                                            });
+                                            host.overlay_error = Some(error.to_string());
+                                            host.overlay_failed_mode =
+                                                Some(host.overlay_mode.clone());
+                                            tracing::warn!("overlay unavailable: {error}");
+                                        }
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                host.overlay_error = Some(error.to_string());
+                                host.overlay_failed_mode = Some(host.overlay_mode.clone());
+                                tracing::warn!("overlay unavailable: {error}");
+                            }
+                        }
+                        cx.notify();
+                    });
+                }
             })
             .detach();
         });
@@ -1428,6 +1817,8 @@ impl Host {
             return;
         };
         self.overlay_layout_applied = None;
+        self.overlay_anchor_applied = None;
+        self.overlay_native_anchor = None;
         if window
             .update(cx, |_, window, _| {
                 #[cfg(target_os = "windows")]
@@ -1499,6 +1890,8 @@ impl Host {
         {
             self.overlay_window = None;
             self.overlay_layout_applied = None;
+            self.overlay_anchor_applied = None;
+            self.overlay_native_anchor = None;
             tracing::info!("overlay window closed");
             // If the overlay still has something to show, recreate it;
             // otherwise it stays closed until the next state.
@@ -1587,6 +1980,17 @@ impl Host {
 
     pub fn overlay_collapse_at(&self) -> Option<Instant> {
         self.overlay_collapse_at
+    }
+
+    /// The moved bottom-centre anchor, or `None` for the default position.
+    pub fn overlay_anchor(&self) -> Option<overlay::OverlayAnchor> {
+        self.overlay_anchor
+    }
+
+    /// Whether the local-transcription cancel click is waiting for the core
+    /// to leave Finalising.
+    pub fn overlay_cancel_pending(&self) -> bool {
+        self.overlay_cancel_pending
     }
 
     pub fn overlay_is_actionable(&self) -> bool {
@@ -2032,19 +2436,29 @@ impl Host {
         }
         if previous.inject != self.settings.inject
             && self.settings.inject != InjectMode::Overlay
-            && self.overlay_mode.is_overlay_actionable()
+            && (self.overlay_mode.is_overlay_actionable()
+                || matches!(self.overlay_mode, OverlayMode::IdleMic))
         {
             // Leaving overlay mode dismisses the persistent overlay result /
-            // error / no-speech card; the next take uses the new mode.
+            // error / no-speech card and the standby microphone; the next take
+            // uses the new mode.
             self.overlay_mode = OverlayMode::Hidden;
             self.overlay_until = None;
             self.overlay_result = None;
             self.overlay_collapsed = false;
             self.overlay_collapse_at = None;
-            self.overlay_hovered = false;
+            self.overlay_mic_press = None;
             self.overlay_start_pending = false;
             self.overlay_start_at = None;
             self.hide_overlay(cx);
+        }
+        if self.settings.inject == InjectMode::Overlay
+            && matches!(self.overlay_mode, OverlayMode::Hidden)
+            && matches!(self.snapshot.phase, Phase::Idle | Phase::Error)
+        {
+            // Selecting overlay injection shows the microphone immediately,
+            // including the first settings snapshot at app startup.
+            self.enter_idle_mic();
         }
         if previous.overlay_collapse_secs != self.settings.overlay_collapse_secs
             && self.overlay_collapse_at.is_some()
@@ -2053,6 +2467,7 @@ impl Host {
             self.overlay_collapse_at =
                 Some(cx.background_executor().now() + Duration::from_secs(secs));
         }
+        self.sync_overlay(cx);
         self.sync_overlay_layout(cx);
         cx.notify();
     }
@@ -2066,13 +2481,13 @@ impl Host {
             return;
         }
         let shortcut = shortcut::parse_or_default(&self.settings.shortcut);
-        if self.hotkey_shortcut == Some(shortcut) {
+        if hotkey_registration_current(self.hotkey.is_some(), self.hotkey_shortcut, shortcut) {
             return;
         }
         if let Some(mut hotkey) = self.hotkey.take() {
             hotkey.stop();
         }
-        self.hotkey_shortcut = Some(shortcut);
+        self.hotkey_shortcut = None;
         self.shortcut_error = None;
         let events = self.events_tx.clone();
         let config = HotkeyConfig::default().with_shortcut(shortcut);
@@ -2084,12 +2499,14 @@ impl Host {
         }) {
             Ok(hotkey) => {
                 self.hotkey = Some(hotkey);
+                self.hotkey_shortcut = Some(shortcut);
                 tracing::info!(
                     shortcut = shortcut.as_str(),
                     "global dictation hotkey registered"
                 );
             }
             Err(error) => {
+                self.hotkey_shortcut = None;
                 self.shortcut_error = Some(error.to_string());
                 tracing::warn!(
                     shortcut = shortcut.as_str(),
@@ -2223,6 +2640,19 @@ impl Host {
     }
 }
 
+/// Whether the production hot-key registration already satisfies `wanted`.
+/// A previous attempt that failed leaves no running registration, so saving
+/// the same shortcut again (or resetting to the default) must retry instead
+/// of returning early on a stale recorded shortcut.
+#[cfg(windows)]
+fn hotkey_registration_current(
+    running: bool,
+    registered: Option<Shortcut>,
+    wanted: Shortcut,
+) -> bool {
+    running && registered == Some(wanted)
+}
+
 /// Open the main window outside any `Host` lease. `gpui_kit::open_window`
 /// builds the window on a later turn of the foreground loop and the view reads
 /// the host, so the caller must not be inside `host.update`; the returned task
@@ -2312,6 +2742,7 @@ fn open_overlay_window(host: &Entity<Host>, cx: &mut App) -> Task<anyhow::Result
 ///   no HWND; production windows always expose one, and the simulated-failure
 ///   seam still fails under the test backend so probes keep exercising
 ///   cleanup.
+#[cfg(not(target_os = "windows"))]
 fn prepare_overlay_window(
     window: AnyWindowHandle,
     cx: &mut Context<Host>,
@@ -2442,6 +2873,26 @@ mod tests {
         assert!(launch.background);
         let bare = Launch::parse([std::ffi::OsString::from("--ignored")]);
         assert!(!bare.background);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_failed_hotkey_registration_is_not_mistaken_for_a_running_one() {
+        use warp_scribe_core::shortcut::Shortcut;
+
+        let wanted = Shortcut::parse("ctrl+shift+space").unwrap();
+        assert!(hotkey_registration_current(true, Some(wanted), wanted));
+        assert!(
+            !hotkey_registration_current(false, Some(wanted), wanted),
+            "a failed start leaves no registration, so the same shortcut must be retried"
+        );
+        assert!(!hotkey_registration_current(false, None, wanted));
+        assert!(!hotkey_registration_current(true, None, wanted));
+        assert!(!hotkey_registration_current(
+            true,
+            Some(Shortcut::parse("f9").unwrap()),
+            wanted
+        ));
     }
 
     #[test]

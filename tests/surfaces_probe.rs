@@ -27,15 +27,16 @@ use warp_scribe::host::{
 };
 use warp_scribe::overlay::{
     BAND_METER_HEIGHT, BAND_WIDTH, COPIED_MS, DONE_MS, ERROR_MS, NO_SPEECH_MS,
-    OVERLAY_BATCH_CARD_HEIGHT, OVERLAY_BATCH_CARD_WIDTH, OVERLAY_CARD_HEIGHT, OVERLAY_CARD_WIDTH,
-    OverlayMode, OverlayPolicy, OverlayView, TRANSCRIBING_DOT_COUNT,
+    OVERLAY_BATCH_CANCEL_CARD_WIDTH, OVERLAY_BATCH_CARD_HEIGHT, OVERLAY_BATCH_CARD_WIDTH,
+    OVERLAY_CARD_HEIGHT, OVERLAY_CARD_WIDTH, OVERLAY_MIC_HEIGHT, OVERLAY_MIC_WIDTH, OverlayMode,
+    OverlayPolicy, OverlayView, TRANSCRIBING_DOT_COUNT,
 };
 use warp_scribe::tray::TrayPhase;
 use warp_scribe::ui::window::MainWindow;
 use warp_scribe_core::paths::{Env, Paths};
 use warp_scribe_core::session::Phase;
 use warp_scribe_core::settings::{
-    DictationMode, InjectMode, Settings, SettingsSnapshot, WindowBox,
+    DictationMode, Engine, InjectMode, Settings, SettingsSnapshot, WindowBox,
 };
 use warpui_kit_core::about::{self, AppId};
 
@@ -2063,6 +2064,158 @@ fn delivered_takes_choose_done_or_copied_from_last_outcome_and_dismiss(cx: &mut 
 }
 
 #[gpui_kit::gpui::test]
+fn overlay_mode_keeps_the_microphone_visible_at_startup_idle_and_after_cancel(
+    cx: &mut TestAppContext,
+) {
+    let overlay_settings = Settings {
+        inject: InjectMode::Overlay,
+        overlay_collapse_secs: 2,
+        ..Settings::default()
+    };
+    let core = FakeCore::new();
+    core.set_settings_snapshot(snapshot_of(&overlay_settings));
+    let probe = start_probe(
+        cx,
+        Launch { background: true },
+        OverlayPolicy::WaylandLayerShell,
+        core,
+    );
+    pump(cx);
+    assert_eq!(mode(&probe, cx), OverlayMode::IdleMic);
+    assert!(probe.host.read_with(cx, |host, _| host.overlay_collapsed()));
+    assert_eq!(
+        probe.host.read_with(cx, |host, _| host.overlay_anchor()),
+        None
+    );
+    let overlay = overlay_window(&probe, cx).expect("overlay mic is shown at startup");
+    let mut view = VisualTestContext::from_window(overlay, cx);
+    view.run_until_parked();
+    view.update(|window, cx| drop(window.draw(cx)));
+    let mic = view
+        .debug_bounds("scribe-overlay-mic")
+        .expect("standby mic draws");
+    assert!(view.debug_bounds("scribe-overlay-result-text").is_none());
+    assert!(
+        view.debug_bounds("scribe-overlay-cancel-transcription")
+            .is_none()
+    );
+    assert!(probe.core.commands().is_empty());
+
+    // Hover on the standby microphone neither opens a card nor starts a take.
+    view.simulate_mouse_move(
+        mic.center(),
+        None::<gpui::MouseButton>,
+        Modifiers::default(),
+    );
+    view.run_until_parked();
+    view.update(|window, cx| drop(window.draw(cx)));
+    assert_eq!(mode(&probe, cx), OverlayMode::IdleMic);
+    assert!(probe.core.commands().is_empty());
+
+    // Dragging moves the standby microphone without starting dictation.
+    let start = mic.center();
+    let origin_before = view.update(|window, _| window.bounds().origin);
+    let moved = Point {
+        x: start.x + px(8.),
+        y: start.y,
+    };
+    view.simulate_mouse_down(start, gpui::MouseButton::Left, Modifiers::default());
+    view.run_until_parked();
+    view.simulate_mouse_move(moved, Some(gpui::MouseButton::Left), Modifiers::default());
+    view.run_until_parked();
+    let dragged = probe
+        .host
+        .read_with(cx, |host, _| host.overlay_anchor())
+        .expect("idle mic drag records an anchor");
+    assert!((dragged.x - (origin_before.x.as_f32() + 8.0 + OVERLAY_MIC_WIDTH / 2.0)).abs() < 0.01);
+    view.simulate_mouse_up(moved, gpui::MouseButton::Left, Modifiers::default());
+    view.run_until_parked();
+    view.update(|window, cx| drop(window.draw(cx)));
+    assert_eq!(mode(&probe, cx), OverlayMode::IdleMic);
+    assert_eq!(
+        probe.host.read_with(cx, |host, _| host.overlay_anchor()),
+        Some(dragged)
+    );
+    assert!(probe.core.commands().is_empty());
+
+    // A still click on the standby microphone asks for exactly one new take.
+    click(&mut view, "scribe-overlay-mic");
+    assert_eq!(probe.core.commands(), vec![CoreCommand::Toggle]);
+    click(&mut view, "scribe-overlay-mic");
+    assert_eq!(
+        probe.core.commands(),
+        vec![CoreCommand::Toggle],
+        "the pending guard stops a double click"
+    );
+
+    // The real core starts the take: the mic becomes the click-through
+    // listening card at the same dragged anchor.
+    probe.core.set_phase(Phase::Recording);
+    pump(cx);
+    assert_eq!(mode(&probe, cx), OverlayMode::Listening);
+    assert_eq!(
+        probe.host.read_with(cx, |host, _| host.overlay_anchor()),
+        Some(dragged)
+    );
+
+    // A take ending without a result (for example a cancelled connecting
+    // attempt) returns to the standby mic, not to an empty hidden overlay.
+    probe.core.set_snapshot(CoreSnapshot {
+        phase: Phase::Idle,
+        ..Default::default()
+    });
+    pump(cx);
+    assert_eq!(mode(&probe, cx), OverlayMode::IdleMic);
+    assert!(probe.host.read_with(cx, |host, _| host.overlay_collapsed()));
+    assert!(overlay_window(&probe, cx).is_some());
+
+    // Leaving overlay injection hides the microphone; selecting overlay
+    // again brings it back immediately while the core is idle.
+    let clipboard_settings = Settings {
+        inject: InjectMode::Clipboard,
+        ..overlay_settings.clone()
+    };
+    probe
+        .core
+        .push_update(CoreUpdate::SettingsUpdated(snapshot_of(
+            &clipboard_settings,
+        )));
+    pump(cx);
+    assert_eq!(mode(&probe, cx), OverlayMode::Hidden);
+    assert!(overlay_window(&probe, cx).is_none());
+
+    probe
+        .core
+        .push_update(CoreUpdate::SettingsUpdated(snapshot_of(&overlay_settings)));
+    pump(cx);
+    assert_eq!(mode(&probe, cx), OverlayMode::IdleMic);
+    let overlay = overlay_window(&probe, cx).expect("reselecting overlay shows the mic");
+    let mut view = VisualTestContext::from_window(overlay, cx);
+    view.run_until_parked();
+    view.update(|window, cx| drop(window.draw(cx)));
+    assert!(view.debug_bounds("scribe-overlay-mic").is_some());
+
+    // show_popup=false hides the mic but keeps the overlay standby state so
+    // enabling popups again restores it without another settings change.
+    let no_popup = Settings {
+        show_popup: false,
+        ..overlay_settings.clone()
+    };
+    probe
+        .core
+        .push_update(CoreUpdate::SettingsUpdated(snapshot_of(&no_popup)));
+    pump(cx);
+    assert_eq!(mode(&probe, cx), OverlayMode::IdleMic);
+    assert!(overlay_window(&probe, cx).is_none());
+    probe
+        .core
+        .push_update(CoreUpdate::SettingsUpdated(snapshot_of(&overlay_settings)));
+    pump(cx);
+    assert_eq!(mode(&probe, cx), OverlayMode::IdleMic);
+    assert!(overlay_window(&probe, cx).is_some());
+}
+
+#[gpui_kit::gpui::test]
 fn overlay_mode_result_card_collapses_expands_copies_and_starts_a_new_take(
     cx: &mut TestAppContext,
 ) {
@@ -2121,15 +2274,43 @@ fn overlay_mode_result_card_collapses_expands_copies_and_starts_a_new_take(
     assert!(view.debug_bounds("scribe-overlay-result-text").is_none());
     assert!(view.debug_bounds("scribe-overlay-copy").is_none());
 
-    // Hover expands it again without discarding the result.
-    probe
-        .host
-        .update(cx, |host, cx| host.overlay_hover(true, cx));
+    // Hovering the collapsed microphone never opens the card.
+    let mic_bounds = view.debug_bounds("scribe-overlay-mic").expect("mic draws");
+    view.simulate_mouse_move(
+        mic_bounds.center(),
+        None::<gpui::MouseButton>,
+        Modifiers::default(),
+    );
+    view.run_until_parked();
+    view.update(|window, cx| drop(window.draw(cx)));
+    assert!(probe.host.read_with(cx, |host, _| host.overlay_collapsed()));
+    assert!(view.debug_bounds("scribe-overlay-result-text").is_none());
+    assert!(view.debug_bounds("scribe-overlay-mic").is_some());
+
+    // A click on the microphone expands it again without discarding the
+    // result. It does not start a new dictation by itself.
+    let toggles_before = probe
+        .core
+        .commands()
+        .iter()
+        .filter(|command| **command == CoreCommand::Toggle)
+        .count();
+    click(&mut view, "scribe-overlay-mic");
     view.run_until_parked();
     view.update(|window, cx| drop(window.draw(cx)));
     assert!(!probe.host.read_with(cx, |host, _| host.overlay_collapsed()));
     assert!(view.debug_bounds("scribe-overlay-result-text").is_some());
     assert!(view.debug_bounds("scribe-overlay-new-dictation").is_some());
+    assert_eq!(
+        probe
+            .core
+            .commands()
+            .iter()
+            .filter(|command| **command == CoreCommand::Toggle)
+            .count(),
+        toggles_before,
+        "opening the collapsed card is a click, not a new recording"
+    );
 
     // Copy writes the transcript to the clipboard again.
     let copy_bounds = view
@@ -2150,34 +2331,23 @@ fn overlay_mode_result_card_collapses_expands_copies_and_starts_a_new_take(
         Some("hello overlay result")
     );
 
-    // Leaving after the timeout collapses it again; the microphone click asks
-    // the core for exactly one new take.
-    probe
-        .host
-        .update(cx, |host, cx| host.overlay_hover(false, cx));
+    // Hover does not keep the card open or collapse it early; the click reset
+    // the configured timeout, and expiry alone collapses it again.
+    advance(cx, Duration::from_millis(1_500));
+    assert!(!probe.host.read_with(cx, |host, _| host.overlay_collapsed()));
+    advance(cx, Duration::from_millis(700));
+    assert!(probe.host.read_with(cx, |host, _| host.overlay_collapsed()));
     view.run_until_parked();
     view.update(|window, cx| drop(window.draw(cx)));
-    assert!(probe.host.read_with(cx, |host, _| host.overlay_collapsed()));
-    let toggles_before = probe
-        .core
-        .commands()
-        .iter()
-        .filter(|command| **command == CoreCommand::Toggle)
-        .count();
+    assert!(view.debug_bounds("scribe-overlay-mic").is_some());
+    assert!(view.debug_bounds("scribe-overlay-result-text").is_none());
+
+    // New dictation asks the core for exactly one new take; a second click
+    // before the core leaves Idle is guarded.
     click(&mut view, "scribe-overlay-mic");
-    let toggles_after = probe
-        .core
-        .commands()
-        .iter()
-        .filter(|command| **command == CoreCommand::Toggle)
-        .count();
-    assert_eq!(
-        toggles_after,
-        toggles_before + 1,
-        "one microphone click requests one new take"
-    );
-    // A second click while the core has not left Idle is ignored.
-    click(&mut view, "scribe-overlay-mic");
+    view.run_until_parked();
+    view.update(|window, cx| drop(window.draw(cx)));
+    assert!(!probe.host.read_with(cx, |host, _| host.overlay_collapsed()));
     assert_eq!(
         probe
             .core
@@ -2185,8 +2355,24 @@ fn overlay_mode_result_card_collapses_expands_copies_and_starts_a_new_take(
             .iter()
             .filter(|command| **command == CoreCommand::Toggle)
             .count(),
-        toggles_after
+        toggles_before
     );
+    click(&mut view, "scribe-overlay-new-dictation");
+    let toggles_before = probe
+        .core
+        .commands()
+        .iter()
+        .filter(|command| **command == CoreCommand::Toggle)
+        .count();
+    assert_eq!(toggles_before, 1, "New dictation requests one new take");
+    click(&mut view, "scribe-overlay-new-dictation");
+    let toggles_after = probe
+        .core
+        .commands()
+        .iter()
+        .filter(|command| **command == CoreCommand::Toggle)
+        .count();
+    assert_eq!(toggles_after, toggles_before, "the second click is guarded");
 
     // A fresh take clears the result; its next result can be restarted from
     // the expanded New dictation button too.
@@ -2216,6 +2402,624 @@ fn overlay_mode_result_card_collapses_expands_copies_and_starts_a_new_take(
             .count(),
         toggles_after + 1
     );
+}
+
+#[gpui_kit::gpui::test]
+fn overlay_error_new_dictation_and_mic_buttons_start_a_new_take(cx: &mut TestAppContext) {
+    let settings = Settings {
+        inject: InjectMode::Overlay,
+        overlay_collapse_secs: 2,
+        ..Settings::default()
+    };
+    let core = FakeCore::new();
+    core.set_settings_snapshot(snapshot_of(&settings));
+    let probe = start_probe(
+        cx,
+        Launch { background: true },
+        OverlayPolicy::WaylandLayerShell,
+        core,
+    );
+
+    probe.core.set_snapshot(CoreSnapshot {
+        phase: Phase::Error,
+        last_error: Some("clipboard copy failed".into()),
+        ..Default::default()
+    });
+    pump(cx);
+    assert!(matches!(mode(&probe, cx), OverlayMode::Error { .. }));
+    let overlay = overlay_window(&probe, cx).expect("an overlay error card is interactive");
+    let mut view = VisualTestContext::from_window(overlay, cx);
+    view.run_until_parked();
+    view.update(|window, cx| drop(window.draw(cx)));
+    assert!(view.debug_bounds("scribe-overlay-new-dictation").is_some());
+    let toggles = |probe: &Probe| {
+        probe
+            .core
+            .commands()
+            .iter()
+            .filter(|command| **command == CoreCommand::Toggle)
+            .count()
+    };
+    assert_eq!(toggles(&probe), 0);
+
+    // A failed take rests in Phase::Error; its New dictation action must be
+    // accepted, with the pending guard still stopping a double click.
+    click(&mut view, "scribe-overlay-new-dictation");
+    assert_eq!(toggles(&probe), 1);
+    click(&mut view, "scribe-overlay-new-dictation");
+    assert_eq!(toggles(&probe), 1, "the second click is guarded");
+
+    // If that retry fails again while staying in Error, the pending guard is
+    // cleared immediately rather than swallowing the next click for a second.
+    probe.core.set_snapshot(CoreSnapshot {
+        phase: Phase::Error,
+        last_error: Some("clipboard copy failed again".into()),
+        ..Default::default()
+    });
+    pump(cx);
+    view.run_until_parked();
+    view.update(|window, cx| drop(window.draw(cx)));
+    click(&mut view, "scribe-overlay-new-dictation");
+    assert_eq!(toggles(&probe), 2);
+
+    // After the pending guard and collapse timeout the microphone opens the
+    // error card without starting a take; its New dictation button still
+    // sends the same single Toggle command.
+    advance(cx, Duration::from_millis(1_100));
+    advance(cx, Duration::from_millis(1_000));
+    assert!(probe.host.read_with(cx, |host, _| host.overlay_collapsed()));
+    view.run_until_parked();
+    view.update(|window, cx| drop(window.draw(cx)));
+    assert!(view.debug_bounds("scribe-overlay-mic").is_some());
+    click(&mut view, "scribe-overlay-mic");
+    view.run_until_parked();
+    view.update(|window, cx| drop(window.draw(cx)));
+    assert!(!probe.host.read_with(cx, |host, _| host.overlay_collapsed()));
+    assert_eq!(toggles(&probe), 2);
+    assert!(view.debug_bounds("scribe-overlay-new-dictation").is_some());
+    click(&mut view, "scribe-overlay-new-dictation");
+    assert_eq!(toggles(&probe), 3);
+}
+
+#[gpui_kit::gpui::test]
+fn overlay_fast_single_event_drag_moves_the_microphone_without_starting_dictation(
+    cx: &mut TestAppContext,
+) {
+    let settings = Settings {
+        inject: InjectMode::Overlay,
+        overlay_collapse_secs: 2,
+        ..Settings::default()
+    };
+    let core = FakeCore::new();
+    core.set_settings_snapshot(snapshot_of(&settings));
+    let probe = start_probe(
+        cx,
+        Launch { background: true },
+        OverlayPolicy::WaylandLayerShell,
+        core,
+    );
+    pump(cx);
+    let overlay = overlay_window(&probe, cx).expect("standby microphone is shown");
+    let mut view = VisualTestContext::from_window(overlay, cx);
+    view.run_until_parked();
+    view.update(|window, cx| drop(window.draw(cx)));
+    let mic = view
+        .debug_bounds("scribe-overlay-mic")
+        .expect("standby microphone draws");
+    assert_eq!(
+        (mic.size.width.as_f32(), mic.size.height.as_f32()),
+        (64.0, 64.0)
+    );
+    let start = mic.center();
+    let origin_before = view.update(|window, _| window.bounds().origin);
+    // A single large move that lands far outside the old window rectangle,
+    // immediately followed by release: no intermediate hovered move events.
+    let far = Point {
+        x: start.x - px(173.),
+        y: start.y - px(121.),
+    };
+    view.simulate_mouse_down(start, gpui::MouseButton::Left, Modifiers::default());
+    view.run_until_parked();
+    view.simulate_mouse_move(far, Some(gpui::MouseButton::Left), Modifiers::default());
+    view.simulate_mouse_up(far, gpui::MouseButton::Left, Modifiers::default());
+    view.run_until_parked();
+    view.update(|window, cx| drop(window.draw(cx)));
+    let dragged = probe
+        .host
+        .read_with(cx, |host, _| host.overlay_anchor())
+        .expect("the single fast fling records its drop anchor");
+    assert!(
+        (dragged.x - (origin_before.x.as_f32() - 173.0 + OVERLAY_MIC_WIDTH / 2.0)).abs() < 0.01,
+        "fast horizontal drag reaches the pointer drop point: {dragged:?}"
+    );
+    assert!(
+        (dragged.y - (origin_before.y.as_f32() - 121.0 + OVERLAY_MIC_HEIGHT)).abs() < 0.01,
+        "fast vertical drag reaches the pointer drop point: {dragged:?}"
+    );
+    assert_eq!(mode(&probe, cx), OverlayMode::IdleMic);
+    assert!(
+        probe.core.commands().is_empty(),
+        "a fast drag is never mistaken for a click that starts dictation"
+    );
+    assert!(view.debug_bounds("scribe-overlay-mic").is_some());
+    assert!(
+        view.debug_bounds("scribe-overlay-cancel-dictation")
+            .is_none()
+    );
+}
+
+#[gpui_kit::gpui::test]
+fn overlay_mic_drag_moves_the_anchor_without_opening_or_starting_dictation(
+    cx: &mut TestAppContext,
+) {
+    let settings = Settings {
+        inject: InjectMode::Overlay,
+        overlay_collapse_secs: 2,
+        ..Settings::default()
+    };
+    let core = FakeCore::new();
+    core.set_settings_snapshot(snapshot_of(&settings));
+    let probe = start_probe(
+        cx,
+        Launch { background: true },
+        OverlayPolicy::WaylandLayerShell,
+        core,
+    );
+    probe.core.set_phase(Phase::Recording);
+    pump(cx);
+    probe
+        .core
+        .push_update(CoreUpdate::Outcome(FinishOutcome::Delivered));
+    probe.core.set_snapshot(CoreSnapshot {
+        phase: Phase::Idle,
+        last_outcome: Some(InsertOutcome::Copied),
+        last_transcript: Some("draggable microphone".into()),
+        ..Default::default()
+    });
+    pump(cx);
+    assert_eq!(mode(&probe, cx), OverlayMode::OverlayResult);
+    advance(cx, Duration::from_millis(2_100));
+    assert!(probe.host.read_with(cx, |host, _| host.overlay_collapsed()));
+    assert_eq!(
+        probe.host.read_with(cx, |host, _| host.overlay_anchor()),
+        None
+    );
+
+    let overlay = overlay_window(&probe, cx).expect("collapsed mic has a window");
+    let mut view = VisualTestContext::from_window(overlay, cx);
+    view.run_until_parked();
+    view.update(|window, cx| drop(window.draw(cx)));
+    let start = view
+        .debug_bounds("scribe-overlay-mic")
+        .expect("mic draws")
+        .center();
+    let origin_before = view.update(|window, _| window.bounds().origin);
+    let moved = Point {
+        x: start.x + px(8.),
+        y: start.y,
+    };
+
+    // Press, move past the drag threshold and release: the microphone stays
+    // collapsed at a new anchor, never opens the card and sends no command.
+    view.simulate_mouse_down(start, gpui::MouseButton::Left, Modifiers::default());
+    view.run_until_parked();
+    assert_eq!(
+        probe.host.read_with(cx, |host, _| host.overlay_anchor()),
+        None
+    );
+    view.simulate_mouse_move(moved, Some(gpui::MouseButton::Left), Modifiers::default());
+    view.run_until_parked();
+    let dragged = probe
+        .host
+        .read_with(cx, |host, _| host.overlay_anchor())
+        .expect("movement past the threshold records a dragged anchor");
+    assert!((dragged.x - (origin_before.x.as_f32() + 8.0 + OVERLAY_MIC_WIDTH / 2.0)).abs() < 0.01);
+    assert!((dragged.y - (origin_before.y.as_f32() + OVERLAY_MIC_HEIGHT)).abs() < 0.01);
+    view.simulate_mouse_up(moved, gpui::MouseButton::Left, Modifiers::default());
+    view.run_until_parked();
+    view.update(|window, cx| drop(window.draw(cx)));
+    assert!(probe.host.read_with(cx, |host, _| host.overlay_collapsed()));
+    assert_eq!(
+        probe.host.read_with(cx, |host, _| host.overlay_anchor()),
+        Some(dragged)
+    );
+    assert!(view.debug_bounds("scribe-overlay-mic").is_some());
+    assert!(view.debug_bounds("scribe-overlay-result-text").is_none());
+    assert!(probe.core.commands().is_empty());
+
+    // Moving the pointer over the dropped microphone still does not open it.
+    view.simulate_mouse_move(moved, None::<gpui::MouseButton>, Modifiers::default());
+    view.run_until_parked();
+    assert!(probe.host.read_with(cx, |host, _| host.overlay_collapsed()));
+
+    // A still click after the drag opens the result card at the same anchor.
+    click(&mut view, "scribe-overlay-mic");
+    view.run_until_parked();
+    view.update(|window, cx| drop(window.draw(cx)));
+    assert!(!probe.host.read_with(cx, |host, _| host.overlay_collapsed()));
+    assert_eq!(
+        probe.host.read_with(cx, |host, _| host.overlay_anchor()),
+        Some(dragged)
+    );
+    assert!(view.debug_bounds("scribe-overlay-result-text").is_some());
+    assert!(probe.core.commands().is_empty());
+
+    // The collapse timer starts again from the opening click and keeps the
+    // dragged anchor when the card shrinks back to the microphone.
+    advance(cx, Duration::from_millis(2_100));
+    assert!(probe.host.read_with(cx, |host, _| host.overlay_collapsed()));
+    assert_eq!(
+        probe.host.read_with(cx, |host, _| host.overlay_anchor()),
+        Some(dragged)
+    );
+}
+
+#[gpui_kit::gpui::test]
+fn overlay_dictation_shows_cancel_x_for_cloud_and_it_returns_to_the_microphone(
+    cx: &mut TestAppContext,
+) {
+    let settings = Settings {
+        inject: InjectMode::Overlay,
+        ..Settings::default()
+    };
+    let core = FakeCore::new();
+    core.set_settings_snapshot(snapshot_of(&settings));
+    let probe = start_probe(
+        cx,
+        Launch { background: true },
+        OverlayPolicy::WaylandLayerShell,
+        core,
+    );
+    pump(cx);
+    assert_eq!(mode(&probe, cx), OverlayMode::IdleMic);
+    probe.core.set_phase(Phase::Recording);
+    pump(cx);
+    assert_eq!(mode(&probe, cx), OverlayMode::Listening);
+    let overlay = overlay_window(&probe, cx).expect("overlay listening card is shown");
+    let mut view = VisualTestContext::from_window(overlay, cx);
+    view.run_until_parked();
+    view.update(|window, cx| drop(window.draw(cx)));
+    let bands = view
+        .debug_bounds("scribe-overlay-bands")
+        .expect("listening bands draw");
+    let card = view
+        .debug_bounds("scribe-overlay-card")
+        .expect("listening card draws");
+    let cancel = view
+        .debug_bounds("scribe-overlay-cancel-dictation")
+        .expect("overlay dictation card has an X with the cloud engine too");
+    assert!(
+        view.debug_bounds("scribe-overlay-cancel-transcription")
+            .is_none()
+    );
+    assert!(cancel.origin.x > bands.origin.x + bands.size.width);
+    assert!(cancel.origin.x + cancel.size.width <= card.origin.x + card.size.width);
+    assert!(cancel.origin.x > card.origin.x + card.size.width / 2.0);
+
+    click(&mut view, "scribe-overlay-cancel-dictation");
+    assert_eq!(
+        probe
+            .core
+            .commands()
+            .iter()
+            .filter(|command| **command == CoreCommand::CancelDictation)
+            .count(),
+        1
+    );
+    assert!(
+        probe
+            .host
+            .read_with(cx, |host, _| host.overlay_cancel_pending())
+    );
+    click(&mut view, "scribe-overlay-cancel-dictation");
+    assert_eq!(
+        probe
+            .core
+            .commands()
+            .iter()
+            .filter(|command| **command == CoreCommand::CancelDictation)
+            .count(),
+        1,
+        "the pending guard stops a duplicate cancel click"
+    );
+    assert!(!probe.core.commands().contains(&CoreCommand::Stop));
+    assert!(!probe.core.commands().contains(&CoreCommand::Toggle));
+
+    // The core answers by returning directly to Idle; the overlay shrinks
+    // back to its persistent standby microphone.
+    probe.core.set_snapshot(CoreSnapshot {
+        phase: Phase::Idle,
+        ..Default::default()
+    });
+    pump(cx);
+    assert_eq!(mode(&probe, cx), OverlayMode::IdleMic);
+    assert!(probe.host.read_with(cx, |host, _| host.overlay_collapsed()));
+    assert!(
+        !probe
+            .host
+            .read_with(cx, |host, _| host.overlay_cancel_pending())
+    );
+    let idle = overlay_window(&probe, cx).expect("microphone remains visible after cancel");
+    let mut idle_view = VisualTestContext::from_window(idle, cx);
+    idle_view.run_until_parked();
+    idle_view.update(|window, cx| drop(window.draw(cx)));
+    assert!(idle_view.debug_bounds("scribe-overlay-mic").is_some());
+    assert!(
+        idle_view
+            .debug_bounds("scribe-overlay-cancel-dictation")
+            .is_none()
+    );
+    assert!(
+        idle_view
+            .debug_bounds("scribe-overlay-cancel-transcription")
+            .is_none()
+    );
+}
+
+#[gpui_kit::gpui::test]
+fn local_batch_overlay_dictation_widens_its_pill_for_the_cancel_x(cx: &mut TestAppContext) {
+    let settings = Settings {
+        inject: InjectMode::Overlay,
+        engine: Engine::Whisper,
+        dictation_mode: DictationMode::Batch,
+        ..Settings::default()
+    };
+    let core = FakeCore::new();
+    core.set_settings_snapshot(snapshot_of(&settings));
+    let probe = start_probe(
+        cx,
+        Launch { background: true },
+        OverlayPolicy::WaylandLayerShell,
+        core,
+    );
+    pump(cx);
+    probe.core.set_phase(Phase::Recording);
+    pump(cx);
+    assert_eq!(mode(&probe, cx), OverlayMode::Listening);
+    let overlay = overlay_window(&probe, cx).expect("local batch listening pill is shown");
+    let mut view = VisualTestContext::from_window(overlay, cx);
+    view.run_until_parked();
+    view.update(|window, cx| drop(window.draw(cx)));
+    let card = view
+        .debug_bounds("scribe-overlay-card")
+        .expect("pill draws");
+    assert_eq!(card.size.width, px(OVERLAY_BATCH_CANCEL_CARD_WIDTH));
+    let glyph = view
+        .debug_bounds("scribe-overlay-glyph")
+        .expect("glyph draws");
+    let cancel = view
+        .debug_bounds("scribe-overlay-cancel-dictation")
+        .expect("local batch dictation has an X");
+    assert!(cancel.origin.x > glyph.origin.x + glyph.size.width);
+    assert!(cancel.origin.x + cancel.size.width <= card.origin.x + card.size.width);
+    assert!(
+        view.debug_bounds("scribe-overlay-cancel-transcription")
+            .is_none()
+    );
+
+    click(&mut view, "scribe-overlay-cancel-dictation");
+    assert_eq!(
+        probe.core.commands(),
+        vec![CoreCommand::CancelDictation],
+        "cancelling while recording must not stop-and-transcribe"
+    );
+}
+
+#[gpui_kit::gpui::test]
+fn non_overlay_dictation_has_no_cancel_x(cx: &mut TestAppContext) {
+    let settings = Settings {
+        inject: InjectMode::Clipboard,
+        ..Settings::default()
+    };
+    let core = FakeCore::new();
+    core.set_settings_snapshot(snapshot_of(&settings));
+    let probe = start_probe(
+        cx,
+        Launch { background: true },
+        OverlayPolicy::WaylandLayerShell,
+        core,
+    );
+    probe.core.set_phase(Phase::Recording);
+    pump(cx);
+    assert_eq!(mode(&probe, cx), OverlayMode::Listening);
+    let overlay = overlay_window(&probe, cx).expect("normal listening card is shown");
+    let mut view = VisualTestContext::from_window(overlay, cx);
+    view.run_until_parked();
+    view.update(|window, cx| drop(window.draw(cx)));
+    assert!(
+        view.debug_bounds("scribe-overlay-cancel-dictation")
+            .is_none()
+    );
+    assert!(
+        view.debug_bounds("scribe-overlay-cancel-transcription")
+            .is_none()
+    );
+    assert!(probe.core.commands().is_empty());
+}
+
+#[gpui_kit::gpui::test]
+fn local_transcribing_card_shows_the_rightmost_cancel_x(cx: &mut TestAppContext) {
+    let settings = Settings {
+        inject: InjectMode::Overlay,
+        engine: Engine::Whisper,
+        ..Settings::default()
+    };
+    let core = FakeCore::new();
+    core.set_settings_snapshot(snapshot_of(&settings));
+    let probe = start_probe(
+        cx,
+        Launch { background: true },
+        OverlayPolicy::WaylandLayerShell,
+        core,
+    );
+    probe.core.set_snapshot(CoreSnapshot {
+        phase: Phase::Finalising,
+        model: "whisper-medium".into(),
+        ..Default::default()
+    });
+    pump(cx);
+    assert_eq!(mode(&probe, cx), OverlayMode::Transcribing);
+    let overlay = overlay_window(&probe, cx).expect("transcribing card is shown");
+    let mut view = VisualTestContext::from_window(overlay, cx);
+    view.run_until_parked();
+    view.update(|window, cx| drop(window.draw(cx)));
+    let dots = view
+        .debug_bounds("scribe-overlay-transcribing")
+        .expect("local transcribing animation draws");
+    let cancel = view
+        .debug_bounds("scribe-overlay-cancel-transcription")
+        .expect("local transcribing card has an X");
+    let card = view
+        .debug_bounds("scribe-overlay-card")
+        .expect("card draws");
+    assert!(
+        cancel.origin.x > dots.origin.x + dots.size.width,
+        "the X sits to the right of the transcribing animation"
+    );
+    assert!(
+        cancel.origin.x + cancel.size.width <= card.origin.x + card.size.width,
+        "the X stays inside the right edge of the card"
+    );
+    assert!(cancel.origin.x > card.origin.x + card.size.width / 2.0);
+
+    click(&mut view, "scribe-overlay-cancel-transcription");
+    assert_eq!(
+        probe
+            .core
+            .commands()
+            .iter()
+            .filter(|command| **command == CoreCommand::CancelTranscription)
+            .count(),
+        1
+    );
+    assert!(
+        probe
+            .host
+            .read_with(cx, |host, _| host.overlay_cancel_pending())
+    );
+    // A double click cannot queue the cancel twice before the core answers.
+    click(&mut view, "scribe-overlay-cancel-transcription");
+    assert_eq!(
+        probe
+            .core
+            .commands()
+            .iter()
+            .filter(|command| **command == CoreCommand::CancelTranscription)
+            .count(),
+        1
+    );
+    assert!(!probe.core.commands().contains(&CoreCommand::Toggle));
+
+    // The real core replies by entering Idle; the transcribing card is
+    // replaced by the persistent standby microphone for overlay mode.
+    probe.core.set_snapshot(CoreSnapshot {
+        phase: Phase::Idle,
+        model: "whisper-medium".into(),
+        ..Default::default()
+    });
+    pump(cx);
+    assert_eq!(mode(&probe, cx), OverlayMode::IdleMic);
+    assert!(probe.host.read_with(cx, |host, _| host.overlay_collapsed()));
+    let idle = overlay_window(&probe, cx).expect("standby microphone stays mapped");
+    let mut idle_view = VisualTestContext::from_window(idle, cx);
+    idle_view.run_until_parked();
+    idle_view.update(|window, cx| drop(window.draw(cx)));
+    assert!(idle_view.debug_bounds("scribe-overlay-mic").is_some());
+    assert!(
+        idle_view
+            .debug_bounds("scribe-overlay-cancel-transcription")
+            .is_none()
+    );
+    assert!(
+        idle_view
+            .debug_bounds("scribe-overlay-result-text")
+            .is_none()
+    );
+    assert!(
+        !probe
+            .host
+            .read_with(cx, |host, _| host.overlay_cancel_pending())
+    );
+}
+
+#[gpui_kit::gpui::test]
+fn local_batch_transcribing_pill_widens_for_the_cancel_x(cx: &mut TestAppContext) {
+    let settings = Settings {
+        inject: InjectMode::Overlay,
+        engine: Engine::Whisper,
+        dictation_mode: DictationMode::Batch,
+        ..Settings::default()
+    };
+    let core = FakeCore::new();
+    core.set_settings_snapshot(snapshot_of(&settings));
+    let probe = start_probe(
+        cx,
+        Launch { background: true },
+        OverlayPolicy::WaylandLayerShell,
+        core,
+    );
+    probe.core.set_snapshot(CoreSnapshot {
+        phase: Phase::Finalising,
+        model: "whisper-medium".into(),
+        ..Default::default()
+    });
+    pump(cx);
+    let overlay = overlay_window(&probe, cx).expect("batch transcribing pill is shown");
+    let mut view = VisualTestContext::from_window(overlay, cx);
+    view.run_until_parked();
+    view.update(|window, cx| drop(window.draw(cx)));
+    let card = view
+        .debug_bounds("scribe-overlay-card")
+        .expect("pill draws");
+    assert_eq!(card.size.width, px(OVERLAY_BATCH_CANCEL_CARD_WIDTH));
+    let glyph = view
+        .debug_bounds("scribe-overlay-glyph")
+        .expect("glyph draws");
+    let cancel = view
+        .debug_bounds("scribe-overlay-cancel-transcription")
+        .expect("batch pill has an X while local transcribing");
+    assert!(cancel.origin.x > glyph.origin.x + glyph.size.width);
+    assert!(cancel.origin.x + cancel.size.width <= card.origin.x + card.size.width);
+    click(&mut view, "scribe-overlay-cancel-transcription");
+    assert!(
+        probe
+            .core
+            .commands()
+            .contains(&CoreCommand::CancelTranscription)
+    );
+}
+
+#[gpui_kit::gpui::test]
+fn cloud_transcribing_card_has_no_cancel_x(cx: &mut TestAppContext) {
+    let settings = Settings {
+        inject: InjectMode::Overlay,
+        ..Settings::default()
+    };
+    let core = FakeCore::new();
+    core.set_settings_snapshot(snapshot_of(&settings));
+    let probe = start_probe(
+        cx,
+        Launch { background: true },
+        OverlayPolicy::WaylandLayerShell,
+        core,
+    );
+    probe.core.set_snapshot(CoreSnapshot {
+        phase: Phase::Finalising,
+        model: "scribe_v3_live".into(),
+        ..Default::default()
+    });
+    pump(cx);
+    assert_eq!(mode(&probe, cx), OverlayMode::Transcribing);
+    let overlay = overlay_window(&probe, cx).expect("cloud transcribing card is shown");
+    let mut view = VisualTestContext::from_window(overlay, cx);
+    view.run_until_parked();
+    view.update(|window, cx| drop(window.draw(cx)));
+    assert!(view.debug_bounds("scribe-overlay-transcribing").is_some());
+    assert!(
+        view.debug_bounds("scribe-overlay-cancel-transcription")
+            .is_none()
+    );
+    assert!(probe.core.commands().is_empty());
 }
 
 #[gpui_kit::gpui::test]

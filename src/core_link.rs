@@ -672,6 +672,8 @@ impl CoreBackend for CoreLink {
             CoreCommand::Toggle => self.handle.toggle(),
             CoreCommand::RetryLast => self.handle.retry_last(),
             CoreCommand::MediaResume => self.handle.media_resume(),
+            CoreCommand::CancelTranscription => self.handle.cancel_transcription(),
+            CoreCommand::CancelDictation => self.handle.cancel_dictation(),
         };
         if !delivered {
             tracing::warn!("core command {command:?} was refused (queue full or shutting down)");
@@ -804,6 +806,14 @@ impl CoreBackend for CoreLink {
 
     fn resume_media(&self) -> bool {
         self.handle.media_resume()
+    }
+
+    fn cancel_transcription(&self) -> bool {
+        self.handle.cancel_transcription()
+    }
+
+    fn cancel_dictation(&self) -> bool {
+        self.handle.cancel_dictation()
     }
 }
 

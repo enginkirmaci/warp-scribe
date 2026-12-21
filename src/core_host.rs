@@ -173,6 +173,13 @@ pub enum CoreCommand {
     RetryLast,
     /// T27: release the media players held by the take.
     MediaResume,
+    /// Abort a local Whisper finalisation (the overlay's right-hand X). The
+    /// controller accepts it only while `engine = whisper` and the phase is
+    /// `Finalising`; other phases and engines ignore it.
+    CancelTranscription,
+    /// Cancel an overlay-mode take while it is still connecting or recording,
+    /// without finalising/copying it (the dictation card's right-hand X).
+    CancelDictation,
 }
 
 /// A host-level request relayed by the core door: a second normal launch
@@ -331,6 +338,17 @@ pub trait CoreBackend: Send + Sync + 'static {
     /// Queue the T27 media-resume action. Returns false when the backend could
     /// not accept the request.
     fn resume_media(&self) -> bool {
+        false
+    }
+
+    /// Queue cancellation of an in-progress local Whisper transcription.
+    /// Returns false when the backend cannot accept the request.
+    fn cancel_transcription(&self) -> bool {
+        false
+    }
+
+    /// Queue cancellation of a still-active dictation.
+    fn cancel_dictation(&self) -> bool {
         false
     }
 }

@@ -512,6 +512,18 @@ impl LiveSession for WhisperLiveSession {
     }
 }
 
+impl Drop for WhisperLiveSession {
+    fn drop(&mut self) {
+        // An aborted finalisation drops the live session while the worker may
+        // still be finishing an inference. Signal it to exit as soon as that
+        // call returns and discard any queued preview instead of leaving the
+        // thread parked on its wake channel.
+        self.stop.store(true, Ordering::SeqCst);
+        self.clear_pending_preview();
+        let _ = self.wake_tx.try_send(());
+    }
+}
+
 impl TranscriptionProvider for WhisperProvider {
     fn connect_live<'a>(
         &'a self,

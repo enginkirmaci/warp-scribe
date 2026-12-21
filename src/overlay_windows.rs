@@ -45,23 +45,111 @@ use std::ffi::c_void;
 use anyhow::{bail, ensure};
 use gpui::Window;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+    CreateEllipticRgn, DeleteObject, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR,
+    MONITORINFO, SetWindowRgn,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST,
-    IsWindow, IsWindowVisible, MONITORINFOF_PRIMARY, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_EX_APPWINDOW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT,
+    GWL_EXSTYLE, GetCursorPos, GetForegroundWindow, GetLayeredWindowAttributes, GetWindowLongPtrW,
+    GetWindowRect, HWND_TOPMOST, IsWindow, IsWindowVisible, LWA_ALPHA, MONITORINFOF_PRIMARY,
+    SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+    SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync,
+    WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 use windows::core::BOOL;
 
-use crate::overlay::{OVERLAY_BOTTOM_MARGIN, OVERLAY_HEIGHT, OVERLAY_WIDTH};
 #[cfg(test)]
-use crate::overlay::{OVERLAY_MIC_HEIGHT, OVERLAY_MIC_WIDTH, OVERLAY_RESULT_HEIGHT};
+use crate::overlay::OVERLAY_RESULT_HEIGHT;
+use crate::overlay::{
+    OVERLAY_BOTTOM_MARGIN, OVERLAY_HEIGHT, OVERLAY_MIC_CARD_WIDTH, OVERLAY_MIC_HEIGHT,
+    OVERLAY_MIC_WIDTH, OVERLAY_WIDTH, OverlayAnchor,
+};
+
+#[link(name = "dwmapi")]
+unsafe extern "system" {
+    fn DwmSetWindowAttribute(
+        hwnd: *mut c_void,
+        attribute: u32,
+        value: *const c_void,
+        value_size: u32,
+    ) -> i32;
+}
+
+/// Windows 11 outlines overlapped pop-up windows with a thin DWM border with
+/// rounded top corners. GPUI clears that border when it creates a `PopUp`, but
+/// our native setup then re-applies the extended style and
+/// `SWP_FRAMECHANGED`, which makes the compositor restore it. On the tiny
+/// transparent microphone window only the straight top segment remains
+/// visible — the stray horizontal line above the circle. Clear it again after
+/// the native placement/show pass. Best-effort so pre-Windows-11 systems
+/// without the attribute simply ignore it.
+fn suppress_dwm_popup_border(hwnd: HWND) {
+    const DWMWA_BORDER_COLOR: u32 = 34;
+    const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
+    let color = DWMWA_COLOR_NONE;
+    // SAFETY: `hwnd` is the live overlay window on this UI thread and `color`
+    // is a correctly sized u32 for DWMWA_BORDER_COLOR.
+    let _ = unsafe {
+        DwmSetWindowAttribute(
+            hwnd.0,
+            DWMWA_BORDER_COLOR,
+            (&color as *const u32).cast::<c_void>(),
+            std::mem::size_of::<u32>() as u32,
+        )
+    };
+}
+
+/// Bounds of the native circular clip retained while the overlay is only the
+/// microphone button. The 64 logical-px circle is centred in the 96 logical-px
+/// mic window; a 42 logical-px radius keeps every antialiased edge pixel and
+/// gives the button a round hit area, while clipping the stray top row that
+/// GPUI's transparent client paints above its 80x72 content area (and any
+/// residual DWM outline) out of the visible window. Other overlay layouts
+/// clear the region so their full card remains interactive.
+fn microphone_region_bounds(placement: OverlayPlacement, dpi: u32) -> (i32, i32, i32, i32) {
+    let scale = dpi as f32 / 96.0;
+    let radius = ((OVERLAY_MIC_CARD_WIDTH / 2.0 + 10.0) * scale).round() as i32;
+    let center_x = placement.width / 2;
+    let center_y = placement.height / 2;
+    (
+        center_x - radius,
+        center_y - radius,
+        center_x + radius,
+        center_y + radius,
+    )
+}
+
+/// Clip a mic-only overlay to its circle (or restore the full rectangular
+/// window for every other layout). A zero return from `SetWindowRgn` means
+/// the region was not applied; the system owns a successfully applied region.
+fn apply_overlay_region(
+    hwnd: HWND,
+    placement: OverlayPlacement,
+    logical_width: f32,
+    logical_height: f32,
+    dpi: u32,
+) {
+    let mic_only = (logical_width - OVERLAY_MIC_WIDTH).abs() < 0.01
+        && (logical_height - OVERLAY_MIC_HEIGHT).abs() < 0.01;
+    if !mic_only {
+        // SAFETY: `hwnd` is the live overlay window and None removes its region.
+        let _ = unsafe { SetWindowRgn(hwnd, None, true) };
+        return;
+    }
+    let (left, top, right, bottom) = microphone_region_bounds(placement, dpi);
+    // SAFETY: coordinates are relative to our window; the returned HRGN is
+    // either transferred to Windows by SetWindowRgn or deleted on failure.
+    let region = unsafe { CreateEllipticRgn(left, top, right, bottom) };
+    if region.is_invalid() {
+        return;
+    }
+    if unsafe { SetWindowRgn(hwnd, Some(region), true) } == 0 {
+        let _ = unsafe { DeleteObject(region.into()) };
+    }
+}
 
 /// The overlay footprint and position in physical virtual-screen pixels, ready
 /// for `SetWindowPos`.
@@ -94,6 +182,21 @@ pub struct OverlayApplied {
     pub dpi: u32,
     /// Whether the selected monitor is the primary one.
     pub monitor_primary: bool,
+}
+
+impl OverlayApplied {
+    /// The actual bottom-centre anchor Windows accepted, converted back to
+    /// logical screen pixels. Dragging starts from this measured placement
+    /// instead of GPUI's reported window origin, whose popup bounds can differ
+    /// by the invisible resize border.
+    pub fn logical_anchor(self) -> OverlayAnchor {
+        let scale = f64::from(effective_dpi(self.dpi)) / 96.0;
+        OverlayAnchor {
+            x: ((f64::from(self.placement.x) + f64::from(self.placement.width) / 2.0) / scale)
+                as f32,
+            y: ((f64::from(self.placement.y) + f64::from(self.placement.height)) / scale) as f32,
+        }
+    }
 }
 
 /// A screen rectangle in physical pixels (the coordinate space of Win32
@@ -279,6 +382,67 @@ pub fn overlay_placement_for(
     let dpi = effective_dpi(dpi);
     let logical = place_bottom_centre_for(physical_to_logical(work_area, dpi), width, height);
     logical_to_physical(logical, dpi)
+}
+
+/// Place an interactive overlay footprint around a remembered logical
+/// bottom-centre `anchor` (the point the user dragged the microphone to).
+/// The footprint is clamped inside the monitor's work area so no part of the
+/// card can be dropped off-screen.
+pub fn anchored_overlay_placement(
+    work_area: PixelRect,
+    dpi: u32,
+    width: f32,
+    height: f32,
+    anchor: OverlayAnchor,
+) -> OverlayPlacement {
+    let dpi = effective_dpi(dpi);
+    let scale = f64::from(dpi) / 96.0;
+    let physical_width = (f64::from(width) * scale).round() as i32;
+    let physical_height = (f64::from(height) * scale).round() as i32;
+    let anchor_x = (f64::from(anchor.x) * scale).round() as i32;
+    let anchor_y = (f64::from(anchor.y) * scale).round() as i32;
+    let clamp = |value: i32, low: i32, high: i32| value.clamp(low, high.max(low));
+    let min_x = work_area.left;
+    let max_x = work_area.right.saturating_sub(physical_width);
+    let min_y = work_area.top;
+    let max_y = work_area.bottom.saturating_sub(physical_height);
+    OverlayPlacement {
+        x: clamp(anchor_x.saturating_sub(physical_width / 2), min_x, max_x),
+        y: clamp(anchor_y.saturating_sub(physical_height), min_y, max_y),
+        width: physical_width,
+        height: physical_height,
+    }
+}
+
+/// Pick the monitor under a dragged logical anchor. Each monitor's work area
+/// is converted with its own effective DPI; a point in no work area falls
+/// back to the nearest monitor by physical distance.
+pub fn select_monitor_for_anchor(
+    monitors: &[MonitorGeometry],
+    anchor: OverlayAnchor,
+) -> Option<usize> {
+    if let Some(index) = monitors.iter().position(|monitor| {
+        let scale = f64::from(effective_dpi(monitor.dpi)) / 96.0;
+        let x = (f64::from(anchor.x) * scale).round() as i32;
+        let y = (f64::from(anchor.y) * scale).round() as i32;
+        x >= monitor.work_area.left
+            && x < monitor.work_area.right
+            && y >= monitor.work_area.top
+            && y < monitor.work_area.bottom
+    }) {
+        return Some(index);
+    }
+    let mut best: Option<(usize, i128)> = None;
+    for (index, monitor) in monitors.iter().enumerate() {
+        let scale = f64::from(effective_dpi(monitor.dpi)) / 96.0;
+        let x = (f64::from(anchor.x) * scale).round() as i32;
+        let y = (f64::from(anchor.y) * scale).round() as i32;
+        let distance = monitor.work_area.squared_distance_to(x, y);
+        if best.is_none_or(|(_, best_distance)| distance < best_distance) {
+            best = Some((index, distance));
+        }
+    }
+    best.map(|(index, _)| index)
 }
 
 /// Multi-monitor selection rule.
@@ -491,6 +655,14 @@ fn win32_hwnd(window: &Window) -> anyhow::Result<HWND> {
     }
 }
 
+/// The raw Win32 handle of the GPUI overlay window. The host reads this in a
+/// short window update and then calls the HWND-only native adapters below
+/// outside any GPUI `App` borrow, so the synchronous `WM_MOVE`/`WM_SIZE`/
+/// `WM_SHOWWINDOW` notifications they raise can re-enter GPUI safely.
+pub fn overlay_window_hwnd(window: &Window) -> anyhow::Result<isize> {
+    win32_hwnd(window).map(|hwnd| hwnd.0 as isize)
+}
+
 /// Apply and validate the native overlay contract on a GPUI window just
 /// created hidden by `cx.open_window`.
 ///
@@ -502,7 +674,7 @@ fn win32_hwnd(window: &Window) -> anyhow::Result<HWND> {
 /// have no Win32 handle, and the host skips this adapter when
 /// `App::is_test()` is true.
 pub fn apply_overlay_window(window: &Window) -> anyhow::Result<OverlayApplied> {
-    apply_overlay_window_layout(window, false, OVERLAY_WIDTH, OVERLAY_HEIGHT)
+    apply_overlay_window_layout(window, false, OVERLAY_WIDTH, OVERLAY_HEIGHT, None)
 }
 
 /// Apply the native overlay contract with an explicit pointer interactivity
@@ -515,9 +687,31 @@ pub fn apply_overlay_window_layout(
     interactive: bool,
     logical_width: f32,
     logical_height: f32,
+    anchor: Option<OverlayAnchor>,
 ) -> anyhow::Result<OverlayApplied> {
     let hwnd = win32_hwnd(window)?;
-    apply_to_hwnd_layout(hwnd, interactive, logical_width, logical_height)
+    apply_to_hwnd_layout(hwnd, interactive, logical_width, logical_height, anchor)
+}
+
+/// Apply the native overlay contract from a previously read raw HWND.
+///
+/// Production callers call this outside any GPUI `App` borrow: the synchronous
+/// Win32 notifications raised by `SetWindowPos`/`ShowWindow` must be able to
+/// update the GPUI window and schedule its next frame.
+pub fn apply_overlay_hwnd_layout(
+    hwnd: isize,
+    interactive: bool,
+    logical_width: f32,
+    logical_height: f32,
+    anchor: Option<OverlayAnchor>,
+) -> anyhow::Result<OverlayApplied> {
+    apply_to_hwnd_layout(
+        HWND(hwnd as *mut c_void),
+        interactive,
+        logical_width,
+        logical_height,
+        anchor,
+    )
 }
 
 /// Hide the native overlay window immediately. Called by the host before
@@ -527,7 +721,10 @@ pub fn hide_overlay_window(window: &Window) {
     if let Ok(hwnd) = win32_hwnd(window)
         && unsafe { IsWindow(Some(hwnd)) }.as_bool()
     {
-        let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+        // Post the hide instead of calling ShowWindow synchronously: the host
+        // may be inside a GPUI update, and the resulting visibility
+        // notification must not re-enter the borrowed App.
+        let _ = unsafe { ShowWindowAsync(hwnd, SW_HIDE) };
     }
 }
 
@@ -539,8 +736,9 @@ fn apply_to_hwnd_layout(
     interactive: bool,
     logical_width: f32,
     logical_height: f32,
+    anchor: Option<OverlayAnchor>,
 ) -> anyhow::Result<OverlayApplied> {
-    match apply_to_hwnd_inner(hwnd, interactive, logical_width, logical_height) {
+    match apply_to_hwnd_inner(hwnd, interactive, logical_width, logical_height, anchor) {
         Ok(applied) => Ok(applied),
         Err(error) => {
             // SAFETY: `hwnd` is the window GPUI created on this UI thread.
@@ -557,6 +755,7 @@ fn apply_to_hwnd_inner(
     interactive: bool,
     logical_width: f32,
     logical_height: f32,
+    anchor: Option<OverlayAnchor>,
 ) -> anyhow::Result<OverlayApplied> {
     // SAFETY: `hwnd` is the window GPUI created on this UI thread.
     if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
@@ -564,11 +763,22 @@ fn apply_to_hwnd_inner(
     }
 
     let monitors = enumerate_monitors();
-    let Some(monitor) = select_target_monitor(&monitors) else {
+    let anchored_monitor =
+        anchor.and_then(|anchor| select_monitor_for_anchor(&monitors, anchor).map(|i| monitors[i]));
+    let Some(monitor) = anchored_monitor.or_else(|| select_target_monitor(&monitors)) else {
         bail!("no display monitor is available to position the overlay");
     };
     let dpi = effective_dpi(monitor.dpi);
-    let placement = overlay_placement_for(monitor.work_area, dpi, logical_width, logical_height);
+    let placement = match anchor {
+        Some(anchor) => anchored_overlay_placement(
+            monitor.work_area,
+            dpi,
+            logical_width,
+            logical_height,
+            anchor,
+        ),
+        None => overlay_placement_for(monitor.work_area, dpi, logical_width, logical_height),
+    };
     ensure!(
         placement.width > 0 && placement.height > 0,
         "the overlay footprint is empty at {dpi} DPI"
@@ -583,6 +793,23 @@ fn apply_to_hwnd_inner(
         // repaint it; SetWindowPos below flushes the cached frame styles.
         unsafe { SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desired_style as isize) };
     }
+    // A layered window stays off the desktop until its layered attributes are
+    // supplied, even though WS_VISIBLE and IsWindowVisible are already true.
+    // Keep the DirectComposition swap chain's per-pixel alpha and set the
+    // layered alpha to fully opaque so DWM actually composes the window.
+    // Without this call every mode of the overlay is created, "shown" and
+    // reported visible while never appearing on screen.
+    ensure!(
+        desired_style & WS_EX_LAYERED.0 != 0,
+        "the overlay window is missing WS_EX_LAYERED; layered opacity cannot be applied"
+    );
+    // SAFETY: `hwnd` is our live top-level window on this UI thread.
+    unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), OVERLAY_LAYERED_ALPHA, LWA_ALPHA) }
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "could not make the layered overlay window visible at {OVERLAY_LAYERED_ALPHA}/255 opacity: {error}"
+            )
+        })?;
 
     // Topmost placement, exact physical rectangle, style flush and show in one
     // non-activating call. `SW_SHOWNOACTIVATE` below is the explicit show
@@ -606,6 +833,13 @@ fn apply_to_hwnd_inner(
     // activate it. Its return value reports the previous visibility, not
     // failure, so visibility is validated with IsWindowVisible below.
     let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+    // Native style re-application can resurrect Windows 11's popup border;
+    // clear it after the placement/show pass so no line sits above the circle.
+    suppress_dwm_popup_border(hwnd);
+    // On the mic-only window a native circular region also clips the stray
+    // unpainted top row outside the circle; expanded cards restore the full
+    // rectangle so Copy, New dictation and the cancel X stay clickable.
+    apply_overlay_region(hwnd, placement, logical_width, logical_height, dpi);
 
     // Validate what the window manager actually accepted before declaring the
     // overlay ready.
@@ -616,6 +850,12 @@ fn apply_to_hwnd_inner(
         problems.is_empty(),
         "the overlay window rejected required native styles: {}",
         problems.join(", ")
+    );
+    let (layered_alpha, layered_flags) = layered_opacity(hwnd)?;
+    ensure!(
+        layered_opacity_is_visible(layered_alpha, layered_flags),
+        "the overlay window did not accept its fully opaque layered attributes (alpha {layered_alpha}/255, flags {:#x})",
+        layered_flags.0
     );
     // SAFETY: plain visibility query on our live window.
     ensure!(
@@ -628,6 +868,40 @@ fn apply_to_hwnd_inner(
         dpi,
         monitor_primary: monitor.primary,
     })
+}
+
+/// The layered-window opacity applied to the DirectComposition overlay. Fully
+/// opaque here; the swap chain itself supplies the per-pixel transparency of
+/// the rounded card surround.
+pub const OVERLAY_LAYERED_ALPHA: u8 = 255;
+
+/// Read back the layered attributes Windows accepted for `hwnd`.
+fn layered_opacity(
+    hwnd: HWND,
+) -> anyhow::Result<(
+    u8,
+    windows::Win32::UI::WindowsAndMessaging::LAYERED_WINDOW_ATTRIBUTES_FLAGS,
+)> {
+    let mut alpha = 0u8;
+    let mut flags =
+        windows::Win32::UI::WindowsAndMessaging::LAYERED_WINDOW_ATTRIBUTES_FLAGS::default();
+    // SAFETY: `hwnd` is a live window owned by this process and both output
+    // pointers are valid stack locations for the duration of the call.
+    unsafe { GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)) }.map_err(
+        |error| {
+            anyhow::anyhow!("could not read back the overlay window's layered opacity: {error}")
+        },
+    )?;
+    Ok((alpha, flags))
+}
+
+/// Whether the attributes Windows reports would actually compose the layered
+/// overlay as a fully opaque, per-pixel-alpha DirectComposition surface.
+fn layered_opacity_is_visible(
+    alpha: u8,
+    flags: windows::Win32::UI::WindowsAndMessaging::LAYERED_WINDOW_ATTRIBUTES_FLAGS,
+) -> bool {
+    alpha == OVERLAY_LAYERED_ALPHA && flags == LWA_ALPHA
 }
 
 #[cfg(test)]
@@ -969,6 +1243,28 @@ mod tests {
     }
 
     #[test]
+    fn layered_windows_need_alpha_attributes_to_be_composed() {
+        // WS_VISIBLE alone is not enough for a WS_EX_LAYERED window. The native
+        // adapter must set and read back alpha=255 with LWA_ALPHA, otherwise
+        // DWM never composes the overlay even though it reports visible.
+        use windows::Win32::UI::WindowsAndMessaging::{
+            LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_COLORKEY,
+        };
+
+        assert!(layered_opacity_is_visible(OVERLAY_LAYERED_ALPHA, LWA_ALPHA));
+        assert!(!layered_opacity_is_visible(0, LWA_ALPHA));
+        assert!(!layered_opacity_is_visible(254, LWA_ALPHA));
+        assert!(!layered_opacity_is_visible(
+            OVERLAY_LAYERED_ALPHA,
+            LAYERED_WINDOW_ATTRIBUTES_FLAGS(0)
+        ));
+        assert!(!layered_opacity_is_visible(
+            OVERLAY_LAYERED_ALPHA,
+            LWA_ALPHA | LWA_COLORKEY
+        ));
+    }
+
+    #[test]
     fn interactive_overlay_clears_click_through_and_keeps_the_other_bits() {
         let gpui_popup = WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0 | WS_EX_NOREDIRECTIONBITMAP.0;
         let interactive = overlay_ex_style_for(gpui_popup, true);
@@ -1014,12 +1310,141 @@ mod tests {
         );
 
         let mic = place_bottom_centre_for(work, OVERLAY_MIC_WIDTH, OVERLAY_MIC_HEIGHT);
-        assert_eq!(mic.width, 104.0);
-        assert_eq!(mic.height, 88.0);
-        assert_eq!(mic.x, 908.0);
+        assert_eq!(mic.width, 96.0);
+        assert_eq!(mic.height, 96.0);
+        assert_eq!(mic.x, 912.0);
         assert_eq!(
             mic.y + mic.height + f64::from(OVERLAY_BOTTOM_MARGIN),
             1040.0
+        );
+    }
+
+    #[test]
+    fn dragged_microphone_anchor_centres_the_footprint_and_clamps_inside_the_work_area() {
+        let work = PixelRect::new(0, 0, 1920, 1040);
+        let anchor = OverlayAnchor { x: 400.0, y: 500.0 };
+        let mic =
+            anchored_overlay_placement(work, 96, OVERLAY_MIC_WIDTH, OVERLAY_MIC_HEIGHT, anchor);
+        assert_eq!(
+            mic,
+            OverlayPlacement {
+                x: 352,
+                y: 404,
+                width: 96,
+                height: 96
+            }
+        );
+
+        // The expanded result grows around the same bottom-centre anchor, so
+        // the card opens where the microphone was dropped.
+        let result =
+            anchored_overlay_placement(work, 96, OVERLAY_WIDTH, OVERLAY_RESULT_HEIGHT, anchor);
+        assert_eq!(result.x, 140);
+        assert_eq!(result.y, 304);
+        assert_eq!(result.x + result.width / 2, 400);
+        assert_eq!(result.y + result.height, 500);
+
+        // At 150 % each logical coordinate maps to physical pixels.
+        let scaled_work = PixelRect::new(0, 0, 2880, 1560);
+        let scaled_anchor = OverlayAnchor { x: 960.0, y: 780.0 };
+        let scaled = anchored_overlay_placement(
+            scaled_work,
+            144,
+            OVERLAY_MIC_WIDTH,
+            OVERLAY_MIC_HEIGHT,
+            scaled_anchor,
+        );
+        assert_eq!(
+            scaled,
+            OverlayPlacement {
+                x: 1368,
+                y: 1026,
+                width: 144,
+                height: 144
+            }
+        );
+
+        // Dropping beyond an edge keeps the complete footprint on screen.
+        let top_left = anchored_overlay_placement(
+            work,
+            96,
+            OVERLAY_MIC_WIDTH,
+            OVERLAY_MIC_HEIGHT,
+            OverlayAnchor {
+                x: -500.0,
+                y: -500.0,
+            },
+        );
+        assert_eq!((top_left.x, top_left.y), (0, 0));
+        let bottom_right = anchored_overlay_placement(
+            work,
+            96,
+            OVERLAY_MIC_WIDTH,
+            OVERLAY_MIC_HEIGHT,
+            OverlayAnchor {
+                x: 5000.0,
+                y: 5000.0,
+            },
+        );
+        assert_eq!((bottom_right.x, bottom_right.y), (1824, 944));
+    }
+
+    #[test]
+    fn microphone_only_overlay_gets_a_round_region_inside_the_window_edges() {
+        let normal = OverlayPlacement {
+            x: 848,
+            y: 1160,
+            width: 96,
+            height: 96,
+        };
+        assert_eq!(microphone_region_bounds(normal, 96), (6, 6, 90, 90));
+        // At 150% the same logical circle/hit area scales to physical pixels.
+        let scaled = OverlayPlacement {
+            x: 0,
+            y: 0,
+            width: 144,
+            height: 144,
+        };
+        assert_eq!(microphone_region_bounds(scaled, 144), (9, 9, 135, 135));
+
+        // The region excludes the native top row where GPUI's transparent
+        // client otherwise leaves the stray line, but contains every pixel of
+        // the rendered 64-logical-px circle (96 DPI bounds x16..80, y8..72).
+        let (left, top, right, bottom) = microphone_region_bounds(normal, 96);
+        assert!(top > 0, "the stray top row is clipped out");
+        assert!(left <= 16 && top <= 8 && right >= 80 && bottom >= 72);
+        assert_eq!(right - left, bottom - top, "the clip itself is a circle");
+    }
+
+    #[test]
+    fn dragged_anchor_selects_the_monitor_under_the_drop_point() {
+        let primary = monitor(0, 0, 1920, 1040, 96, true);
+        let left = monitor(-1920, 0, 0, 1040, 96, false);
+        let monitors = [primary, left];
+        assert_eq!(
+            select_monitor_for_anchor(&monitors, OverlayAnchor { x: 400.0, y: 500.0 }),
+            Some(0)
+        );
+        assert_eq!(
+            select_monitor_for_anchor(
+                &monitors,
+                OverlayAnchor {
+                    x: -900.0,
+                    y: 500.0
+                }
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            select_monitor_for_anchor(
+                &monitors,
+                OverlayAnchor {
+                    x: -3000.0,
+                    y: 500.0
+                }
+            ),
+            Some(1),
+            "a point beyond the desktop picks the nearest monitor"
         );
     }
 }

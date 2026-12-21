@@ -695,6 +695,87 @@ fn host_commands_are_nonblocking_and_deliver_to_the_session() {
 }
 
 #[test]
+fn local_transcription_cancel_is_accepted_only_while_local_engine_is_finalising() {
+    let running = start(FakeState::new());
+    let mut changes = BTreeMap::new();
+    changes.insert("engine".to_string(), "whisper".to_string());
+    assert!(client(&running).settings_set(changes).unwrap().ok);
+
+    // Recording is not a transcription yet: the command must not cancel it.
+    *running.state.phase.lock().unwrap() = Phase::Recording;
+    running.state.snapshot.lock().unwrap().phase = Phase::Recording;
+    assert!(running.handle.cancel_transcription());
+    std::thread::sleep(Duration::from_millis(80));
+    assert_eq!(running.state.phase(), Phase::Recording);
+    assert!(!running.state.calls().iter().any(|call| call == "cancel"));
+
+    *running.state.phase.lock().unwrap() = Phase::Finalising;
+    running.state.snapshot.lock().unwrap().phase = Phase::Finalising;
+    running.state.snapshot.lock().unwrap().model = "whisper-medium".to_string();
+    assert!(running.handle.cancel_transcription());
+    wait_for("local transcription cancel", || {
+        running.state.calls().iter().any(|call| call == "cancel")
+    });
+    assert_eq!(running.state.phase(), Phase::Idle);
+}
+
+#[test]
+fn cloud_transcription_cancel_is_refused_and_never_calls_the_session() {
+    let running = start(FakeState::new());
+    *running.state.phase.lock().unwrap() = Phase::Finalising;
+    running.state.snapshot.lock().unwrap().phase = Phase::Finalising;
+    assert!(running.handle.cancel_transcription());
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(running.state.phase(), Phase::Finalising);
+    assert!(
+        !running.state.calls().iter().any(|call| call == "cancel"),
+        "cloud finalisation keeps its existing non-cancellable drain"
+    );
+}
+
+#[test]
+fn active_dictation_cancel_is_forwarded_only_while_connecting_or_recording() {
+    let running = start(FakeState::new());
+    // Idle: refused without touching the session.
+    assert!(running.handle.cancel_dictation());
+    std::thread::sleep(Duration::from_millis(80));
+    assert!(!running.state.calls().iter().any(|call| call == "cancel"));
+
+    assert!(running.handle.start());
+    wait_for("recording take", || {
+        running.state.phase() == Phase::Recording
+    });
+    assert!(running.handle.cancel_dictation());
+    wait_for("active dictation cancel", || {
+        running.state.calls().iter().any(|call| call == "cancel")
+    });
+    assert_eq!(running.state.phase(), Phase::Idle);
+    let cancellations = running
+        .state
+        .calls()
+        .iter()
+        .filter(|call| call.as_str() == "cancel")
+        .count();
+
+    // Finalising is not the active-dictation route; local finals use the
+    // separate CancelTranscription command.
+    *running.state.phase.lock().unwrap() = Phase::Finalising;
+    running.state.snapshot.lock().unwrap().phase = Phase::Finalising;
+    assert!(running.handle.cancel_dictation());
+    std::thread::sleep(Duration::from_millis(80));
+    assert_eq!(running.state.phase(), Phase::Finalising);
+    assert_eq!(
+        running
+            .state
+            .calls()
+            .iter()
+            .filter(|call| call.as_str() == "cancel")
+            .count(),
+        cancellations
+    );
+}
+
+#[test]
 fn ping_and_status_stay_responsive_while_start_is_connecting() {
     let running = start(FakeState::new());
     running.state.set_start_delay_ms(300);

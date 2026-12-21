@@ -637,16 +637,34 @@ This is the recommended Windows mode when corporate policy or AV/EDR should
 not see synthetic input; the keyboard shortcut hook still applies for the
 trigger.
 
-`inject = "overlay"` does the same copy-only capture and adds an interactive
-result card: the finished transcript is auto-copied once, shown on the overlay
-with **Copy** and **New dictation** buttons, and collapses to a microphone
-button after `overlay_collapse_secs` (default 8, range 2–120 s). Hovering
-expands the card again; clicking the microphone or New dictation starts a new
-take. The result/microphone overlay is pointer-interactive but still never
-requests keyboard focus; preparing/listening/transcribing stays click-through.
-History re-paste and `retry-last` also copy instead of inserting. If
-`show_popup = false`, overlay mode still auto-copies but no interactive overlay
-appears.
+`inject = "overlay"` does the same copy-only capture and adds a persistent
+microphone plus an interactive result card. The microphone is shown as soon
+as the app starts with overlay mode selected (and immediately when overlay is
+chosen), returns whenever the overlay is idle, and is restored after a
+cancelled or result-less take. The finished transcript is auto-copied once,
+shown on the overlay with **Copy** and **New dictation** buttons, and
+collapses back to that microphone after `overlay_collapse_secs` (default 8,
+range 2–120 s). Hovering never opens it or postpones the collapse. Clicking
+the idle microphone starts dictation; clicking a collapsed result microphone
+expands the result card again. The microphone is a true 64×64 circle with no
+drop shadow or stray border line above it. On Windows, dragging the microphone
+moves the overlay to another screen position and remembers the drop point,
+including a fast flick released immediately (Linux layer-shell drag is not
+implemented). **New dictation** starts a new take.
+The result/microphone overlay is pointer-interactive but still never requests
+keyboard focus; active cards stay click-through except for their cancel X.
+While overlay-mode dictation is preparing or recording, the card is
+interactive and shows an **X** at its right edge for both cloud and local
+engines. Clicking it cancels the take immediately: capture closes, the pending
+text is discarded without copying, the private WAV is deleted and no history
+or transcription is produced; the overlay shrinks back to the standby
+microphone. With the local Whisper engine selected, the `Transcribing…` card
+likewise shows an **X**; clicking it aborts the local finalisation, discards
+its pending text and private WAV, and returns the overlay to the standby
+microphone without copying or adding history. Cloud transcribing remains
+click-through and non-cancellable. History re-paste and `retry-last` also copy instead of inserting. If
+`show_popup = false`, overlay mode still auto-copies but no interactive
+overlay appears.
 
 The fcitx5 addon is `warp_scribe_commit` / `libwarp_scribe_commit.so`, object
 `/warp_scribe`, interface `io.github.enginkirmaci.WarpScribe1`; see
