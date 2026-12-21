@@ -17,11 +17,14 @@ Windows.
 
 ## Local changes from upstream
 
-- `src/bindings.rs` is a target-neutral subset of upstream's bindgen output:
+- `src/bindings.rs` is a pre-generated subset of upstream's bindgen output:
   the whisper/ggml API and GGML/WHISPER constants are unchanged, while the
   unrelated libc/CRT declarations were dropped and `FILE` (used only behind a
   pointer by `ggml_fopen`) is an opaque type. The layout assertions for the
   whisper/ggml structs are kept and pass on both Linux x86_64 and Windows x64.
+  Two C enum aliases, `ggml_log_level` and `whisper_gretype`, are `c_int` on
+  MSVC Windows and `c_uint` elsewhere: MSVC's C enum is signed, and whisper-rs
+  0.16 mirrors that with `repr(i32)` vs `repr(u32)` enum wrappers.
 - `build.rs` always copies the checked-in `src/bindings.rs`; it no longer runs
   bindgen. The unused `bindgen` and `semver` build-dependencies and
   `wrapper.h` were removed. Builds therefore need CMake and a C++ toolchain,
@@ -35,7 +38,7 @@ The generated bindings cover the default upstream headers; enabling GPU
 backends would require regenerating them with the matching headers.
 
 To update it, take the desired upstream release's `sys/` directory, replace
-`src/bindings.rs` with a target-neutral generation (or the existing file if
+`src/bindings.rs` with a pre-generated file (or the existing file if
 the whisper/ggml ABI is unchanged), and repeat the `build.rs`/`Cargo.toml`
 edits above. Keep the Unlicense for whisper-rs and the whisper.cpp/ggml MIT
 notice in `NOTICE`; see `whisper-rs-sys/whisper.cpp/LICENSE`.

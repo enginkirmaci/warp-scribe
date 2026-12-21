@@ -461,6 +461,12 @@ pub const ggml_log_level_GGML_LOG_LEVEL_INFO: ggml_log_level = 2;
 pub const ggml_log_level_GGML_LOG_LEVEL_WARN: ggml_log_level = 3;
 pub const ggml_log_level_GGML_LOG_LEVEL_ERROR: ggml_log_level = 4;
 pub const ggml_log_level_GGML_LOG_LEVEL_CONT: ggml_log_level = 5;
+// MSVC makes a non-negative C enum signed int (i32), while the Linux/glibc
+// generation made it unsigned; whisper-rs mirrors that split with repr(i32)
+// on MSVC Windows and repr(u32) elsewhere.
+#[cfg(all(windows, target_env = "msvc"))]
+pub type ggml_log_level = ::std::os::raw::c_int;
+#[cfg(not(all(windows, target_env = "msvc")))]
 pub type ggml_log_level = ::std::os::raw::c_uint;
 pub const ggml_tensor_flag_GGML_TENSOR_FLAG_INPUT: ggml_tensor_flag = 1;
 pub const ggml_tensor_flag_GGML_TENSOR_FLAG_OUTPUT: ggml_tensor_flag = 2;
@@ -4011,6 +4017,9 @@ pub const whisper_gretype_WHISPER_GRETYPE_CHAR: whisper_gretype = 3;
 pub const whisper_gretype_WHISPER_GRETYPE_CHAR_NOT: whisper_gretype = 4;
 pub const whisper_gretype_WHISPER_GRETYPE_CHAR_RNG_UPPER: whisper_gretype = 5;
 pub const whisper_gretype_WHISPER_GRETYPE_CHAR_ALT: whisper_gretype = 6;
+#[cfg(all(windows, target_env = "msvc"))]
+pub type whisper_gretype = ::std::os::raw::c_int;
+#[cfg(not(all(windows, target_env = "msvc")))]
 pub type whisper_gretype = ::std::os::raw::c_uint;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]

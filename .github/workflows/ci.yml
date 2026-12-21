@@ -26,7 +26,7 @@ jobs:
       # its own fmt, clippy and test pass.
       core_crate: warp-scribe-core
       # whisper-rs-sys compiles the bundled whisper.cpp with CMake. Its
-      # vendored fork carries target-neutral bindings, so no LLVM/libclang is
+      # vendored fork carries checked-in bindings, so no LLVM/libclang is
       # needed on either platform.
       linux_extra_packages: cmake
       build_bins: true

@@ -213,8 +213,8 @@ the provenance rules that are easy to break.
 - Footprint: whisper.cpp is compiled into both binaries, so app size grows;
   the model is never bundled (~0.8 GB download, ~1.6 GB class RAM). Source
   builds need CMake and a C++ toolchain. `vendor/whisper-rs-sys` is a fork of
-  whisper-rs-sys 0.15.0 whose checked-in target-neutral bindings replace
-  build-time bindgen, so no LLVM/libclang is needed; see `vendor/README.md`
+  whisper-rs-sys 0.15.0 whose checked-in bindings replace build-time bindgen,
+  so no LLVM/libclang is needed; see `vendor/README.md`
   before changing or updating it.
 
 ## Input, addon and focus safety

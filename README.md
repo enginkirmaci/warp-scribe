@@ -257,8 +257,8 @@ for them yet. See [Status and coverage](docs/parity.md) for the current state.
   libfcitx5core-dev libfcitx5utils-dev libfcitx5config-dev` on Ubuntu 24.04;
   fcitx5 5.1.24 is verified locally). The bundled whisper.cpp build needs
   CMake and a C++ toolchain; the vendored whisper-rs-sys fork in
-  `vendor/whisper-rs-sys` uses target-neutral checked-in bindings, so no
-  LLVM/libclang is needed. The GPUI Linux dependencies are
+  `vendor/whisper-rs-sys` uses checked-in bindings, so no LLVM/libclang is
+  needed. The GPUI Linux dependencies are
   Wayland/xkbcommon/XCB, Vulkan and Fontconfig headers. To build the Windows
   slice from source, use the pinned Rust channel with its MSVC toolchain plus
   CMake and a C++ toolchain for the bundled whisper.cpp (`winget install
@@ -881,7 +881,7 @@ in [Troubleshooting](docs/troubleshooting.md). Application logs are under
 Requirements: the Rust channel in `rust-toolchain.toml`, GPUI Linux
 development packages, Python 3.11+ (for `scripts/version.py`), CMake and fcitx5
 5.1.x headers (for the addon/CTest), plus a C++ toolchain for the bundled
-whisper.cpp build. The vendored `whisper-rs-sys` fork supplies target-neutral
+whisper.cpp build. The vendored `whisper-rs-sys` fork supplies checked-in
 bindings, so neither LLVM/libclang nor `WHISPER_DONT_GENERATE_BINDINGS` is
 needed. From the app root:
 
