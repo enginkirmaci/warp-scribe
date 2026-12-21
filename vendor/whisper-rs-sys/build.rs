@@ -97,8 +97,6 @@ fn main() {
         }
     }
 
-    println!("cargo:rerun-if-changed=wrapper.h");
-
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
     let whisper_root = out.join("whisper.cpp");
 
