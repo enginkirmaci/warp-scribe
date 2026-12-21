@@ -10,8 +10,10 @@ for those portions.
 
 Warp Scribe compiles whisper.cpp and its ggml library into the binaries for
 the local Whisper Medium dictation engine, through the whisper-rs Rust
-bindings. The pinned model file is not bundled with Warp Scribe; it is
-downloaded or placed locally by the user.
+bindings. It carries a patched fork of whisper-rs-sys 0.15.0 (Unlicense) in
+`vendor/whisper-rs-sys` whose checked-in bindings remove the build-time
+libclang/bindgen requirement. The pinned model file is not bundled with Warp
+Scribe; it is downloaded or placed locally by the user.
 
 whisper.cpp (https://github.com/ggerganov/whisper.cpp) and ggml are
 Copyright (c) 2023-2024 The ggml authors and licensed under the MIT License:

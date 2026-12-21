@@ -7,7 +7,7 @@
 
 [package]
 name = "warp-scribe"
-version = "0.1.65"
+version = "0.1.66"
 edition = "2024"
 description = "Warp Scribe — live dictation at the cursor with ElevenLabs Scribe"
 license = "MIT"
@@ -77,6 +77,12 @@ tempfile = "3"
 
 [build-dependencies]
 warpui-kit-build = { git = "https://github.com/enginkirmaci/warp-suite", tag = "kits-v0.2.203", package = "warpui-kit-build" }
+
+# Warp Scribe fork of whisper-rs-sys 0.15.0: ships target-neutral bindings so
+# Windows builds do not need LLVM/libclang (and Linux no longer needs the
+# bindgen bypass). See vendor/README.md for provenance and local changes.
+[patch.crates-io]
+whisper-rs-sys = { path = "vendor/whisper-rs-sys" }
 
 # Dev/test profile: line tables only, matching warp-suite's root profile so the
 # linked build shares artifacts instead of compiling the graph twice.

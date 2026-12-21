@@ -49,11 +49,9 @@ jobs:
       linux_extra_packages: >-
         cmake g++ fcitx5 fcitx5-modules fcitx5-modules-dev
         libfcitx5core-dev libfcitx5utils-dev libfcitx5config-dev
-      # whisper-rs-sys compiles the bundled whisper.cpp with CMake; the
-      # checked-in Linux bindings avoid needing libclang on this runner.
-      linux_env: 'WHISPER_DONT_GENERATE_BINDINGS=1'
-      # The checked-in bindings are Linux/glibc; Windows generates its own.
-      windows_libclang: true
+      # whisper-rs-sys compiles the bundled whisper.cpp with CMake. Its
+      # vendored fork carries target-neutral bindings, so no LLVM/libclang is
+      # needed on either platform.
       linux_artifact: warp-scribe-release-linux
       windows_artifact: warp-scribe-release-windows
       dry_run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}

@@ -1,0 +1,41 @@
+# Vendored whisper-rs-sys fork
+
+`whisper-rs-sys/` is a fork of the crates.io package `whisper-rs-sys` 0.15.0
+(upstream: <https://codeberg.org/tazz4843/whisper-rs>, git
+`7558e1b72f54f2f22a53589afb77e65681834c36`, `sys/` directory) used only by
+Warp Scribe's local Whisper engine.
+
+## Why it is vendored
+
+Upstream runs `bindgen` in its build script, which loads `libclang.dll` on
+Windows. Without LLVM installed, `whisper-rs-sys` fails in bindgen with
+"Unable to find libclang ... set the `LIBCLANG_PATH` environment variable".
+Its `WHISPER_DONT_GENERATE_BINDINGS` fallback copies a `bindings.rs` that was
+generated on glibc Linux; that file contains Linux CRT types with layout
+assertions (`_G_fpos_t`, `_G_fpos64_t`, `_IO_FILE`) and does not compile for
+Windows.
+
+## Local changes from upstream
+
+- `src/bindings.rs` is a target-neutral subset of upstream's bindgen output:
+  the whisper/ggml API and GGML/WHISPER constants are unchanged, while the
+  unrelated libc/CRT declarations were dropped and `FILE` (used only behind a
+  pointer by `ggml_fopen`) is an opaque type. The layout assertions for the
+  whisper/ggml structs are kept and pass on both Linux x86_64 and Windows x64.
+- `build.rs` always copies the checked-in `src/bindings.rs`; it no longer runs
+  bindgen. The unused `bindgen` and `semver` build-dependencies and
+  `wrapper.h` were removed. Builds therefore need CMake and a C++ toolchain,
+  but no LLVM/libclang.
+- `Cargo.toml` carries a short header comment and drops `wrapper.h` from the
+  packaging include list; package name, version, features, `links` and the
+  whisper.cpp build path are otherwise upstream's.
+
+This fork is used for the app's CPU-only local engine (no Cargo features).
+The generated bindings cover the default upstream headers; enabling GPU
+backends would require regenerating them with the matching headers.
+
+To update it, take the desired upstream release's `sys/` directory, replace
+`src/bindings.rs` with a target-neutral generation (or the existing file if
+the whisper/ggml ABI is unchanged), and repeat the `build.rs`/`Cargo.toml`
+edits above. Keep the Unlicense for whisper-rs and the whisper.cpp/ggml MIT
+notice in `NOTICE`; see `whisper-rs-sys/whisper.cpp/LICENSE`.

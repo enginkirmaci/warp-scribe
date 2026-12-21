@@ -25,13 +25,12 @@ jobs:
       # The engine is a path dependency, not a workspace member, so it needs
       # its own fmt, clippy and test pass.
       core_crate: warp-scribe-core
-      # whisper-rs-sys compiles the bundled whisper.cpp with CMake; the
-      # checked-in Linux bindings avoid needing libclang on this runner.
+      # whisper-rs-sys compiles the bundled whisper.cpp with CMake. Its
+      # vendored fork carries target-neutral bindings, so no LLVM/libclang is
+      # needed on either platform.
       linux_extra_packages: cmake
-      linux_env: 'WHISPER_DONT_GENERATE_BINDINGS=1'
       build_bins: true
       windows: true
-      windows_libclang: true
 
   addon:
     name: fcitx5 addon

@@ -212,7 +212,10 @@ the provenance rules that are easy to break.
   probes. Status shows the active engine/model compactly.
 - Footprint: whisper.cpp is compiled into both binaries, so app size grows;
   the model is never bundled (~0.8 GB download, ~1.6 GB class RAM). Source
-  builds need CMake and a C++ toolchain (plus libclang for bindgen).
+  builds need CMake and a C++ toolchain. `vendor/whisper-rs-sys` is a fork of
+  whisper-rs-sys 0.15.0 whose checked-in target-neutral bindings replace
+  build-time bindgen, so no LLVM/libclang is needed; see `vendor/README.md`
+  before changing or updating it.
 
 ## Input, addon and focus safety
 
@@ -495,7 +498,8 @@ the provenance rules that are easy to break.
   `display_name = "Warp Scribe"`, `gui_bin = "warp-scribe"`,
   `icon_prefix = "warpscribe"`,
   `scalable_svg = "packaging/linux/icons/warpscribe.svg"`,
-  `linux_extra_build = "scripts/build-addon"`, and
+  `linux_extra_build = "scripts/build-addon"`,
+  `cargo_patch = { whisper-rs-sys = "vendor/whisper-rs-sys" }`, and
   `windows_extra = ["packaging/windows/warp-scribe.ico",
   "packaging/windows/README.txt"]`. It is Windows-capable and does not set
   `windows_skip` (the engine stages both exes). Do not edit `app.toml`,
@@ -519,7 +523,7 @@ the provenance rules that are easy to break.
   `enginkirmaci/warp-suite/.github/workflows/app-release.yml@main` with
   `app: warp-scribe`, `core_crate: warp-scribe-core`, `gate: true`,
   `linux_runs_on: ubuntu-24.04`, the fcitx5 apt packages and
-  `WHISPER_DONT_GENERATE_BINDINGS=1`, `windows_libclang: true`, the artifact
+  no libclang setup (the vendored bindings need none), the artifact
   names, the `dry_run` input and the release body. The reusable workflow
   validates the tag against `version.toml`, runs the Rust gate on both
   platforms, checks out `warp-installer` at `target/warp-installer-helper` and runs
@@ -549,8 +553,7 @@ the provenance rules that are easy to break.
   Linux/Windows Rust gate (version consistency, fmt, clippy, app and
   `warp-scribe-core` tests, locked build of both bins; `core_crate:
   warp-scribe-core`, `linux_extra_packages: cmake`,
-  `linux_env: WHISPER_DONT_GENERATE_BINDINGS=1`, `build_bins: true`,
-  `windows: true`, `windows_libclang: true`) and keeps the Linux-only fcitx5
+  `build_bins: true`, `windows: true`) and keeps the Linux-only fcitx5
   addon job inline (fcitx5 5.1.x headers, CMake build and CTest).
 - Packaging assets: `packaging/linux/warp-scribe.desktop` keeps
   `Exec=__WARP_SUITE_BIN__/warp-scribe`, `Icon=warpscribe`,

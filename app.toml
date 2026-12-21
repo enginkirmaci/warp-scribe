@@ -6,6 +6,10 @@ gui_bin = "warp-scribe"
 icon_prefix = "warpscribe"
 scalable_svg = "packaging/linux/icons/warpscribe.svg"
 linux_extra_build = "scripts/build-addon"
+# In the suite workspace a linked app ignores its own [patch.crates-io];
+# warp-installer applies this path patch relative to the app checkout instead.
+# Standalone builds use the same patch declared in Cargo.toml.
+cargo_patch = { whisper-rs-sys = "vendor/whisper-rs-sys" }
 windows_extra = [
     "packaging/windows/warp-scribe.ico",
     "packaging/windows/README.txt",

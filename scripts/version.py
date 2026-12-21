@@ -27,7 +27,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 VERSION_TOML = ROOT / "version.toml"
 LOCK = ROOT / "Cargo.lock"
-SKIP_DIRS = {".git", "target", "out", "dist", ".build"}
+# vendor/ holds third-party crates with their own versions; only this app's
+# manifests and lockfile follow version.toml.
+SKIP_DIRS = {".git", "target", "out", "dist", ".build", "vendor"}
 SEMVER = re.compile(
     r"^(?P<major>\d+)\.(?P<minor>\d+)\.(?P<patch>\d+)"
     r"(?:-(?P<pre>[0-9A-Za-z.-]+))?$"
