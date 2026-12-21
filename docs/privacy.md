@@ -1,7 +1,7 @@
 # Privacy
 
 Warp Scribe can transcribe with ElevenLabs Scribe (cloud, the default) or with
-a local Whisper Medium model. **Audio leaves the device only on the ElevenLabs
+a local Whisper model. **Audio leaves the device only on the ElevenLabs
 route; the local route never sends dictation audio to the network.** The only
 network use of the local route is the explicit, user-initiated model download
 from Hugging Face; `doctor` never downloads it. This page describes exactly
@@ -49,7 +49,7 @@ It is not copied from the old Omarchy app's documentation.
   realtime endpoint (`--mode realtime`, the default). This is a paid request
   started explicitly by the user; it never opens the microphone or the app.
 - **Local dictation and local file transcription (`engine = "whisper"`):**
-  audio is decoded in-process by the Whisper Medium model on the CPU. It is
+  audio is decoded in-process by the selected local Whisper model (CPU by default; an optional Vulkan build can use the GPU). It is
   never sent over a socket or stored anywhere except Warp Scribe's existing
   private recording spool; pre-recorded input for `transcribe --file` is read
   from the path you pass. No API key is used and no cloud credits are consumed.
@@ -94,7 +94,7 @@ Logs share `~/.warp/logs`, the suite's shared log folder.
 |---|---|---|
 | `settings.json` | `0600` | Flat JSON settings, schema version 1; no API key. See [Configuration](configuration.md). |
 | `history.json` | `0600` | Text + metadata only: id, start/end timestamps, model, language, text, duration and optional outcome/error/source markers. Never an audio path. Retention defaults to 30 days / 1,000 entries. A corrupt or unknown-version file is copied to `history.json.bak` and a fresh history starts; the backup is kept until the user removes it. `history = false` stops new writes without deleting the file. |
-| `models/` | dir `0700` (created by the app) | The explicitly downloaded local Whisper model: the pinned `ggml-medium-q8_0.bin` (823,369,779 bytes, SHA-256 verified; the downloaded file is `0600`) and, only while a download runs, a private `.part` file that is removed on failure. A manually placed model file can also live here. The model is not audio, history, a key or a transcript, and it is never bundled with Warp Scribe. History and status record the model name `whisper-medium`, not any audio or model bytes. |
+| `models/` | dir `0700` (created by the app) | The explicitly downloaded local Whisper model(s): pinned `ggml-medium-q8_0.bin` (default), `ggml-medium-q5_0.bin`, `ggml-large-v3-turbo-q5_0.bin` or `ggml-small-q8_0.bin` (size and SHA-256 verified; downloaded files are `0600`) and, only while a download runs, a private `.part` file that is removed on failure. A manually placed model file can also live here. No model is audio, history, a key or a transcript, and none is bundled with Warp Scribe. History and status record the selected model id (`whisper-medium` for the default), not any audio or model bytes. |
 | `api-key` | `0600` | The ElevenLabs API key in plaintext, in a `0700` directory, for the cloud engine; the local engine needs no key. `$ELEVENLABS_API_KEY` takes precedence. See [The API key](#the-api-key). |
 | `recordings/` | dir `0700` | Private 16 kHz mono WAV spool. Every take is written here while recording (`0600`, recognisable unfinished header). A successful or empty take deletes its WAV. A failed take keeps its WAV for `retry-last`; the spool prunes WAVs older than 7 days or beyond 200 MB, always keeps the newest failed take, and never touches a take while it is being recorded. A successful retry writes an **empty** private `<take>.txt` metadata-only finished marker (`0600`, no transcript text) **before** delivery and deletes the WAV on success; these markers are never pruned automatically (an old text sidecar from the old app is still respected as a finished marker). No successful live take writes a `.txt` marker. |
 | `media-pause.json` | `0600` | Crash-safe MPRIS ticket written only while a dictation holds playing players; records each held player's bus name, identity, track title, how it was held (`paused` or `muted`) and the original volume for a mute. It is removed when players are released and recovered on the next start after a crash. The running-app door status exposes only player identity and `paused`/`muted` mode, never the bus name or title; the standalone `warp-scribe-cli media status --json` reads the ticket directly and can include bus name, title and hold/volume, so treat that output as private. |
@@ -143,7 +143,7 @@ Either way the retry writes an **empty** `0600`
 delivers at most once (in v0.1 the T06 clipboard-only route copies the text;
 no synthetic paste is sent), records the recovered text in history when
 history is enabled (once, with source `retry-last`; usage sums stored
-entries; the entry's model is `whisper-medium` for a local retry), and deletes
+entries; the entry's model is the selected local model id (`whisper-medium` by default) for a local retry), and deletes
 the WAV. If a local retry fails, the WAV stays spooled for a later manual
 retry and no automatic cloud retry is attempted. Mid-take reconnects and
 take-start cloud errors never switch to the local engine. A second retry of the same take is a quiet

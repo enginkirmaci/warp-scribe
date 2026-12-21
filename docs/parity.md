@@ -24,8 +24,8 @@ artifacts, and no release or suite pin has been made for it yet.
 | Document / section | Covers | Primary implementation / evidence |
 |---|---|---|
 | [README](../README.md) | What Warp Scribe is, engine selection and local Whisper Medium, status, requirements, install, key/onboarding, Right Alt snippet, injection modes, recovery, History view/search/paste/clear/usage, media/tones/notifications, Settings panes/onboarding summary, CLI summary, configuration summary, privacy summary, troubleshooting, development, licence | Plan + T01–T39 cards plus the local-engine checkout; `src/`, `crates/warp-scribe-core`, `addon/`, ADRs |
-| [Configuration](configuration.md) | Settings file, all 36 settings fields (+ `schema_version`)/defaults/ranges, FIELDS (35 editable)/panel lists, engine and Live/Batch dictation mode selection, separate `language`/`whisper_language`, batch options, local Whisper Medium engine/model/retry fallback, Settings UI panes/key verify-store flow/T06 inert labels, injection modes (auto/live/deferred/clipboard/overlay) and the overlay timeout, key precedence, validation, data-file overview | `crates/warp-scribe-core/src/settings.rs`, `whisper/`, `key.rs`, `paths.rs`, `inject.rs`, `session.rs`, `src/ui/settings.rs`, `src/panel.rs`, `src/overlay.rs`, `src/host.rs` |
-| [CLI reference](cli.md) | GUI flags, all current CLI commands/flags/exit codes, status JSON (`whisper-medium`/`scribe_v3`), addon, doctor check ids (including `language`, `local_model`, `local_runtime`), verify-key, config/history/usage/copy-last/paste-last/media/transcribe (selected engine), settings (35 keys)/retry-last/history clear | `src/bin/warp-scribe-cli.rs`, `core/src/{doctor,addon_install,transcribe,history,usage,media,inject}.rs`, `core/src/whisper/`, `door.rs` |
+| [Configuration](configuration.md) | Settings file, all 41 settings fields (+ `schema_version`)/defaults/ranges, FIELDS (40 editable)/panel lists, engine and Live/Batch dictation mode selection, separate `language`/`whisper_language`, batch options, local Whisper engine with selectable pinned models, performance tuning (threads, beam, adaptive encoder window, optional Vulkan device) and retry fallback, Settings UI panes/key verify-store flow/T06 inert labels, injection modes (auto/live/deferred/clipboard/overlay) and the overlay timeout, key precedence, validation, data-file overview | `crates/warp-scribe-core/src/settings.rs`, `whisper/`, `key.rs`, `paths.rs`, `inject.rs`, `session.rs`, `src/ui/settings.rs`, `src/panel.rs`, `src/overlay.rs`, `src/host.rs` |
+| [CLI reference](cli.md) | GUI flags, all current CLI commands/flags/exit codes, status JSON (`whisper-medium`/`scribe_v3`), addon, doctor check ids (including `language`, `local_model`, `local_runtime`), verify-key, config/history/usage/copy-last/paste-last/media/transcribe (selected engine), settings (40 keys)/retry-last/history clear | `src/bin/warp-scribe-cli.rs`, `core/src/{doctor,addon_install,transcribe,history,usage,media,inject}.rs`, `core/src/whisper/`, `door.rs` |
 | [Privacy](privacy.md) | What leaves the machine (cloud live/retry/transcribe, explicit model download, verify handshake), local route no-audio guarantee, local paths/modes/retention including `models/`, history/recovery, clipboard, notifications, key, addon/door trust, deletion | `paths.rs`, `history.rs`, `recovery.rs`, `media.rs`, `key.rs`, `whisper/`, `addon_install.rs`, `notify.rs` |
 | [Troubleshooting](troubleshooting.md) | Doctor-first workflow, common failures and fixes (including local model/download/fallback/switch-back), notifications/retry/fallback behaviour, logs/evidence, reset/repair | `doctor.rs`, `whisper/`, `snippet.rs`, `autostart.rs`, `host.rs`, `addon_install.rs` |
 | [AGENTS](../AGENTS.md) | Architecture, MIT/provenance/third-party notices, two bins/headless core, host/asset boundaries, dictation engines/local Whisper Medium, door/CLI, addon/focus token, no-Hyprland-IPC, tones/notifications, data paths, packaging, fake-only tests, commands | Repository rules and current code |
@@ -64,7 +64,7 @@ owner-assisted desktop checks remaining where the task card records them;
 | One-time importer | T11 | **removed by owner decision (2026-12-16)** | No import code, paths, report, onboarding/diagnostics surfaces, CLI output or tests remain; there is no migration feature |
 | Capture + private spool | T12 | verified | `audio.rs`, `spool.rs`, `tests/audio_spool.rs` |
 | Scribe provider | T13 | verified with local servers; opt-in live smoke ignored | `provider/`, tests; no live API in automated tests |
-| Local Whisper Medium engine | current checkout | **implemented; no release/pin yet.** Selectable `engine` (`elevenlabs` default, `whisper`) and retry-only `fallback_to_local` (default off); pinned `ggml-medium-q8_0.bin` (823,369,779 bytes, SHA-256, `~/.warp/scribe/models/`) with explicit Settings/onboarding download (`.part`, size+SHA-256 verify, atomic rename) or manual placement; in-process whisper.cpp via whisper-rs, CPU-only, one worker, automatic thread budget (logical CPUs, capped at 16); fixed live gate (silence 0.6 s, 25 s segment, 5 s/8 s preview at beam 1, finals beam 5, temperature 0, no previous-text conditioning, keyterms + last 30 context words, no overlap); previews never enter the transcript; stop flushes only past the 0.5 s/speech gate; no key or dictation network traffic (only the explicit Hugging Face model download); `whisper-medium` in status/history; keyless local `transcribe --file` both modes; `retry-last`/failed-take retry use the selected engine or the verified local fallback; `doctor` adds `local_model`/`local_runtime` and treats a missing key as an OK info note; Settings/onboarding engine choice, conditional fields, model card and engine-aware Finish; status engine label | `settings.rs`, `paths.rs`, `provider/mod.rs`, `recovery.rs`, `session.rs`, `transcribe.rs`, `doctor.rs`, `whisper/`, `src/bin/warp-scribe-cli.rs`, `src/panel.rs`, `src/ui/{settings,onboarding}.rs`, `src/overlay.rs`, `src/core_link.rs`; tests `whisper_model.rs`, `whisper_provider.rs`, `whisper_settings.rs`, updated `doctor.rs`/`recovery.rs`/`provider_realtime.rs` and panel/UI probes. Not in the published v0.1.42/0.1.44 artifacts; release tag, suite pin and owner-assisted live model checks remain separate steps |
+| Local Whisper Medium engine | current checkout | **implemented; no release/pin yet.** Selectable `engine` (`elevenlabs` default, `whisper`) and retry-only `fallback_to_local` (default off); four pinned models (`medium_q8_0` default, `medium_q5_0`, `large_v3_turbo_q5_0`, `small_q8_0`) under `~/.warp/scribe/models/` with explicit Settings/onboarding download (`.part`, size+SHA-256 verify, atomic rename) or manual placement; in-process whisper.cpp via whisper-rs; selectable `whisper_threads` (auto or 1–16), `whisper_beam` (1–8, default 5; previews beam 1), `whisper_adaptive_audio_ctx` (short-audio encoder window under 30 s, default off), `whisper_device` (`cpu` default or `vulkan` when built with the optional feature, CPU fallback) and `whisper_model`; fixed live gate (silence 0.6 s, 25 s segment, 5 s/8 s preview, temperature 0, no previous-text conditioning, keyterms + last 30 context words, no overlap); previews never enter the transcript; stop flushes only past the 0.5 s/speech gate; no key or dictation network traffic (only the explicit Hugging Face model download); selected local model id (`whisper-medium` default) in status/history; keyless local `transcribe --file` both modes; `retry-last`/failed-take retry use the selected engine or the verified local fallback; `doctor` adds `local_model`/`local_runtime` and treats a missing key as an OK info note; Settings/onboarding engine choice, conditional fields, model card and engine-aware Finish; status engine label | `settings.rs`, `paths.rs`, `provider/mod.rs`, `recovery.rs`, `session.rs`, `transcribe.rs`, `doctor.rs`, `whisper/`, `src/bin/warp-scribe-cli.rs`, `src/panel.rs`, `src/ui/{settings,onboarding}.rs`, `src/overlay.rs`, `src/core_link.rs`; tests `whisper_model.rs`, `whisper_provider.rs`, `whisper_settings.rs`, updated `doctor.rs`/`recovery.rs`/`provider_realtime.rs` and panel/UI probes. Not in the published v0.1.42/0.1.44 artifacts; release tag, suite pin and owner-assisted live model checks remain separate steps |
 | Production addon | T14 | verified build/tests | `addon/`, CTest, `scripts/build-addon`, `app.toml linux_extra_build` |
 | Addon client/install | T15 | verified with fakes + live owner check recorded | `fcitx.rs`, `addon_install.rs`, tests |
 | Input router | T16 | verified | `inject.rs`, `tests/inject.rs`, `paste_fallback.rs` tests |
@@ -146,19 +146,25 @@ behavioural choices remain part of the v0.1.42 release, not hidden by the docs:
 The local Whisper Medium engine adds these documented boundaries (current
 checkout, no release yet):
 
-8. **One model only, explicit download, no model picker.** Only the pinned
-   `ggml-medium-q8_0.bin` (q8_0) is supported; there is no small/base/turbo
-   ladder, other quantization or file picker, and nothing downloads
-   automatically. The model is not bundled; the app binaries grow because
-   whisper.cpp is compiled in. Manual placement under
-   `~/.warp/scribe/models/` is the offline route; there is no CLI download
-   command. `doctor` reports the model state and never downloads it.
+8. **Four pinned models, explicit download, no arbitrary picker.** The local
+   engine supports `ggml-medium-q8_0.bin` (default), `ggml-medium-q5_0.bin`,
+   `ggml-large-v3-turbo-q5_0.bin` and `ggml-small-q8_0.bin`, selected with
+   `whisper_model`; there is no unpinned model, arbitrary file picker or
+   automatic download. For performance the recommended order on a slow laptop
+   is `medium_q5_0`, then `small_q8_0` (lower accuracy). Models are not
+   bundled; the app binaries grow because whisper.cpp is compiled in. Manual
+   placement under `~/.warp/scribe/models/` is the offline route; there is no
+   CLI download command. `doctor` reports the selected model state and never
+   downloads it.
 9. **No streaming claim.** The local engine is not a streaming recognizer:
    previews refresh every 5 s of audio over the last 8 s and final text
    arrives at a segment boundary (0.6 s trailing silence or the 25 s limit).
-   Previews never enter the transcript. The local thresholds, beam sizes,
-   thread budget (logical CPUs, capped at 16), 25 s limit and 30-word context
-   are fixed, not settings.
+   Previews never enter the transcript. The local thresholds, preview beam
+   (1), 25 s limit and 30-word context are fixed, not settings; the final beam
+   (`whisper_beam`, default 5), adaptive encoder window, thread count and
+   device are settings, as is the selected model. With the optional `vulkan`
+   Cargo feature the engine can run on the GPU (CPU by default, automatic CPU
+   fallback); plain CPU builds need no Vulkan toolchain.
 10. **Retry-only fallback; no mid-take or take-start switch.**
     `fallback_to_local = true` is meaningful only while
     `engine = "elevenlabs"` and only a failed take's retry may use the
@@ -178,7 +184,7 @@ checkout, no release yet):
     not read or import `~/.config/omarchy-scribe`, its key, history or
     language file, and does not add any import surface. History still stores
     text + metadata only (never audio paths), now recording the model name
-    `whisper-medium` for local takes and retries; the model file is a separate
+    the selected local model id (`whisper-medium` default) for local takes and retries; the model file is a separate
     `models/` artifact and no new telemetry was added.
 
 ## Verification trail for this final pass
@@ -208,7 +214,7 @@ checkout, no release yet):
   approval.
 - Local-engine documentation pass (current checkout): the model path, pin URL,
   size and SHA-256, `.part` download/verification flow, live constants, key
-  handling, retry fallback, 35 editable settings keys, `whisper-medium`
+  handling, retry fallback, 40 editable settings keys, the selected local model id (`whisper-medium` default)
   status/history model, `local_model`/`local_runtime` doctor checks, Settings
   conditional fields, onboarding Finish/Skip conditions, status engine label
   and `PanelServices` model seam were checked against `settings.rs`,

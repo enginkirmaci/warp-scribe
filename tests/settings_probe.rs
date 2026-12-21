@@ -19,7 +19,9 @@ use warp_scribe::ui::settings::{
     BATCH_INJECT_NOTE, CLIPBOARD_INJECT_NOTE, CLIPBOARD_NOTE, CLOUD_BATCH_NOTE,
     CLOUD_MISSING_KEY_HINT, DICTATION_MODE_DESC, ENGINE_ROW_DESC, FALLBACK_TO_LOCAL_DESC,
     MODEL_CARD_DESC, OVERLAY_COLLAPSE_DESC, OVERLAY_INJECT_NOTE, PASTE_SETTLE_DESC, PROVIDER_NOTE,
-    WHISPER_BATCH_NOTE, WHISPER_KEYTERMS_DESC, WHISPER_LANGUAGE_DESC, validate_setting,
+    WHISPER_ADAPTIVE_AUDIO_CTX_DESC, WHISPER_BATCH_NOTE, WHISPER_BEAM_DESC, WHISPER_DEVICE_DESC,
+    WHISPER_DEVICE_UNAVAILABLE_DESC, WHISPER_KEYTERMS_DESC, WHISPER_LANGUAGE_DESC,
+    WHISPER_MODEL_DESC, WHISPER_POWER_NOTE, WHISPER_THREADS_DESC, validate_setting,
 };
 use warp_scribe_core::doctor::{Check, Report};
 use warp_scribe_core::onboarding;
@@ -27,6 +29,7 @@ use warp_scribe_core::provider::KeyCheck;
 use warp_scribe_core::session::Phase;
 use warp_scribe_core::settings::{BatchNumbersFormat, DictationMode, Engine, InjectMode, Settings};
 use warp_scribe_core::shortcut::Shortcut;
+use warp_scribe_core::whisper::WhisperModel;
 
 const FAKE_GOOD_KEY: &str = "probe_fake_good_key_12345";
 const FAKE_BAD_KEY: &str = "probe_fake_bad_key_99999";
@@ -1417,10 +1420,11 @@ fn settings_dictation_copy_describes_both_engines_honestly() {
         "the provider note must not claim streaming"
     );
     assert!(note.contains("elevenlabs scribe (cloud)"));
-    assert!(note.contains("whisper medium (local)"));
+    assert!(note.contains("whisper (local)"));
     assert!(note.contains("needs no api key"));
     assert!(note.contains("never sends dictation audio over the network"));
-    assert!(note.contains("pinned q8_0 model"));
+    assert!(note.contains("selectable pinned q8_0/q5_0 models"));
+    assert!(note.contains("medium q8_0 by default"));
     assert!(note.contains("scribe_v2_realtime"));
     assert!(note.contains("scribe_v3"));
     assert!(note.contains("scribe_v2"));
@@ -1480,6 +1484,46 @@ fn settings_dictation_copy_describes_both_engines_honestly() {
     assert!(local_batch.contains("final beam"));
     assert!(local_batch.contains("scribe-only"));
     assert!(local_batch.contains("do not apply"));
+
+    let model = WHISPER_MODEL_DESC.to_ascii_lowercase();
+    assert!(model.contains("medium q8_0"));
+    assert!(model.contains("recommended"));
+    assert!(model.contains("medium q5_0"));
+    assert!(model.contains("small q8_0"));
+    assert!(model.contains("large v3 turbo q5_0"));
+    assert!(model.contains("downloads separately"));
+
+    let threads = WHISPER_THREADS_DESC.to_ascii_lowercase();
+    assert!(threads.contains("recommended"));
+    assert!(threads.contains("6–8"));
+    assert!(threads.contains("1355u"));
+    assert!(threads.contains("auto"));
+
+    let beam = WHISPER_BEAM_DESC.to_ascii_lowercase();
+    assert!(beam.contains("recommended"));
+    assert!(beam.contains("1–2"));
+    assert!(beam.contains("beam 1"));
+
+    let adaptive = WHISPER_ADAPTIVE_AUDIO_CTX_DESC.to_ascii_lowercase();
+    assert!(adaptive.contains("recommended"));
+    assert!(adaptive.contains("30-second"));
+    assert!(adaptive.contains("30 seconds"));
+
+    let device = WHISPER_DEVICE_DESC.to_ascii_lowercase();
+    assert!(device.contains("cpu"));
+    assert!(device.contains("vulkan"));
+    assert!(device.contains("integrated"));
+    assert!(device.contains("falls back to cpu"));
+
+    let unavailable = WHISPER_DEVICE_UNAVAILABLE_DESC.to_ascii_lowercase();
+    assert!(unavailable.contains("no vulkan backend"));
+    assert!(unavailable.contains("--features vulkan"));
+    assert!(unavailable.contains("falls back to cpu"));
+
+    let power = WHISPER_POWER_NOTE.to_ascii_lowercase();
+    assert!(power.contains("plugged in"));
+    assert!(power.contains("performance"));
+    assert!(power.contains("never changes os power settings"));
 
     let inject_batch = BATCH_INJECT_NOTE.to_ascii_lowercase();
     assert!(inject_batch.contains("live mode only"));
@@ -1948,6 +1992,123 @@ fn settings_local_batch_shows_its_note_and_hides_scribe_batch_options(
             "{selector} must hide for local batch mode"
         );
     }
+}
+
+#[gpui_kit::gpui::test]
+fn settings_local_performance_controls_exist_and_apply_tuning(cx: &mut gpui::TestAppContext) {
+    let services = FakeServices::default();
+    services.set_model_status(fake_model_missing());
+    let local = Settings {
+        engine: Engine::Whisper,
+        dictation_mode: DictationMode::Batch,
+        ..Settings::default()
+    };
+    let (probe, _home, _environment) = background_settings_probe_with(cx, local.clone(), services);
+    let main = open_panel_window(cx, &probe, 1200., 3200.);
+    let view = visual(main, cx);
+    let root = root_entity(view, main);
+
+    click(view, "settings-section-dictation");
+    pump_until(cx, view, |view| {
+        view.read(|cx| root.read(cx).settings_model_card_state().0.is_some())
+    });
+    redraw(view);
+
+    for selector in [
+        "settings-row-whisper_model",
+        "settings-row-whisper_threads",
+        "settings-row-whisper_beam",
+        "settings-row-whisper_adaptive_audio_ctx",
+        "settings-row-whisper_device",
+        "settings-whisper-power-note",
+    ] {
+        assert!(
+            view.debug_bounds(selector).is_some(),
+            "{selector} should show for the local engine"
+        );
+    }
+
+    // Model choice: the segmented control queues the canonical value.
+    click(view, "settings-whisper_model-small_q8_0");
+    assert_eq!(
+        probe
+            .core
+            .settings_changes()
+            .last()
+            .and_then(|changes| changes.get("whisper_model"))
+            .map(String::as_str),
+        Some("small_q8_0")
+    );
+    // Accepting the model change makes the card follow the new selection and
+    // read that model's status instead of showing the old model's state.
+    let mut changed_model = local.clone();
+    changed_model.whisper_model = WhisperModel::SmallQ8_0;
+    probe.core.accept_settings(&changed_model);
+    pump(cx, Some(view));
+    pump_until(cx, view, |view| {
+        view.read(|cx| root.read(cx).settings_model_card_state().0.is_some())
+    });
+    redraw(view);
+    assert_eq!(
+        probe.services.model_status_models().last().copied(),
+        Some(WhisperModel::SmallQ8_0),
+        "the model card reads the newly selected model's status"
+    );
+    click(view, "settings-whisper_device-vulkan");
+    assert_eq!(
+        probe
+            .core
+            .settings_changes()
+            .last()
+            .and_then(|changes| changes.get("whisper_device"))
+            .map(String::as_str),
+        Some("vulkan")
+    );
+    click(view, "switch-Adapt encoder to audio length");
+    assert_eq!(
+        probe
+            .core
+            .settings_changes()
+            .last()
+            .and_then(|changes| changes.get("whisper_adaptive_audio_ctx"))
+            .map(String::as_str),
+        Some("true")
+    );
+
+    // Numeric tuning fields validate inline and send canonical strings.
+    let beam = field_focus(view, &root, "whisper_beam");
+    focus_and_type(view, &beam, "0", true);
+    assert!(
+        view.debug_bounds("settings-error-whisper_beam").is_some(),
+        "beam 0 is refused inline"
+    );
+    focus_and_type(view, &beam, "2", true);
+    assert_eq!(
+        probe
+            .core
+            .settings_changes()
+            .last()
+            .and_then(|changes| changes.get("whisper_beam"))
+            .map(String::as_str),
+        Some("2")
+    );
+    let threads = field_focus(view, &root, "whisper_threads");
+    focus_and_type(view, &threads, "12 threads", true);
+    assert!(
+        view.debug_bounds("settings-error-whisper_threads")
+            .is_some(),
+        "a non-integer thread count is refused inline"
+    );
+    focus_and_type(view, &threads, "8", true);
+    assert_eq!(
+        probe
+            .core
+            .settings_changes()
+            .last()
+            .and_then(|changes| changes.get("whisper_threads"))
+            .map(String::as_str),
+        Some("8")
+    );
 }
 
 #[gpui_kit::gpui::test]

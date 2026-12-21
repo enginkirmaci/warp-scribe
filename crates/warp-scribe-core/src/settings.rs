@@ -24,6 +24,8 @@ use warpui_kit_platform::config::{Error as StoreError, Store};
 
 use crate::paths::prepare_private_file;
 pub use crate::shortcut::{DEFAULT_SHORTCUT, validate_shortcut};
+use crate::whisper::config::WhisperDevice;
+use crate::whisper::model::WhisperModel;
 
 /// The only settings schema version this build reads or writes.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -58,6 +60,12 @@ pub const MAX_OVERLAY_COLLAPSE_SECS: u64 = 120;
 /// `keepalive_interval_ms`: 0 disables it, otherwise 500-10000 ms.
 pub const MIN_KEEPALIVE_MS: u64 = 500;
 pub const MAX_KEEPALIVE_MS: u64 = 10_000;
+/// Local Whisper thread count: `auto` or 1..=16 (`MAX_MODEL_THREADS`).
+pub const DEFAULT_WHISPER_THREADS: &str = "auto";
+/// Local Whisper final-segment beam search: 1..=8.
+pub const MIN_WHISPER_BEAM: u64 = 1;
+pub const MAX_WHISPER_BEAM: u64 = 8;
+pub const DEFAULT_WHISPER_BEAM: u64 = 5;
 /// The suite's window floor and the largest side a remembered box may name.
 pub const MIN_WINDOW_W: i32 = 640;
 pub const MIN_WINDOW_H: i32 = 480;
@@ -262,6 +270,17 @@ pub struct Settings {
     /// Kept separate from the ElevenLabs `language` so switching engines
     /// never rewrites the other engine's language.
     pub whisper_language: String,
+    /// The local Whisper model file to use (default `medium_q8_0`).
+    pub whisper_model: WhisperModel,
+    /// Worker thread count for local inference: `auto` (all logical CPUs,
+    /// capped at 16) or an explicit 1..=16.
+    pub whisper_threads: String,
+    /// Beam search width for local final segments (1..=8, default 5).
+    pub whisper_beam: u64,
+    /// Shrink the encoder window to the audio length on takes under 30 s.
+    pub whisper_adaptive_audio_ctx: bool,
+    /// Local compute device (`cpu` default or `vulkan` when built in).
+    pub whisper_device: WhisperDevice,
     pub commit: String,
     pub vad_silence_threshold_secs: f64,
     pub keyterms: Vec<String>,
@@ -311,6 +330,11 @@ impl Default for Settings {
             model: "scribe_v3_live".to_string(),
             language: "auto".to_string(),
             whisper_language: "auto".to_string(),
+            whisper_model: WhisperModel::MediumQ8_0,
+            whisper_threads: DEFAULT_WHISPER_THREADS.to_string(),
+            whisper_beam: DEFAULT_WHISPER_BEAM,
+            whisper_adaptive_audio_ctx: false,
+            whisper_device: WhisperDevice::Cpu,
             commit: "turn_prediction".to_string(),
             vad_silence_threshold_secs: 2.5,
             keyterms: Vec::new(),
@@ -364,7 +388,7 @@ pub const PANEL_FIELDS: [&str; 14] = [
 /// Every app setting and switch, accepted by
 /// [`apply_changes`]. `keep_audio`, `key_file` and the old `osd` name are not
 /// settings in Warp Scribe.
-pub const FIELDS: [&str; 35] = [
+pub const FIELDS: [&str; 40] = [
     "engine",
     "fallback_to_local",
     "dictation_mode",
@@ -374,6 +398,11 @@ pub const FIELDS: [&str; 35] = [
     "model",
     "language",
     "whisper_language",
+    "whisper_model",
+    "whisper_threads",
+    "whisper_beam",
+    "whisper_adaptive_audio_ctx",
+    "whisper_device",
     "commit",
     "vad_silence_threshold_secs",
     "keyterms",
@@ -452,7 +481,7 @@ impl Settings {
                 DictationMode::Live => self.model.clone(),
                 DictationMode::Batch => crate::provider::BATCH_MODEL.to_string(),
             },
-            Engine::Whisper => crate::whisper::MODEL_ID.to_string(),
+            Engine::Whisper => self.whisper_model.model_id().to_string(),
         }
     }
 
@@ -582,6 +611,23 @@ impl Settings {
             sanitize_languages(&label, &self.secondary_languages, &mut warnings);
         self.keepalive_interval_ms =
             sanitize_keepalive(&label, self.keepalive_interval_ms, &mut warnings);
+
+        match validate_whisper_threads(&self.whisper_threads) {
+            Ok(canonical) => self.whisper_threads = canonical,
+            Err(error) => {
+                warnings.push(format!(
+                    "{label}: {error}; using `{DEFAULT_WHISPER_THREADS}`"
+                ));
+                self.whisper_threads = DEFAULT_WHISPER_THREADS.to_string();
+            }
+        }
+        if !(MIN_WHISPER_BEAM..=MAX_WHISPER_BEAM).contains(&self.whisper_beam) {
+            warnings.push(format!(
+                "{label}: whisper_beam {} is outside {MIN_WHISPER_BEAM}..={MAX_WHISPER_BEAM}; using {DEFAULT_WHISPER_BEAM}",
+                self.whisper_beam
+            ));
+            self.whisper_beam = DEFAULT_WHISPER_BEAM;
+        }
 
         match validate_shortcut(&self.shortcut) {
             Ok(canonical) => self.shortcut = canonical,
@@ -868,6 +914,72 @@ pub fn validate_dictation_mode(raw: &str) -> Result<String, String> {
     }
 }
 
+/// Validate `whisper_threads`: `auto` or an integer 1..=16.
+pub fn validate_whisper_threads(raw: &str) -> Result<String, String> {
+    let raw = raw.trim();
+    if raw.eq_ignore_ascii_case("auto") {
+        return Ok(DEFAULT_WHISPER_THREADS.to_string());
+    }
+    let Ok(threads) = raw.parse::<usize>() else {
+        return Err(format!(
+            "whisper_threads must be `auto` or a whole number from 1 to {}, not `{raw}`",
+            crate::whisper::MAX_MODEL_THREADS
+        ));
+    };
+    if (1..=crate::whisper::MAX_MODEL_THREADS).contains(&threads) {
+        Ok(threads.to_string())
+    } else {
+        Err(format!(
+            "whisper_threads must be `auto` or from 1 to {}, not `{raw}`",
+            crate::whisper::MAX_MODEL_THREADS
+        ))
+    }
+}
+
+/// Parse `whisper_threads` into `None` (auto) or an explicit worker count.
+pub fn parse_whisper_threads(raw: &str) -> Result<Option<usize>, String> {
+    let canonical = validate_whisper_threads(raw)?;
+    Ok(if canonical == DEFAULT_WHISPER_THREADS {
+        None
+    } else {
+        Some(canonical.parse::<usize>().unwrap_or(1))
+    })
+}
+
+/// Validate `whisper_beam`: 1..=8.
+pub fn validate_whisper_beam(value: u64) -> Result<u64, String> {
+    if (MIN_WHISPER_BEAM..=MAX_WHISPER_BEAM).contains(&value) {
+        Ok(value)
+    } else {
+        Err(format!(
+            "whisper_beam must be between {MIN_WHISPER_BEAM} and {MAX_WHISPER_BEAM}"
+        ))
+    }
+}
+
+/// Validate a local Whisper model value, returning its canonical name.
+pub fn validate_whisper_model(raw: &str) -> Result<String, String> {
+    WhisperModel::parse(raw)
+        .map(|model| model.as_str().to_string())
+        .ok_or_else(|| {
+            let values: Vec<&str> = WhisperModel::ALL
+                .iter()
+                .map(|model| model.as_str())
+                .collect();
+            format!(
+                "whisper_model must be one of {}, not `{raw}`",
+                values.join(", ")
+            )
+        })
+}
+
+/// Validate a local Whisper device value (`cpu` or `vulkan`).
+pub fn validate_whisper_device(raw: &str) -> Result<String, String> {
+    WhisperDevice::parse(raw)
+        .map(|device| device.as_str().to_string())
+        .ok_or_else(|| format!("whisper_device must be `cpu` or `vulkan`, not `{raw}`"))
+}
+
 /// Validate the Scribe batch numbers format (`digits` or `words`).
 pub fn validate_batch_numbers_format(raw: &str) -> Result<String, String> {
     match raw.trim() {
@@ -1107,6 +1219,26 @@ fn apply_change(settings: &mut Settings, key: &str, raw: &str) -> Result<(), Set
         "language" => settings.language = validate_language(raw).map_err(invalid)?,
         "whisper_language" => {
             settings.whisper_language = validate_language(raw).map_err(invalid)?
+        }
+        "whisper_model" => {
+            let canonical = validate_whisper_model(raw).map_err(invalid)?;
+            settings.whisper_model = WhisperModel::parse(&canonical)
+                .expect("validate_whisper_model returns a known model");
+        }
+        "whisper_threads" => {
+            settings.whisper_threads = validate_whisper_threads(raw).map_err(invalid)?;
+        }
+        "whisper_beam" => {
+            let value = parse_u64(key, raw)?;
+            settings.whisper_beam = validate_whisper_beam(value).map_err(invalid)?;
+        }
+        "whisper_adaptive_audio_ctx" => {
+            settings.whisper_adaptive_audio_ctx = parse_bool(key, raw)?;
+        }
+        "whisper_device" => {
+            let canonical = validate_whisper_device(raw).map_err(invalid)?;
+            settings.whisper_device = WhisperDevice::parse(&canonical)
+                .expect("validate_whisper_device returns a known device");
         }
         "commit" => settings.commit = validate_commit(raw).map_err(invalid)?,
         "vad_silence_threshold_secs" => {

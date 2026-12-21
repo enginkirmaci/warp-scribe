@@ -2527,6 +2527,7 @@ mod scripted_process {
                 connect_calls: Arc::new(Mutex::new(0)),
                 batch_calls: Arc::new(Mutex::new(Vec::new())),
                 batch_fail: false,
+                batch_hang: false,
                 delay: Duration::ZERO,
                 reconnect_delay: Duration::ZERO,
                 fail: false,

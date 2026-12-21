@@ -33,6 +33,7 @@ use crate::recovery::{Delivery, RetryAction, RetryBackend, RetryOptions, RetryRe
 use crate::settings::{DictationMode, Engine, Settings};
 use crate::spool::{Spool, SpoolError, TakeOutcome, settle_path};
 use crate::tones::{Cue, TonePlayer};
+use crate::whisper::{WhisperConfig, is_local_model_id};
 
 /// The cap on the pre-roll window (and the reconnect gap replay): two seconds
 /// of 100 ms chunks.
@@ -74,7 +75,7 @@ fn drain_timeout_for(settings: &Settings) -> Duration {
 /// audio captured while it loads (bounded to two minutes) so a first take is
 /// not silently truncated before Whisper starts listening.
 fn connect_pre_roll(model: &str) -> PreRoll {
-    if model == crate::whisper::MODEL_ID {
+    if is_local_model_id(model) {
         PreRoll::with_capacity(LOCAL_CONNECT_PRE_ROLL_CHUNKS)
     } else {
         PreRoll::new()
@@ -401,6 +402,7 @@ impl RealtimeConnector {
         key: Option<ApiKey>,
     ) -> Self {
         provider.set_whisper_language(Some(settings.whisper_language.clone()));
+        provider.set_whisper_config(WhisperConfig::from_settings(settings));
         Self::from_parts(
             provider,
             LiveOptions::from_settings(settings),
@@ -437,6 +439,7 @@ impl RealtimeConnector {
     pub fn scribe(settings: &Settings, key: Option<ApiKey>) -> Self {
         let provider: Arc<dyn TranscriptionProvider> = Arc::new(ScribeProvider::new());
         provider.set_whisper_language(Some(settings.whisper_language.clone()));
+        provider.set_whisper_config(WhisperConfig::from_settings(settings));
         Self::from_parts(
             provider,
             LiveOptions::from_settings(settings),
@@ -489,6 +492,8 @@ impl Connector for RealtimeConnector {
         // language/model/commit/VAD/keyterms/provider options.
         self.provider
             .set_whisper_language(Some(settings.whisper_language.clone()));
+        self.provider
+            .set_whisper_config(WhisperConfig::from_settings(settings));
         self.options = LiveOptions::from_settings(settings);
         self.batch = BatchOptions::from_settings(settings);
     }

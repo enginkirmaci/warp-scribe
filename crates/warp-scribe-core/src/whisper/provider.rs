@@ -1,4 +1,4 @@
-//! The local Whisper Medium provider and its live session.
+//! The local Whisper provider and its live session.
 //!
 //! One std worker thread owns the loaded whisper.cpp engine; the session's
 //! `send_audio` runs the pure segmentation gate and keeps at most one pending
@@ -24,16 +24,18 @@ use crate::provider::{
     BatchError, BatchOptions, BatchTranscript, LiveOptions, LiveSession, ProviderError,
     ProviderFuture, TranscriptEvent, TranscriptionProvider, VerifiedKey,
 };
+use crate::whisper::config::{WhisperConfig, WhisperDevice};
 use crate::whisper::engine::{LocalEngine, ModelCache, TranscribeRequest, samples_to_f32};
-use crate::whisper::model::{MODEL_ID, ModelPin, pinned_model, thread_budget, verify_model};
+use crate::whisper::model::{ModelPin, WhisperModel, verify_model};
 use crate::whisper::state::{LiveAction, LiveGate, build_prompt, context_words};
 
 /// How many final segments may wait for the worker before `send_audio`
 /// applies backpressure.
 const FINAL_QUEUE_CAPACITY: usize = 8;
-/// Preview decoding beam (finals use 5).
+/// Preview decoding beam (finals use the configured beam, default 5).
 const PREVIEW_BEAM: i32 = 1;
-/// Final decoding beam.
+/// The default final decoding beam (the config default).
+#[cfg(test)]
 const FINAL_BEAM: i32 = 5;
 /// The last committed context words included in the Whisper prompt.
 const CONTEXT_WORDS: usize = 30;
@@ -43,15 +45,18 @@ const SESSION_ID: &str = "whisper-medium-local";
 /// Loads a verified model into an engine. Production uses
 /// [`WhisperEngine::load`]; tests inject a scripted engine behind a pin.
 pub type EngineLoader =
-    Arc<dyn Fn(&Path, usize) -> Result<Box<dyn LocalEngine>, String> + Send + Sync>;
+    Arc<dyn Fn(&Path, WhisperDevice) -> Result<Box<dyn LocalEngine>, String> + Send + Sync>;
 
-/// The local Whisper Medium provider over the shared provider seam.
+/// The local Whisper provider over the shared provider seam.
 #[derive(Clone)]
 pub struct WhisperProvider {
     models_dir: PathBuf,
-    pin: ModelPin,
     loader: EngineLoader,
-    threads: usize,
+    /// The next take's tunables; updated while idle through
+    /// `TranscriptionProvider::set_whisper_config`.
+    config: Arc<Mutex<WhisperConfig>>,
+    /// A test-supplied pin that overrides the configured model pin.
+    pin_override: Option<ModelPin>,
 }
 
 impl std::fmt::Debug for WhisperProvider {
@@ -59,22 +64,22 @@ impl std::fmt::Debug for WhisperProvider {
         formatter
             .debug_struct("WhisperProvider")
             .field("models_dir", &self.models_dir)
-            .field("pin", &self.pin)
+            .field("config", &self.config())
             .finish_non_exhaustive()
     }
 }
 
 impl WhisperProvider {
-    /// The production provider for `~/.warp/scribe/models` with the pinned
-    /// medium q8_0 model.
+    /// The production provider for `~/.warp/scribe/models`; the selected
+    /// model and tuneables come from the settings applied to it before a take.
     pub fn new(models_dir: impl Into<PathBuf>) -> Self {
         let cache = Arc::new(ModelCache::new());
-        let loader: EngineLoader = Arc::new(move |path, threads| cache.load_engine(path, threads));
+        let loader: EngineLoader = Arc::new(move |path, device| cache.load_engine(path, device));
         Self {
             models_dir: models_dir.into(),
-            pin: pinned_model(),
             loader,
-            threads: thread_budget(),
+            config: Arc::new(Mutex::new(WhisperConfig::default())),
+            pin_override: None,
         }
     }
 
@@ -87,22 +92,61 @@ impl WhisperProvider {
     ) -> Self {
         Self {
             models_dir: models_dir.into(),
-            pin,
             loader,
-            threads: thread_budget(),
+            config: Arc::new(Mutex::new(WhisperConfig::default())),
+            pin_override: Some(pin),
         }
     }
 
     /// Build a provider with the production pin and an injected loader.
     pub fn with_loader(models_dir: impl Into<PathBuf>, loader: EngineLoader) -> Self {
-        Self::with_pin_and_loader(models_dir, pinned_model(), loader)
+        Self {
+            models_dir: models_dir.into(),
+            loader,
+            config: Arc::new(Mutex::new(WhisperConfig::default())),
+            pin_override: None,
+        }
     }
 
     /// Use an explicit thread budget (tests pin it; production uses
-    /// [`thread_budget`]).
-    pub fn with_threads(mut self, threads: usize) -> Self {
-        self.threads = threads.clamp(1, crate::whisper::MAX_MODEL_THREADS);
+    /// the `whisper_threads` setting).
+    pub fn with_threads(self, threads: usize) -> Self {
+        {
+            let mut config = self
+                .config
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            config.threads = Some(threads.clamp(1, crate::whisper::MAX_MODEL_THREADS));
+        }
         self
+    }
+
+    /// Use an explicit model/thread/beam/device config (tests or a host that
+    /// does not apply settings through the provider seam).
+    pub fn with_config(self, config: WhisperConfig) -> Self {
+        {
+            *self
+                .config
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = config;
+        }
+        self
+    }
+
+    /// Apply the next take's config to this provider.
+    pub fn set_config(&self, config: WhisperConfig) {
+        *self
+            .config
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = config;
+    }
+
+    /// The current config snapshot.
+    pub fn config(&self) -> WhisperConfig {
+        *self
+            .config
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// The model directory this provider reads.
@@ -110,30 +154,41 @@ impl WhisperProvider {
         &self.models_dir
     }
 
-    /// The pinned model description.
-    pub fn pin(&self) -> &ModelPin {
-        &self.pin
+    /// The model pin this provider currently verifies.
+    pub fn pin(&self) -> ModelPin {
+        self.pin_override
+            .clone()
+            .unwrap_or_else(|| self.config().model.pin())
     }
 
-    /// True when the pinned file exists and passes its size/checksum check.
+    /// The selected model.
+    pub fn model(&self) -> WhisperModel {
+        self.config().model
+    }
+
+    /// True when the selected model file exists and passes its size/checksum
+    /// check.
     pub fn model_ready(&self) -> bool {
-        verify_model(&self.models_dir, &self.pin).is_ok()
+        verify_model(&self.models_dir, &self.pin()).is_ok()
     }
 
     fn load_engine(&self) -> Result<Box<dyn LocalEngine>, String> {
-        let path = verify_model(&self.models_dir, &self.pin).map_err(|reason| {
+        let config = self.config();
+        let pin = self.pin();
+        let path = verify_model(&self.models_dir, &pin).map_err(|reason| {
             tracing::warn!("local Whisper model is not ready: {reason}");
-            model_not_ready_sentence(&reason)
+            model_not_ready_sentence(config.model, &reason)
         })?;
-        (self.loader)(&path, self.threads)
+        (self.loader)(&path, config.device)
     }
 }
 
 /// The user sentence when a local take cannot start because the model is
-/// absent or not the pinned file.
-pub fn model_not_ready_sentence(reason: &str) -> String {
+/// absent or not the pinned file for the selected model.
+pub fn model_not_ready_sentence(model: WhisperModel, reason: &str) -> String {
     format!(
-        "the Whisper Medium model is not ready ({reason}); download it in Warp Scribe Settings → Dictation, or run `warp-scribe-cli doctor` to check the model file"
+        "the {} model is not ready ({reason}); download it in Warp Scribe Settings → Dictation, or run `warp-scribe-cli doctor` to check the model file",
+        model.display_name()
     )
 }
 
@@ -157,6 +212,8 @@ struct WorkerConfig {
     language: Option<String>,
     keyterms: Vec<String>,
     threads: usize,
+    beam: i32,
+    adaptive_audio_ctx: bool,
 }
 
 struct Worker {
@@ -211,7 +268,7 @@ impl Worker {
         }
     }
 
-    fn prompt_and_language(&self) -> (String, Option<String>, usize) {
+    fn prompt_and_settings(&self) -> (String, Option<String>, usize, i32, bool) {
         let config = self
             .config
             .lock()
@@ -222,21 +279,24 @@ impl Worker {
             build_prompt(&config.keyterms, &context),
             config.language,
             config.threads,
+            config.beam,
+            config.adaptive_audio_ctx,
         )
     }
 
     fn run_final(&mut self, job: FinalJob) -> Result<(), ()> {
-        let (prompt, language, threads) = self.prompt_and_language();
+        let (prompt, language, threads, beam, adaptive_audio_ctx) = self.prompt_and_settings();
         let audio = samples_to_f32(&job.audio);
         let audio_seconds = job.audio.len() as f64 / 16_000.0;
-        let mut request = TranscribeRequest::new(language, FINAL_BEAM, threads);
+        let mut request = TranscribeRequest::new(language, beam, threads)
+            .with_adaptive_audio_ctx(adaptive_audio_ctx);
         request.prompt = prompt;
         let started = Instant::now();
         let result = self.engine.transcribe(&audio, &request);
         match result {
             Ok(text) => {
                 tracing::info!(
-                    "local Whisper final: {:.2}s audio in {:.2}s (beam {FINAL_BEAM}, {threads} threads)",
+                    "local Whisper final: {:.2}s audio in {:.2}s (beam {beam}, {threads} threads)",
                     audio_seconds,
                     started.elapsed().as_secs_f64()
                 );
@@ -275,10 +335,11 @@ impl Worker {
         if self.stop.load(Ordering::SeqCst) {
             return;
         }
-        let (prompt, language, threads) = self.prompt_and_language();
+        let (prompt, language, threads, _beam, adaptive_audio_ctx) = self.prompt_and_settings();
         let audio = samples_to_f32(&job.audio);
         let audio_seconds = job.audio.len() as f64 / 16_000.0;
-        let mut request = TranscribeRequest::new(language, PREVIEW_BEAM, threads);
+        let mut request = TranscribeRequest::new(language, PREVIEW_BEAM, threads)
+            .with_adaptive_audio_ctx(adaptive_audio_ctx);
         request.prompt = prompt;
         // A preview failure never fails the take; it only means the overlay
         // keeps the previous hypothesis until the next preview or final.
@@ -315,6 +376,7 @@ pub struct WhisperLiveSession {
     output_rx: Receiver<WorkerEvent>,
     config: Arc<Mutex<WorkerConfig>>,
     stop: Arc<AtomicBool>,
+    model_id: String,
     started_sent: bool,
     closed: bool,
 }
@@ -324,21 +386,24 @@ impl WhisperLiveSession {
         engine: Box<dyn LocalEngine>,
         language: Option<String>,
         keyterms: Vec<String>,
-        threads: usize,
+        config: WhisperConfig,
     ) -> Self {
         let (finals_tx, finals_rx) = bounded::<FinalJob>(FINAL_QUEUE_CAPACITY);
         let (wake_tx, wake_rx) = bounded::<()>(1);
         let (output_tx, output_rx) = unbounded::<WorkerEvent>();
         let pending_preview: Arc<Mutex<Option<PreviewJob>>> = Arc::new(Mutex::new(None));
-        let config = Arc::new(Mutex::new(WorkerConfig {
+        let model_id = config.model.model_id().to_string();
+        let worker_config = Arc::new(Mutex::new(WorkerConfig {
             language,
             keyterms,
-            threads,
+            threads: config.resolved_threads(),
+            beam: i32::from(config.beam),
+            adaptive_audio_ctx: config.adaptive_audio_ctx,
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let worker = Worker {
             engine,
-            config: Arc::clone(&config),
+            config: Arc::clone(&worker_config),
             context: VecDeque::new(),
             finals: finals_rx,
             pending_preview: Arc::clone(&pending_preview),
@@ -358,8 +423,9 @@ impl WhisperLiveSession {
             pending_preview,
             wake_tx,
             output_rx,
-            config,
+            config: worker_config,
             stop,
+            model_id,
             started_sent: false,
             closed: false,
         }
@@ -508,7 +574,7 @@ impl LiveSession for WhisperLiveSession {
     }
 
     fn model(&self) -> &str {
-        MODEL_ID
+        &self.model_id
     }
 }
 
@@ -534,8 +600,8 @@ impl TranscriptionProvider for WhisperProvider {
         let provider = self.clone();
         let language = options.language.clone();
         let keyterms = options.keyterms.clone();
-        let threads = self.threads;
         Box::pin(async move {
+            let config = provider.config();
             let engine = tokio::task::spawn_blocking(move || provider.load_engine())
                 .await
                 .map_err(|error| {
@@ -545,7 +611,7 @@ impl TranscriptionProvider for WhisperProvider {
                 })?
                 .map_err(ProviderError::Local)?;
             Ok(Box::new(WhisperLiveSession::start(
-                engine, language, keyterms, threads,
+                engine, language, keyterms, config,
             )) as Box<dyn LiveSession>)
         })
     }
@@ -587,8 +653,10 @@ impl WhisperProvider {
         let provider = self.clone();
         let language = options.language.clone();
         let keyterms = options.keyterms.clone();
-        let threads = self.threads;
         Box::pin(async move {
+            let config = provider.config();
+            let threads = config.resolved_threads();
+            let model_id = config.model.model_id().to_string();
             let audio = parse_wav(&wav).map_err(|error| {
                 BatchError::Local(format!(
                     "cannot read the WAV for local transcription: {error}"
@@ -602,7 +670,8 @@ impl WhisperProvider {
                 .map_err(BatchError::Local)?;
             let samples = audio.samples;
             let text = tokio::task::spawn_blocking(move || {
-                let mut request = TranscribeRequest::new(language, FINAL_BEAM, threads);
+                let mut request = TranscribeRequest::new(language, i32::from(config.beam), threads)
+                    .with_adaptive_audio_ctx(config.adaptive_audio_ctx);
                 request.prompt = build_prompt(&keyterms, &[]);
                 let audio = samples_to_f32(&samples);
                 engine.transcribe(&audio, &request)
@@ -616,7 +685,7 @@ impl WhisperProvider {
             .map_err(BatchError::Local)?;
             Ok(BatchTranscript {
                 text: text.trim().to_string(),
-                model: MODEL_ID.to_string(),
+                model: model_id,
             })
         })
     }
@@ -625,12 +694,13 @@ impl WhisperProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::whisper::MODEL_ID;
     use std::time::{Duration, Instant};
 
     /// A scripted engine: returns "preview <n>" / "final <n>" based on beam
     /// size and records every request.
     struct ScriptedEngine {
-        calls: Arc<Mutex<Vec<(i32, String, Option<String>)>>>,
+        calls: Arc<Mutex<Vec<(i32, String, Option<String>, usize, bool)>>>,
         fail: bool,
     }
 
@@ -646,6 +716,8 @@ mod tests {
                 request.beam_size,
                 request.prompt.clone(),
                 request.language.clone(),
+                request.threads,
+                request.adaptive_audio_ctx,
             ));
             if self.fail {
                 return Err("the local Whisper engine could not transcribe the audio".to_string());
@@ -665,7 +737,10 @@ mod tests {
     }
 
     impl TestProvider {
-        fn new(fail: bool, calls: Arc<Mutex<Vec<(i32, String, Option<String>)>>>) -> Self {
+        fn new(
+            fail: bool,
+            calls: Arc<Mutex<Vec<(i32, String, Option<String>, usize, bool)>>>,
+        ) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let payload = b"abc";
             std::fs::write(dir.path().join("tiny.bin"), payload).unwrap();
@@ -783,7 +858,7 @@ mod tests {
             .lock()
             .unwrap()
             .iter()
-            .filter(|(beam, _, _)| *beam == PREVIEW_BEAM)
+            .filter(|(beam, _, _, _, _)| *beam == PREVIEW_BEAM)
             .count();
         assert!(
             preview_calls <= 3,
@@ -843,7 +918,7 @@ mod tests {
         assert!(
             calls
                 .iter()
-                .any(|(_, prompt, _)| prompt.contains("Warp Scribe"))
+                .any(|(_, prompt, _, _, _)| prompt.contains("Warp Scribe"))
         );
         session.close().await;
     }
@@ -885,7 +960,7 @@ mod tests {
             .expect("missing model is an error");
         let message = error.to_string();
         assert!(
-            message.contains("Whisper Medium model is not ready"),
+            message.contains("Whisper Medium q8_0 model is not ready"),
             "{message}"
         );
     }
@@ -928,6 +1003,56 @@ mod tests {
         assert_eq!(calls[0].0, FINAL_BEAM);
         assert!(calls[0].1.contains("GitHub"));
         assert_eq!(calls[0].2.as_deref(), Some("tr"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn configured_beam_threads_adaptive_window_and_model_apply_to_live_and_batch() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let test = TestProvider::new(false, Arc::clone(&calls));
+        let mut config = WhisperConfig::default();
+        config.model = WhisperModel::SmallQ8_0;
+        config.threads = Some(7);
+        config.beam = 2;
+        config.adaptive_audio_ctx = true;
+        test.provider.set_config(config);
+
+        let options = LiveOptions::default();
+        let mut session = test
+            .provider
+            .connect_live(&options, None, None)
+            .await
+            .unwrap();
+        wait_started(session.as_mut()).await;
+        assert_eq!(session.model(), "whisper-small");
+        session.send_audio(&tone(10, 0.2)).await.unwrap();
+        session.send_audio(&tone(6, 0.0)).await.unwrap();
+        let _ = session.stop_and_drain().await.unwrap();
+        {
+            let calls = calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].0, 2, "configured final beam");
+            assert_eq!(calls[0].3, 7, "configured thread count");
+            assert!(calls[0].4, "adaptive encoder window enabled");
+        }
+        session.close().await;
+
+        let wav = wav_bytes(&tone(5, 0.2));
+        let options = BatchOptions {
+            language: Some("tr".to_string()),
+            engine: crate::settings::Engine::Whisper,
+            ..BatchOptions::default()
+        };
+        let transcript = test
+            .provider
+            .transcribe_batch("take.wav", &wav, None, &options)
+            .await
+            .unwrap();
+        assert_eq!(transcript.model, "whisper-small");
+        let calls = calls.lock().unwrap();
+        let batch = calls.last().expect("batch call recorded");
+        assert_eq!(batch.0, 2);
+        assert_eq!(batch.3, 7);
+        assert!(batch.4);
     }
 
     fn wav_bytes(samples: &[i16]) -> Vec<u8> {

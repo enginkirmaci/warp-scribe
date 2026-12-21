@@ -390,8 +390,8 @@ async fn check_paths(paths: &Paths, env: &Env, options: &Options, deps: &DoctorD
         key_online_check(options, &settings, &loaded, deps.provider).await,
     ];
     if settings.engine == Engine::Whisper {
-        checks.push(local_model_check(paths));
-        checks.push(local_runtime_check());
+        checks.push(local_model_check(paths, settings.whisper_model));
+        checks.push(local_runtime_check(&settings));
     }
 
     #[cfg(not(windows))]
@@ -545,71 +545,106 @@ fn key_present_check(paths: &Paths, loaded: &LoadedKey, engine: Engine) -> Check
     }
 }
 
-/// The local engine's pinned model check: presence, size and checksum.
-fn local_model_check(paths: &Paths) -> Check {
-    use crate::whisper::{MODEL_FILE, MODEL_SHA256, MODEL_SIZE, ModelState, model_state};
+/// The local engine's selected model check: presence, size and checksum.
+fn local_model_check(paths: &Paths, model: crate::whisper::WhisperModel) -> Check {
+    use crate::whisper::{ModelState, model_state_for};
 
     let model_dir = paths.models_dir.display().to_string();
-    match model_state(&paths.models_dir) {
+    let name = model.display_name();
+    let file = model.file_name();
+    let size = model.size();
+    let sha256 = model.sha256();
+    match model_state_for(&paths.models_dir, model) {
         ModelState::Ready { path, size } => Check::ok(
             ids::LOCAL_MODEL,
             format!(
-                "Whisper Medium model ready ({} bytes, SHA-256 verified; {})",
+                "{name} model ready ({} bytes, SHA-256 verified; {})",
                 size,
                 path.display()
             ),
-            "local dictation runs in-process on the CPU and never sends audio to the network",
+            "local dictation runs in-process on this machine and never sends audio to the network",
         ),
         ModelState::Missing => Check::fail(
             ids::LOCAL_MODEL,
-            format!("Whisper Medium model not found in {model_dir}"),
+            format!("{name} model not found in {model_dir}"),
             format!(
-                "download it in Warp Scribe Settings → Dictation, or place {MODEL_FILE} ({MODEL_SIZE} bytes, SHA-256 {MODEL_SHA256}) in {model_dir}; doctor never downloads it"
+                "download it in Warp Scribe Settings → Dictation, or place {file} ({size} bytes, SHA-256 {sha256}) in {model_dir}; doctor never downloads it"
             ),
         ),
         ModelState::Downloading { downloaded, total } => Check::warn(
             ids::LOCAL_MODEL,
             format!(
-                "Whisper Medium model download is in progress ({} of {} bytes)",
+                "{name} model download is in progress ({} of {} bytes)",
                 downloaded, total
             ),
             format!(
-                "wait for the download in Warp Scribe Settings → Dictation to finish; the pinned file is {MODEL_FILE} ({MODEL_SIZE} bytes)"
+                "wait for the download in Warp Scribe Settings → Dictation to finish; the pinned file is {file} ({size} bytes)"
             ),
         ),
         ModelState::Invalid { path, reason } => Check::fail(
             ids::LOCAL_MODEL,
             format!(
-                "Whisper Medium model file {} is not the pinned model: {}",
+                "{name} model file {} is not the pinned model: {}",
                 path.display(),
                 clean(&reason, MAX_DETAIL)
             ),
             format!(
-                "download it again in Warp Scribe Settings → Dictation; the pinned {MODEL_FILE} is {MODEL_SIZE} bytes with SHA-256 {MODEL_SHA256}"
+                "download it again in Warp Scribe Settings → Dictation; the pinned {file} is {size} bytes with SHA-256 {sha256}"
             ),
         ),
     }
 }
 
-/// The local engine's automatic CPU/thread readiness.
-fn local_runtime_check() -> Check {
+/// The local engine's configured runtime summary.
+fn local_runtime_check(settings: &Settings) -> Check {
+    use crate::whisper::{VULKAN_AVAILABLE, WhisperConfig};
+
     let cpus = std::thread::available_parallelism()
         .map(|count| count.get())
         .unwrap_or(0);
-    let threads = crate::whisper::thread_budget();
+    let config = WhisperConfig::from_settings(settings);
+    let threads = config.resolved_threads();
+    let threads_label = if config.threads.is_some() {
+        format!("{threads} configured")
+    } else {
+        format!("{threads} automatic")
+    };
+    let device = match config.device {
+        crate::whisper::WhisperDevice::Cpu => "CPU".to_string(),
+        crate::whisper::WhisperDevice::Vulkan if VULKAN_AVAILABLE => {
+            "Vulkan GPU (CPU fallback available)".to_string()
+        }
+        crate::whisper::WhisperDevice::Vulkan => {
+            "CPU (Vulkan requested, but this build has no Vulkan backend)".to_string()
+        }
+    };
     let cpu = cpu_model_name();
     let message = match cpu {
         Some(name) => format!(
-            "local Whisper engine: CPU-only inference on {name}; {threads} worker thread(s) of {cpus} logical CPU(s)"
+            "local Whisper engine: {} on {name}; {threads_label} worker thread(s) of {cpus} logical CPU(s); {device}; final beam {}; short-audio encoder window {}",
+            config.model.display_name(),
+            config.beam,
+            if config.adaptive_audio_ctx {
+                "adaptive"
+            } else {
+                "full 30 s"
+            }
         ),
         None => format!(
-            "local Whisper engine: CPU-only inference; {threads} worker thread(s) of {cpus} logical CPU(s)"
+            "local Whisper engine: {} with {threads_label} worker thread(s) of {cpus} logical CPU(s); {device}; final beam {}; short-audio encoder window {}",
+            config.model.display_name(),
+            config.beam,
+            if config.adaptive_audio_ctx {
+                "adaptive"
+            } else {
+                "full 30 s"
+            }
         ),
     };
     Check::ok(
         ids::LOCAL_RUNTIME,
         message,
-        "the thread budget is automatic (capped at 16) and not a setting; previews use beam 1 and finals beam 5 with temperature 0",
+        "these values come from the whisper_model, whisper_threads, whisper_beam, whisper_adaptive_audio_ctx and whisper_device settings; live previews stay at beam 1 with temperature 0",
     )
 }
 

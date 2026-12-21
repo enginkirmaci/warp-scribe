@@ -12,7 +12,7 @@ Warp Scribe ships two binaries from the same package:
 > release. The CLI, doctor, History view/re-paste, Settings and onboarding
 > surfaces are all part of the release; T39 and T40 are recorded. See
 > [Status and coverage](parity.md). The local Whisper Medium engine
-> (`engine = "whisper"`, retry fallback, `whisper-medium` model string and the
+> (`engine = "whisper"`, retry fallback, selected local model ids and the
 > doctor local checks) and the selectable Live/Batch dictation mode
 > (`dictation_mode`, the Scribe batch options and their model strings) are
 > implemented in the current checkout; they are not part of the published
@@ -102,9 +102,9 @@ Unknown commands/flags exit 2.
 | `paste-last` | `[--id <entry>]` | yes | Re-paste the newest or selected history entry through the running app: one token-verified insert, or one clipboard-copy fallback. |
 | `media` / `media status` | `[--json]` | no | Read-only view of players recorded in the passive MPRIS ticket. |
 | `media resume` | `[--json]` (ignored) | no | Give held players back and retire the ticket; works with the app stopped. |
-| `transcribe --file <wav>` | `[--mode batch\|realtime] [--json] [--events] [--pace realtime\|none]` | no | Transcribe a 16 kHz mono 16-bit WAV with the selected engine (default realtime): Scribe cloud or local Whisper Medium. |
+| `transcribe --file <wav>` | `[--mode batch\|realtime] [--json] [--events] [--pace realtime\|none]` | no | Transcribe a 16 kHz mono 16-bit WAV with the selected engine (default realtime): Scribe cloud or local Whisper (selected model). |
 | `settings` / `settings get` | `[--json]` | yes | Read the full settings snapshot through the running app (path + values + key presence; never the key). |
-| `settings set <key> <value> ...` | `[--json]` | yes | Validate, write atomically and apply settings live through the running app (35 keys, including `engine`, `fallback_to_local`, `dictation_mode`, the batch keys, `language`/`whisper_language`, `overlay_collapse_secs` and `shortcut`). |
+| `settings set <key> <value> ...` | `[--json]` | yes | Validate, write atomically and apply settings live through the running app (40 keys, including `engine`, `fallback_to_local`, `dictation_mode`, the batch keys, `language`/`whisper_language`, the local performance/model keys, `overlay_collapse_secs` and `shortcut`). |
 | `retry-last` | none | yes | Ask the running app to transcribe and deliver the newest failed recording once, using the app's engine and retry-fallback logic. |
 
 `start`, `stop`, `toggle` and `quit` accept no arguments (an extra argument is
@@ -136,7 +136,7 @@ spool: ...
 |---|---|
 | `phase` | `idle`, `connecting`, `recording`, `finalising` or `error`. |
 | `elapsed_ms`, `phase_elapsed_ms` | Milliseconds since the take started / since the current phase began. |
-| `model` | Model for the current/next take. `whisper-medium` when the local engine is selected (live or batch); otherwise the configured live Scribe `model`, or `scribe_v3` in cloud batch mode. |
+| `model` | Model for the current/next take. The selected local model id (`whisper-medium`, `whisper-medium-q5_0`, `whisper-large-v3-turbo` or `whisper-small`) when the local engine is selected (live or batch); otherwise the configured live Scribe `model`, or `scribe_v3` in cloud batch mode. |
 | `last_error` | Last state/error sentence, if any; never a transcript or key. |
 | `last_transcript` | Last completed transcript (intentional status field). |
 | `spool` | Path of the take's WAV while recording or a failed take kept for retry; absent otherwise. |
@@ -233,8 +233,8 @@ The stable check ids emitted by the current code are:
 | `autostart` | `start_at_login` matches the user autostart entry; warns on drift, never writes it. |
 | `spool` | Recordings count/bytes; warns above 50 MB or on read errors. |
 | `history` | History entry count/mode; warns on loose mode or corrupt file. |
-| `local_model` | `engine = "whisper"` only: the pinned `ggml-medium-q8_0.bin` under `~/.warp/scribe/models/`; `ok` when present, correctly sized and SHA-256 verified, `warn` while a `.part` download is in progress, `fail` when missing or invalid. Hints name the pinned size/SHA-256 and the Settings download; doctor never downloads it. |
-| `local_runtime` | `engine = "whisper"` only: CPU-only inference readiness, the CPU (best effort) and the automatic inference thread budget (logical CPUs, capped at 16); always `ok`. |
+| `local_model` | `engine = "whisper"` only: the selected pinned model file under `~/.warp/scribe/models/`; `ok` when present, correctly sized and SHA-256 verified, `warn` while a `.part` download is in progress, `fail` when missing or invalid. Hints name the pinned size/SHA-256 and the Settings download; doctor never downloads it. |
+| `local_runtime` | `engine = "whisper"` only: the selected model, configured threads (auto or 1–16), final beam, adaptive encoder window and device (`cpu`, or `vulkan` when built with the optional feature) plus the CPU (best effort); always `ok`. |
 
 `doctor --help` prints usage and exits 0; an unknown argument prints the error
 and usage and exits 2. If `HOME` is unset the report has only the `paths` fail
@@ -422,21 +422,24 @@ App-required (the running app must own the door; never launches it). `settings`
 and `settings get` show the full snapshot; `settings set` sends validated
 key/value changes through the door. Missing app prints `Warp Scribe is not
 running` (exit 1); invalid subcommand/odd or empty key/value pairs/extra
-arguments exit 2. `settings --help` lists the 35 keys, including the four
-dictation-mode/batch keys and `shortcut`.
+arguments exit 2. `settings --help` lists the 40 keys, including the four
+dictation-mode/batch keys, the five local Whisper tuning/model keys and
+`shortcut`.
 
 - Snapshot JSON (`--json`) is one compact object with the flattened schema
-  fields (the 35 editable keys plus `window_box`) plus `path` and
+  fields (the 40 editable keys plus `window_box`) plus `path` and
   `key_present`; the key value is never present. Human output lists
   `config: <path>`, `engine`, `fallback_to_local`, `dictation_mode`, the three
   batch keys and `shortcut` in addition to every other field (lists as
   comma-separated or `none`, `window_box` as `x=… y=… w=… h=…` or `none`), and
   `key: present|missing`. `--json` may appear anywhere in the arguments.
-- `settings set <key> <value> [<key> <value> ...]`: keys are the 35 editable
+- `settings set <key> <value> [<key> <value> ...]`: keys are the 40 editable
   fields listed in [Configuration](configuration.md#keys) (`engine`,
   `fallback_to_local`, `dictation_mode`, `batch_no_verbatim`,
   `batch_numbers_format`, `batch_tag_audio_events`, `model`, `language`,
-  `whisper_language`, `commit`, `vad_silence_threshold_secs`, `keyterms`,
+  `whisper_language`, `whisper_model`, `whisper_threads`, `whisper_beam`,
+  `whisper_adaptive_audio_ctx`, `whisper_device`, `commit`,
+  `vad_silence_threshold_secs`, `keyterms`,
   `filter_background_audio`, `multilang_mode`, `secondary_languages`,
   `keepalive_interval_ms`, `reconnect_context`, `inject`, `live_preedit`,
   `hold_live`, `commit_timeout_ms`, `clipboard`, `paste_settle_ms`,
@@ -476,7 +479,7 @@ engine is selected or `fallback_to_local` applies to this failed-take retry,
 write the empty `0600` `<take>.txt` metadata marker, deliver at most once,
 record the recovered text in history when history is enabled (once, with
 source `retry-last`; usage reflects the stored entries; model
-`whisper-medium` for a local retry), and delete the WAV on success. Cloud
+the selected local model id for a local retry), and delete the WAV on success. Cloud
 retries use the current batch options from settings (`language`, `keyterms`,
 `batch_no_verbatim`, `batch_numbers_format`, `batch_tag_audio_events`) and the
 `scribe_v3` → `scribe_v2` model fallback; the three Scribe batch options do
@@ -498,7 +501,7 @@ exits 1; with no running app it prints `Warp Scribe is not running` and exits 1.
 v0.1.42 is the v0.1 Linux release: the T33/T34 CLI, T25 History view/re-paste,
 T30–T31 Settings panes and T32 onboarding (with the T39 parity audit and T40
 release/suite pin) are complete. The local Whisper Medium engine's CLI surface
-(`engine`/`fallback_to_local`, `whisper-medium` status model, local doctor
+(`engine`/`fallback_to_local`, selected local model ids (`whisper-medium` default), local doctor
 checks, keyless local `transcribe`, and engine/fallback-aware `retry-last`) and
 the Live/Batch dictation mode's CLI surface (`dictation_mode`, the Scribe
 batch options, `scribe_v3` status model for cloud batch and the `settings`

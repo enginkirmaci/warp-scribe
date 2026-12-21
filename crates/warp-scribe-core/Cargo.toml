@@ -2,12 +2,19 @@
 
 [package]
 name = "warp-scribe-core"
-version = "0.1.68"
+version = "0.1.69"
 edition = "2024"
 description = "Headless dictation core for Warp Scribe — settings, capture, provider and input routing"
 license = "MIT"
 repository = "https://github.com/enginkirmaci/warp-scribe"
 publish = false
+
+[features]
+default = []
+# Compile whisper.cpp's ggml Vulkan backend and expose the Intel/AMD/NVIDIA
+# GPU device choice to the local engine. Requires Vulkan headers and glslc at
+# build time; the CPU path remains available as the fallback.
+vulkan = ["whisper-rs/vulkan"]
 
 [dependencies]
 # kit plumbing only; the io/config halves have no gpui dependency

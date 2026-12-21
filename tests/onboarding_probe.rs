@@ -739,7 +739,7 @@ fn local_engine_hides_api_key_card_and_shows_model_progress(cx: &mut gpui::TestA
     );
     assert!(!view.read(|cx| root.read(cx).onboarding_is_ready()));
     let missing = view.read(|cx| root.read(cx).onboarding_missing());
-    assert!(missing.contains(&"the Whisper Medium model"));
+    assert!(missing.contains(&"the local Whisper model"));
     assert!(!missing.contains(&"an API key"));
 
     // The engine switch refreshes the model status off the foreground and the
@@ -837,7 +837,7 @@ fn local_finish_needs_the_ready_model_and_download_makes_it_possible(
     assert!(!environment.paths.key_file.exists());
     assert_eq!(
         view.read(|cx| root.read(cx).onboarding_missing()),
-        vec!["the Whisper Medium model"]
+        vec!["the local Whisper model"]
     );
 
     let finish_focus = view
@@ -847,7 +847,7 @@ fn local_finish_needs_the_ready_model_and_download_makes_it_possible(
     let error = view
         .read(|cx| root.read(cx).onboarding_action_error_text())
         .expect("finish refusal names the missing model");
-    assert!(error.contains("the Whisper Medium model"));
+    assert!(error.contains("the local Whisper model"));
     assert!(!onboarding::is_complete(&environment.paths));
     assert_eq!(
         probe.host.read_with(cx, |host, _| host.section()),
@@ -1202,7 +1202,7 @@ fn windows_local_finish_requires_model_and_platform_readiness_without_key(
     assert!(!view.read(|cx| root.read(cx).onboarding_is_ready()));
     assert_eq!(
         view.read(|cx| root.read(cx).onboarding_missing()),
-        vec!["the Whisper Medium model"]
+        vec!["the local Whisper model"]
     );
     let finish_focus = view
         .update(|_, cx| root.read(cx).onboarding_action_focus("finish"))
@@ -1210,7 +1210,7 @@ fn windows_local_finish_requires_model_and_platform_readiness_without_key(
     press_action(view, finish_focus);
     assert!(
         view.read(|cx| root.read(cx).onboarding_action_error_text())
-            .is_some_and(|error| error.contains("the Whisper Medium model"))
+            .is_some_and(|error| error.contains("the local Whisper model"))
     );
     assert!(!onboarding::is_complete(&environment.paths));
 

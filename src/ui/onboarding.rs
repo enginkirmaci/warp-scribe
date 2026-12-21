@@ -60,7 +60,7 @@ use crate::theme;
 /// Engine choice labels on the overview card, matching Settings and the app's
 /// English UI.
 const ENGINE_CLOUD_LABEL: &str = "Cloud (ElevenLabs)";
-const ENGINE_LOCAL_LABEL: &str = "Local (Whisper Medium)";
+const ENGINE_LOCAL_LABEL: &str = "Local (Whisper)";
 
 /// Local-engine privacy and cost disclosure. Dictation audio never leaves the
 /// machine; the pinned model download is the only network action, and only the
@@ -422,11 +422,12 @@ impl MainWindow {
             return;
         };
         let services = self.host.read(cx).panel_services();
+        let model = self.host.read(cx).settings().whisper_model;
         self.onboarding_ui.model.checking = true;
         cx.notify();
         spawn_polled(
             cx,
-            move || services.model_status(&environment.env),
+            move || services.model_status_for(&environment.env, model),
             |this, status, cx| {
                 this.onboarding_ui.model.checking = false;
                 if !this.onboarding_ui.model.downloading {
@@ -455,6 +456,7 @@ impl MainWindow {
             return;
         };
         let services = self.host.read(cx).panel_services();
+        let model = self.host.read(cx).settings().whisper_model;
         self.onboarding_ui.model.downloading = true;
         self.onboarding_ui.model.error = None;
         cx.notify();
@@ -467,7 +469,7 @@ impl MainWindow {
             let env = environment.env.clone();
             cx.background_executor()
                 .spawn(async move {
-                    let result = services.download_model(&env);
+                    let result = services.download_model_for(&env, model);
                     *shared
                         .result
                         .lock()
@@ -480,11 +482,12 @@ impl MainWindow {
             let shared = Arc::clone(&shared);
             let services = Arc::clone(&services);
             let env = environment.env.clone();
+            let poll_model = model;
             let executor = executor.clone();
             cx.background_executor()
                 .spawn(async move {
                     while !shared.stop.load(Ordering::Relaxed) {
-                        let status = services.model_status(&env);
+                        let status = services.model_status_for(&env, poll_model);
                         if shared.stop.load(Ordering::Relaxed) {
                             break;
                         }
@@ -558,6 +561,7 @@ impl MainWindow {
             return;
         };
         let services = self.host.read(cx).panel_services();
+        let model = self.host.read(cx).settings().whisper_model;
         #[cfg(not(windows))]
         let shortcut = parse_or_default(&self.host.read(cx).settings().shortcut);
         self.onboarding_ui.loading = true;
@@ -574,7 +578,7 @@ impl MainWindow {
                 };
                 drop(loaded_key);
                 let doctor = services.doctor(&environment.env);
-                let model = services.model_status(&environment.env);
+                let model = services.model_status_for(&environment.env, model);
                 #[cfg(not(windows))]
                 {
                     let addon = services.addon_status(&environment.env);
@@ -1028,7 +1032,7 @@ impl MainWindow {
         let mut missing = Vec::new();
         if self.onboarding_ui.engine == Engine::Whisper {
             if !self.onboarding_model_ready() {
-                missing.push("the Whisper Medium model");
+                missing.push("the local Whisper model");
             }
         } else if !self.onboarding_ui.key_present {
             missing.push("an API key");
@@ -1137,7 +1141,7 @@ const WINDOWS_FOCUS_HELP: &str = "Warp Scribe runs as a standard desktop app. El
 const WINDOWS_READY_TEXT: &str =
     "Setup ready: your API key is present and native Windows input and capture support is ready.";
 #[cfg(windows)]
-const WINDOWS_READY_TEXT_LOCAL: &str = "Setup ready: the Whisper Medium model is ready and native Windows input and capture support is ready.";
+const WINDOWS_READY_TEXT_LOCAL: &str = "Setup ready: the local Whisper model is ready and native Windows input and capture support is ready.";
 #[cfg(windows)]
 const WINDOWS_SKIP_HINT: &str = "Skipping leaves setup not complete; History keeps a Continue setup link, and you can reopen setup from Settings. Finishing records setup as complete; it never blocks the tray or quit.";
 
@@ -1173,7 +1177,7 @@ fn windows_missing_setup_items(
         }
         Engine::Whisper => {
             if !model_ready {
-                missing.push("the Whisper Medium model");
+                missing.push("the local Whisper model");
             }
         }
     }
@@ -1311,6 +1315,7 @@ impl MainWindow {
     }
 
     fn onboarding_model_card(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let selected_model = self.host.read(cx).settings().whisper_model;
         let status = self.onboarding_ui.model.status.clone();
         let error = self.onboarding_ui.model.error.clone();
         let checking = self.onboarding_ui.model.checking;
@@ -1323,11 +1328,14 @@ impl MainWindow {
         // download, so the button stays enabled to restart it.
         let busy = downloading;
         let status_text = match &status {
-            Some(status) => status.summary_line(),
+            Some(status) => status.summary_line_for(selected_model),
             None if checking || downloading => {
-                "Checking the Whisper Medium model status…".to_string()
+                format!("Checking {} model status…", selected_model.display_name())
             }
-            None => "Whisper Medium model status is not available yet.".to_string(),
+            None => format!(
+                "{} model status is not available yet.",
+                selected_model.display_name()
+            ),
         };
         let status_ink = if ready {
             palette::SUCCESS_BRIGHT
@@ -1351,13 +1359,18 @@ impl MainWindow {
             cx,
             |this, cx| this.onboarding_start_model_download(cx),
         );
-        let mut model_card = card("onboarding-model-card", "Whisper Medium model")
+        let model_card_desc = format!(
+            "Local dictation uses the pinned whisper.cpp {} model (~{} MB). Download it explicitly here; Warp Scribe never downloads it automatically. You can also place the same verified file under ~/.warp/scribe/models/ yourself.",
+            selected_model.file_name(),
+            selected_model.size() / 1_000_000
+        );
+        let mut model_card = card("onboarding-model-card", "Local Whisper model")
             .child(
                 div()
                     .whitespace_normal()
                     .text_size(px(theme::font_meta()))
                     .text_color(theme::text_dim())
-                    .child("Local dictation uses the pinned whisper.cpp ggml-medium-q8_0.bin model (~0.8 GB). Download it explicitly here; Warp Scribe never downloads it automatically. You can also place the same verified file under ~/.warp/scribe/models/ yourself."),
+                    .child(model_card_desc),
             )
             .child(
                 div()
@@ -1437,7 +1450,7 @@ impl MainWindow {
         };
         let ready_text = if ready {
             if local {
-                "Setup ready: the Whisper Medium model, the fcitx5 addon and the dictation shortcut snippet file are in place."
+                "Setup ready: the local Whisper model, the fcitx5 addon and the dictation shortcut snippet file are in place."
                     .to_string()
             } else {
                 "Setup ready: the key, the fcitx5 addon and the dictation shortcut snippet file are in place."
@@ -2864,7 +2877,7 @@ mod tests {
         );
         assert_eq!(
             windows_missing_setup_items(Engine::Whisper, false, false, true),
-            vec!["the Whisper Medium model"]
+            vec!["the local Whisper model"]
         );
         assert_eq!(
             windows_missing_setup_items(Engine::Whisper, true, true, false),

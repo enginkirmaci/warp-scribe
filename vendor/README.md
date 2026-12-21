@@ -33,9 +33,16 @@ Windows.
   packaging include list; package name, version, features, `links` and the
   whisper.cpp build path are otherwise upstream's.
 
-This fork is used for the app's CPU-only local engine (no Cargo features).
-The generated bindings cover the default upstream headers; enabling GPU
-backends would require regenerating them with the matching headers.
+This fork is used for the app's local engine. The default build is CPU-only
+(no Cargo features); the optional `vulkan` feature compiles whisper.cpp's
+`GGML_VULKAN` backend and the app's `vulkan` feature selects it. To make
+whisper-rs 0.16's `vulkan` module compile, `src/bindings.rs` appends four
+`#[cfg(feature = "vulkan")]` declarations for the ggml-vulkan C API
+(`ggml_backend_vk_get_device_count`, `_get_device_description`,
+`_get_device_memory`, `_buffer_type`) that upstream's default generated
+bindings omit. They are gated so CPU-only builds keep the same bindings
+surface. Other GPU backends (CUDA, Metal, SYCL, HIP, OpenBLAS) remain
+unsupported and would need matching bindings plus build/runtime dependencies.
 
 To update it, take the desired upstream release's `sys/` directory, replace
 `src/bindings.rs` with a pre-generated file (or the existing file if

@@ -33,6 +33,7 @@ use warp_scribe_core::key;
 use warp_scribe_core::settings as core_settings;
 use warp_scribe_core::settings::{DictationMode, Engine, InjectMode, Settings};
 use warp_scribe_core::shortcut::Shortcut;
+use warp_scribe_core::whisper::{VULKAN_AVAILABLE, WhisperModel};
 use warpui_kit_core::palette;
 use warpui_kit_core::settings as kit;
 use warpui_kit_core::shell;
@@ -56,7 +57,7 @@ pub const PASTE_SETTLE_DESC: &str = "Guarded-paste-only and currently inert: und
 pub const PASTE_SETTLE_DESC: &str = "Inert on Windows: no synthetic paste is sent and no clipboard settle delay is used; the fallback only copies the uncommitted remainder once.";
 
 /// The honest two-engine disclosure shown at the top of the Dictation pane.
-pub const PROVIDER_NOTE: &str = "Two selectable engines. ElevenLabs Scribe (cloud) sends dictation audio to ElevenLabs and needs an API key; if the server rejects the configured model as unavailable, a live take retries once with scribe_v2_realtime and batch dictation or retries use scribe_v3, then scribe_v2, and the background filter, multilang mode and keepalive options are Scribe v3 Live only and are omitted on the fallback model. Whisper Medium (local) runs in-process on this machine's CPU, needs no API key, never sends dictation audio over the network, and uses the pinned q8_0 model (about 0.8 GB) that is downloaded only when you ask.";
+pub const PROVIDER_NOTE: &str = "Two selectable engines. ElevenLabs Scribe (cloud) sends dictation audio to ElevenLabs and needs an API key; if the server rejects the configured model as unavailable, a live take retries once with scribe_v2_realtime and batch dictation or retries use scribe_v3, then scribe_v2, and the background filter, multilang mode and keepalive options are Scribe v3 Live only and are omitted on the fallback model. Whisper (local) runs in-process on this machine, needs no API key, never sends dictation audio over the network, and uses selectable pinned q8_0/q5_0 models: Medium q8_0 by default (about 0.8 GB), plus Medium q5_0, Large v3 Turbo q5_0 and Small q8_0. A model is downloaded only when you ask.";
 /// The engine selector's description: what each choice requires.
 pub const ENGINE_ROW_DESC: &str = "Applies to the next take. Cloud uses ElevenLabs Scribe and the API key; local runs Whisper Medium in-process on this machine with no API key and never sends dictation audio over the network.";
 /// The Live/Batch selector's description: how each mode transcribes a take.
@@ -64,7 +65,7 @@ pub const DICTATION_MODE_DESC: &str = "Live transcribes while you speak and inse
 /// Shown for the cloud engine while batch mode is selected.
 pub const CLOUD_BATCH_NOTE: &str = "Cloud batch sends the recording once after stop to Scribe batch: scribe_v3, falling back to scribe_v2 when v3 is rejected as unavailable. Removing filler words and writing numbers as digits are on by default; audio-event tags are off by default so transcripts stay clean. The v2 fallback ignores the numbers format.";
 /// Shown for the local engine while batch mode is selected.
-pub const WHISPER_BATCH_NOTE: &str = "Local batch transcribes the whole recording once after stop with the final beam. The Scribe-only batch options do not apply to Whisper.";
+pub const WHISPER_BATCH_NOTE: &str = "Local batch transcribes the whole recording once after stop with the configured final beam (default 5). The Scribe-only batch options do not apply to Whisper.";
 /// Shown on the Injection pane while batch mode is selected.
 pub const BATCH_INJECT_NOTE: &str = "Live preedit and Hold live apply to live mode only: batch mode has no live transcript, so the finished text is inserted or copied once at stop.";
 /// Shown on the Injection pane when the Clipboard mode is selected.
@@ -82,13 +83,28 @@ pub const CLOUD_MISSING_KEY_HINT: &str = "Cloud dictation needs an ElevenLabs AP
 pub const WHISPER_LANGUAGE_DESC: &str = "Whisper's own language, separate from the ElevenLabs language. `auto` lets Whisper detect the language; a 2–3 letter code such as `tr` pins it.";
 /// Keyterms copy for the local engine.
 pub const WHISPER_KEYTERMS_DESC: &str = "Comma-separated names, products or jargon used as Whisper initial-prompt hotwords. Up to 100 terms, 50 characters each and 1000 characters total. Applying keyterms during a take is sent live; local hotwords do not incur the Scribe keyterm surcharge.";
+/// The local model selector's description. Recommended performance options
+/// are named explicitly.
+pub const WHISPER_MODEL_DESC: &str = "Which pinned whisper.cpp model runs locally. Medium q8_0 (default) is the original pinned accuracy baseline. For better performance on a slow 15 W laptop the recommended order is: Medium q5_0 (less memory traffic, close accuracy), then Small q8_0 (the fastest, clearly less accurate, recommended only when speed matters more than accuracy). Large v3 Turbo q5_0 has the heaviest encoder and is usually slower on short takes; it is the accuracy choice for long recordings. Each model downloads separately only when you click Download.";
+/// The local thread-count row description.
+pub const WHISPER_THREADS_DESC: &str = "Worker threads for local inference: `auto` (default; all logical CPUs capped at 16) or 1–16. On hybrid 15 W U-series laptops (for example i7-1355U with 2 P-cores and 8 E-cores) the recommended starting point for better performance is 6–8 threads instead of auto's 12, which can oversubscribe the cores and hit the thermal limit. Try 8, then 6, then auto. Applies to the next take.";
+/// The local final-beam row description.
+pub const WHISPER_BEAM_DESC: &str = "Beam search width for local final transcription: 1–8, default 5. The recommended performance setting on a slow CPU is 1–2 (lower is faster; 5 favours accuracy). Live previews always use beam 1. Applies to the next take.";
+/// The short-audio encoder window description.
+pub const WHISPER_ADAPTIVE_AUDIO_CTX_DESC: &str = "On: recordings shorter than 30 seconds encode only as much audio as they contain plus a small margin instead of the full 30-second window — recommended for better performance on short takes (up to about 3x less encoder work on 5–10 second audio). Off (default): always encode the full 30-second window. Takes longer than 30 seconds are chunked by whisper.cpp and are unaffected. Slight accuracy risk on very short clips; applies to the next take.";
+/// The local device row description when this build has the Vulkan backend.
+pub const WHISPER_DEVICE_DESC: &str = "CPU is the default and the most reliable choice. Vulkan runs inference on the GPU (on a laptop with integrated graphics that is the Intel Iris Xe/UHD device; the model fits in 32 GB RAM). On a 15 W U-series laptop the integrated GPU shares memory bandwidth and the power budget with the CPU, so it may be faster or slower than CPU: test both on your machine. If the GPU context cannot be created, inference automatically falls back to CPU.";
+/// The local device row description when this build has no Vulkan backend.
+pub const WHISPER_DEVICE_UNAVAILABLE_DESC: &str = "CPU is the default and the most reliable choice. This build has no Vulkan backend, so GPU (Vulkan) cannot be used and selecting it falls back to CPU. Build with `cargo build --features vulkan` (Vulkan headers and glslc required) to enable the Intel integrated GPU option; on a 15 W U-series laptop the GPU may still be faster or slower than CPU, so test both.";
+/// The power-profile guidance shown with the local performance settings.
+pub const WHISPER_POWER_NOTE: &str = "Performance tip: local inference is CPU/GPU work inside this app. For better performance keep the laptop plugged in and select the operating system's performance power profile; Warp Scribe never changes OS power settings.";
 /// The local model card's static description.
-pub const MODEL_CARD_DESC: &str = "Pinned Whisper Medium q8_0 model (about 0.8 GB). No model is bundled; the download starts only when you click the button and finishes with a size and checksum check.";
+pub const MODEL_CARD_DESC: &str = "Pinned whisper.cpp model file for the selected model: Medium q8_0 (default, about 0.8 GB), Medium q5_0 (about 0.5 GB), Large v3 Turbo q5_0 (about 0.6 GB) or Small q8_0 (about 0.3 GB). No model is bundled; the download starts only when you click the button and finishes with a size and checksum check.";
 /// Local missing-model hints, shown until the model is verified ready.
-pub const LOCAL_MODEL_MISSING_HINT: &str = "Local dictation needs the Whisper Medium model; use Download below (or place the pinned q8_0 file in ~/.warp/scribe/models/). No API key is needed.";
+pub const LOCAL_MODEL_MISSING_HINT: &str = "Local dictation needs the selected Whisper model; use Download below (or place its pinned file in ~/.warp/scribe/models/). No API key is needed.";
 pub const LOCAL_MODEL_INVALID_HINT: &str =
-    "Local dictation needs a valid Whisper Medium model; retry the download below.";
-pub const LOCAL_MODEL_DOWNLOADING_HINT: &str = "Local dictation needs the Whisper Medium model; a partial download is present but not verified yet. Finish or restart it with Download.";
+    "Local dictation needs a valid selected Whisper model; retry the download below.";
+pub const LOCAL_MODEL_DOWNLOADING_HINT: &str = "Local dictation needs the selected Whisper model; a partial download is present but not verified yet. Finish or restart it with Download.";
 
 #[cfg(windows)]
 const WINDOWS_START_AT_LOGIN_DESC: &str = "Start Warp Scribe in the background when you sign in to Windows by launching the current executable with --background. Off removes the per-user startup entry. Takes effect live.";
@@ -112,6 +128,19 @@ const WINDOWS_TONES_DESC: &str = "Play the generated start/stop/error cues throu
 const WINDOWS_PAUSE_MEDIA_DESC: &str = "Best-effort: pause playing Windows media sessions that expose reliable system media controls while a dictation runs, and resume them afterwards when possible. Unsupported or unavailable players are left alone and device volume is never changed. Off disables pausing; a leftover crash ticket is still recovered on start.";
 #[cfg(windows)]
 const WINDOWS_HELD_PLAYERS_DESC: &str = "Media sessions currently held by the pause ticket (identity and mode only; device volume is never exposed). Unsupported or unavailable players are left alone. State updates after a take and after Resume.";
+
+/// The local model choices, in the card's order. Values match
+/// `WhisperModel::as_str` and the selector labels stay short enough for one
+/// segmented row.
+const WHISPER_MODEL_CHOICES: &[(&str, &str)] = &[
+    ("medium_q8_0", "Medium q8_0"),
+    ("medium_q5_0", "Medium q5_0"),
+    ("large_v3_turbo_q5_0", "Turbo q5_0"),
+    ("small_q8_0", "Small q8_0"),
+];
+
+/// The local inference device choices; values match `WhisperDevice::as_str`.
+const WHISPER_DEVICE_CHOICES: &[(&str, &str)] = &[("cpu", "CPU"), ("vulkan", "GPU (Vulkan)")];
 
 /// The Settings page's sections, in list order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -194,11 +223,15 @@ pub struct DoctorUi {
 #[derive(Default)]
 pub struct ModelCardUi {
     pub status: Option<ModelStatusView>,
+    /// Which model the cached `status` belongs to. A status for another model
+    /// is never displayed as the selected model's state.
+    pub status_model: Option<WhisperModel>,
     pub busy: bool,
     pub error: Option<String>,
     pub status_loading: bool,
     pub status_generation: u64,
     pub last_engine: Option<Engine>,
+    pub last_model: Option<WhisperModel>,
     pub refresh_due: bool,
 }
 
@@ -211,6 +244,8 @@ pub struct SettingsUi {
     pub model: Entity<InputState>,
     pub language: Entity<InputState>,
     pub whisper_language: Entity<InputState>,
+    pub whisper_threads: Entity<InputState>,
+    pub whisper_beam: Entity<InputState>,
     pub vad: Entity<InputState>,
     pub keyterms: Entity<InputState>,
     pub secondary_languages: Entity<InputState>,
@@ -338,6 +373,9 @@ impl SettingsUi {
         let language = make_input(window, cx, settings.language.clone(), "auto or tr");
         let whisper_language =
             make_input(window, cx, settings.whisper_language.clone(), "auto or tr");
+        let whisper_threads =
+            make_input(window, cx, settings.whisper_threads.clone(), "auto or 1–16");
+        let whisper_beam = make_input(window, cx, settings.whisper_beam.to_string(), "1–8");
         let vad = make_input(
             window,
             cx,
@@ -406,6 +444,8 @@ impl SettingsUi {
             "segment:dictation_mode",
             "segment:commit",
             "segment:batch_numbers_format",
+            "segment:whisper_model",
+            "segment:whisper_device",
             "segment:inject",
             "segment:clipboard",
             "model_download",
@@ -431,6 +471,8 @@ impl SettingsUi {
             model,
             language,
             whisper_language,
+            whisper_threads,
+            whisper_beam,
             vad,
             keyterms,
             secondary_languages,
@@ -472,6 +514,8 @@ impl SettingsUi {
             ("model", self.model.clone()),
             ("language", self.language.clone()),
             ("whisper_language", self.whisper_language.clone()),
+            ("whisper_threads", self.whisper_threads.clone()),
+            ("whisper_beam", self.whisper_beam.clone()),
             ("vad_silence_threshold_secs", self.vad.clone()),
             ("keyterms", self.keyterms.clone()),
             ("secondary_languages", self.secondary_languages.clone()),
@@ -517,6 +561,12 @@ pub fn validate_setting(key: &str, raw: &str) -> Result<String, String> {
         "model" => core_settings::validate_model(raw),
         "language" => core_settings::validate_language(raw),
         "whisper_language" => core_settings::validate_language(raw),
+        "whisper_model" => core_settings::validate_whisper_model(raw),
+        "whisper_threads" => core_settings::validate_whisper_threads(raw),
+        "whisper_beam" => {
+            core_settings::validate_whisper_beam(whole(key)?).map(|value| value.to_string())
+        }
+        "whisper_device" => core_settings::validate_whisper_device(raw),
         "shortcut" => core_settings::validate_shortcut(raw),
         "commit" => core_settings::validate_commit(raw),
         "vad_silence_threshold_secs" => {
@@ -557,6 +607,7 @@ pub fn validate_setting(key: &str, raw: &str) -> Result<String, String> {
         | "close_to_tray"
         | "show_popup"
         | "reduce_motion"
+        | "whisper_adaptive_audio_ctx"
         | "fallback_to_local"
         | "batch_no_verbatim"
         | "batch_tag_audio_events"
@@ -716,6 +767,8 @@ fn setting_string(settings: &Settings, key: &str) -> String {
         "engine" => settings.engine.as_str().to_string(),
         "dictation_mode" => settings.dictation_mode.as_str().to_string(),
         "batch_numbers_format" => settings.batch_numbers_format.as_str().to_string(),
+        "whisper_model" => settings.whisper_model.as_str().to_string(),
+        "whisper_device" => settings.whisper_device.as_str().to_string(),
         "commit" => settings.commit.clone(),
         "inject" => settings.inject.as_str().to_string(),
         "clipboard" => settings.clipboard.as_str().to_string(),
@@ -731,6 +784,8 @@ fn display_value(settings: &Settings, key: &str) -> String {
         "model" => settings.model.clone(),
         "language" => settings.language.clone(),
         "whisper_language" => settings.whisper_language.clone(),
+        "whisper_threads" => settings.whisper_threads.clone(),
+        "whisper_beam" => settings.whisper_beam.to_string(),
         "vad_silence_threshold_secs" => settings.vad_silence_threshold_secs.to_string(),
         "keyterms" => settings.keyterms.join(", "),
         "secondary_languages" => settings.secondary_languages.join(", "),
@@ -863,6 +918,8 @@ impl MainWindow {
             "model" => Some(ui.model.clone()),
             "language" => Some(ui.language.clone()),
             "whisper_language" => Some(ui.whisper_language.clone()),
+            "whisper_threads" => Some(ui.whisper_threads.clone()),
+            "whisper_beam" => Some(ui.whisper_beam.clone()),
             "vad_silence_threshold_secs" => Some(ui.vad.clone()),
             "keyterms" => Some(ui.keyterms.clone()),
             "secondary_languages" => Some(ui.secondary_languages.clone()),
@@ -914,6 +971,14 @@ impl MainWindow {
             let message = format!(
                 "`{key}` cannot be changed during a take; only keyterms is accepted live. The running settings and file are unchanged."
             );
+            self.settings_ui.refusal = Some(message.clone());
+            self.settings_ui.errors.insert(key, message);
+            cx.notify();
+            return;
+        }
+        if key == "whisper_model" && self.settings_ui.model_card.busy {
+            let message = "Wait for the current model download to finish before switching models."
+                .to_string();
             self.settings_ui.refusal = Some(message.clone());
             self.settings_ui.errors.insert(key, message);
             cx.notify();
@@ -1133,14 +1198,18 @@ impl MainWindow {
             return;
         }
         let Some(environment) = self.host.read(cx).environment().cloned() else {
+            let model = self.host.read(cx).settings().whisper_model;
             self.settings_ui.model_card.status = Some(ModelStatusView::Invalid {
                 reason: "the app data folder is unavailable".to_string(),
             });
+            self.settings_ui.model_card.status_model = Some(model);
             self.settings_ui.model_card.status_loading = false;
             cx.notify();
             return;
         };
         let services = self.host.read(cx).panel_services();
+        let model = self.host.read(cx).settings().whisper_model;
+        self.settings_ui.model_card.status_model = Some(model);
         let generation = self
             .settings_ui
             .model_card
@@ -1150,11 +1219,13 @@ impl MainWindow {
         self.settings_ui.model_card.status_loading = true;
         spawn_polled(
             cx,
-            move || services.model_status(&environment.env),
+            move || services.model_status_for(&environment.env, model),
             move |this, status, cx| {
                 let card = &mut this.settings_ui.model_card;
-                if card.status_generation == generation {
+                let selected = this.host.read(cx).settings().whisper_model;
+                if card.status_generation == generation && selected == model {
                     card.status = Some(status);
+                    card.status_model = Some(model);
                     card.status_loading = false;
                 }
                 cx.notify();
@@ -1204,6 +1275,7 @@ impl MainWindow {
             return;
         };
         let services = self.host.read(cx).panel_services();
+        let model = self.host.read(cx).settings().whisper_model;
         {
             let card = &mut self.settings_ui.model_card;
             card.busy = true;
@@ -1220,11 +1292,12 @@ impl MainWindow {
 
         let download_services = Arc::clone(&services);
         let download_env = environment.env.clone();
+        let download_model = model;
         let download_result = Arc::clone(&result);
         let download_stop = Arc::clone(&stop);
         cx.background_executor()
             .spawn(async move {
-                let outcome = download_services.download_model(&download_env);
+                let outcome = download_services.download_model_for(&download_env, download_model);
                 *download_result
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(outcome);
@@ -1234,6 +1307,7 @@ impl MainWindow {
 
         let poll_services = Arc::clone(&services);
         let poll_env = environment.env.clone();
+        let poll_model = model;
         let poll_latest = Arc::clone(&latest);
         let poll_stop = Arc::clone(&stop);
         let executor = cx.background_executor().clone();
@@ -1243,7 +1317,7 @@ impl MainWindow {
                     if poll_stop.load(Ordering::Acquire) {
                         break;
                     }
-                    let status = poll_services.model_status(&poll_env);
+                    let status = poll_services.model_status_for(&poll_env, poll_model);
                     *poll_latest
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(status);
@@ -1274,12 +1348,14 @@ impl MainWindow {
                             && let Some(status) = latest
                         {
                             card.status = Some(status);
+                            card.status_model = Some(model);
                         }
                         if let Some(outcome) = outcome {
                             card.busy = false;
                             match outcome {
                                 Ok(status) => {
                                     card.status = Some(status);
+                                    card.status_model = Some(model);
                                     card.error = None;
                                     card.status_loading = false;
                                 }
@@ -1323,15 +1399,36 @@ impl MainWindow {
             self.settings_refresh_doctor(cx);
         }
         if active == SettingsSection::Dictation {
-            let engine = self.host.read(cx).settings().engine;
-            let (engine_changed, due) = {
+            let (engine, model) = {
+                let settings = self.host.read(cx).settings();
+                (settings.engine, settings.whisper_model)
+            };
+            let (engine_changed, model_changed, due) = {
                 let card = &mut self.settings_ui.model_card;
                 let changed = card.last_engine != Some(engine);
+                let model_changed = card.last_model != Some(model);
                 card.last_engine = Some(engine);
-                (changed, std::mem::take(&mut card.refresh_due))
+                card.last_model = Some(model);
+                (
+                    changed,
+                    model_changed,
+                    std::mem::take(&mut card.refresh_due),
+                )
             };
-            let needs_status = self.settings_ui.model_card.status.is_none();
-            if due || (engine_changed && engine == Engine::Whisper) || needs_status {
+            if model_changed {
+                let card = &mut self.settings_ui.model_card;
+                card.status = None;
+                card.status_model = None;
+                card.error = None;
+                card.status_loading = false;
+                card.status_generation = card.status_generation.wrapping_add(1);
+            }
+            let needs_status = self.settings_ui.model_card.status.is_none()
+                || self.settings_ui.model_card.status_model != Some(model);
+            if due
+                || ((engine_changed || model_changed) && engine == Engine::Whisper)
+                || needs_status
+            {
                 self.settings_refresh_model_status(cx);
             }
         }
@@ -2117,7 +2214,7 @@ impl MainWindow {
             "segment:engine",
             &[
                 ("elevenlabs", "ElevenLabs (cloud)"),
-                ("whisper", "Whisper Medium (local)"),
+                ("whisper", "Whisper (local)"),
             ],
             first,
             cx,
@@ -2322,13 +2419,28 @@ impl MainWindow {
                 }
             }
             Engine::Whisper => {
-                let status = self.settings_ui.model_card.status.clone();
+                let selected_model = self.host.read(cx).settings().whisper_model;
+                push!(self.settings_segmented_row(
+                    "whisper_model",
+                    "Whisper model",
+                    WHISPER_MODEL_DESC,
+                    "settings-whisper_model",
+                    "segment:whisper_model",
+                    WHISPER_MODEL_CHOICES,
+                    first,
+                    cx,
+                ));
+                let status = if self.settings_ui.model_card.status_model == Some(selected_model) {
+                    self.settings_ui.model_card.status.clone()
+                } else {
+                    None
+                };
                 let error = self.settings_ui.model_card.error.clone();
                 let (show_download, download_enabled, download_label) =
                     self.settings_model_download_view();
                 let status_text = match &status {
-                    Some(status) => status.summary_line(),
-                    None => "Checking Whisper Medium model status…".to_string(),
+                    Some(status) => status.summary_line_for(selected_model),
+                    None => format!("Checking {} model status…", selected_model.display_name()),
                 };
                 let mut card_control = div()
                     .flex()
@@ -2376,7 +2488,7 @@ impl MainWindow {
                     .debug_selector(|| "settings-model-card".into())
                     .child(kit::stack_row(
                         row_id("model_card"),
-                        "Whisper Medium model",
+                        format!("{} model", selected_model.display_name()),
                         card_control,
                         first,
                     ))
@@ -2417,6 +2529,55 @@ impl MainWindow {
                             .into_any_element()
                     );
                 }
+                push!(self.settings_text_row(
+                    "whisper_threads",
+                    "Inference threads",
+                    WHISPER_THREADS_DESC,
+                    first,
+                    window,
+                    cx,
+                ));
+                push!(self.settings_text_row(
+                    "whisper_beam",
+                    "Final beam size",
+                    WHISPER_BEAM_DESC,
+                    first,
+                    window,
+                    cx,
+                ));
+                push!(self.settings_switch_row(
+                    "whisper_adaptive_audio_ctx",
+                    "Adapt encoder to audio length",
+                    WHISPER_ADAPTIVE_AUDIO_CTX_DESC,
+                    first,
+                    cx,
+                ));
+                let device_desc = if VULKAN_AVAILABLE {
+                    WHISPER_DEVICE_DESC
+                } else {
+                    WHISPER_DEVICE_UNAVAILABLE_DESC
+                };
+                push!(self.settings_segmented_row(
+                    "whisper_device",
+                    "Inference device",
+                    device_desc,
+                    "settings-whisper_device",
+                    "segment:whisper_device",
+                    WHISPER_DEVICE_CHOICES,
+                    first,
+                    cx,
+                ));
+                rows.push(
+                    div()
+                        .debug_selector(|| "settings-whisper-power-note".into())
+                        .pb_2()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_size(px(theme::font_meta()))
+                        .text_color(theme::text_dim())
+                        .child(WHISPER_POWER_NOTE)
+                        .into_any_element(),
+                );
                 push!(self.settings_text_row(
                     "whisper_language",
                     "Whisper language",

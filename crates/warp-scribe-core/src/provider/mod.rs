@@ -434,6 +434,10 @@ pub trait TranscriptionProvider: Send + Sync {
     /// Configure the local Whisper language used when a retry falls back to
     /// the local engine. Providers without a local engine ignore it.
     fn set_whisper_language(&self, _language: Option<String>) {}
+
+    /// Configure the local Whisper model, threads, beam, encoder window and
+    /// device for the next take. Providers without a local engine ignore it.
+    fn set_whisper_config(&self, _config: crate::whisper::WhisperConfig) {}
 }
 
 /// The production Scribe provider (key verification and cloud-only callers).
@@ -507,6 +511,11 @@ impl EngineProvider {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = language;
     }
 
+    /// Apply the local engine's next-take config.
+    pub fn set_local_config(&self, config: crate::whisper::WhisperConfig) {
+        self.whisper.set_config(config);
+    }
+
     fn local_options(&self, options: &BatchOptions) -> Option<BatchOptions> {
         let language = self
             .whisper_language
@@ -564,5 +573,9 @@ impl TranscriptionProvider for EngineProvider {
 
     fn set_whisper_language(&self, language: Option<String>) {
         EngineProvider::set_whisper_language(self, language);
+    }
+
+    fn set_whisper_config(&self, config: crate::whisper::WhisperConfig) {
+        EngineProvider::set_local_config(self, config);
     }
 }

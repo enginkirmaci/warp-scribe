@@ -1286,7 +1286,7 @@ impl<S: SessionControl> Controller<S> {
             .model
             .clone()
             .unwrap_or_else(|| self.settings.display_model());
-        let language = if model == crate::whisper::MODEL_ID {
+        let language = if crate::whisper::is_local_model_id(&model) {
             self.settings.whisper_language.clone()
         } else {
             self.settings.language.clone()

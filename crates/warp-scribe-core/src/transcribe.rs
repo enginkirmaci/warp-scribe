@@ -212,7 +212,7 @@ pub struct RunResult {
 /// model for batch mode, otherwise the configured realtime model.
 pub fn requested_model(options: &Options, settings: &Settings) -> String {
     if settings.engine == Engine::Whisper {
-        return crate::whisper::MODEL_ID.to_string();
+        return settings.display_model();
     }
     match options.mode {
         Mode::Batch => BATCH_MODEL.to_string(),

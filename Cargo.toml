@@ -7,13 +7,20 @@
 
 [package]
 name = "warp-scribe"
-version = "0.1.68"
+version = "0.1.69"
 edition = "2024"
 description = "Warp Scribe — live dictation at the cursor with ElevenLabs Scribe"
 license = "MIT"
 repository = "https://github.com/enginkirmaci/warp-scribe"
 publish = false
 default-run = "warp-scribe"
+
+[features]
+default = []
+# Optional GPU backend for the local Whisper engine (ggml Vulkan): build with
+# `cargo build --features vulkan` on a machine with Vulkan headers and glslc.
+# CPU-only builds stay the default and need no Vulkan toolchain at runtime.
+vulkan = ["warp-scribe-core/vulkan"]
 
 [dependencies]
 warp-scribe-core = { path = "crates/warp-scribe-core" }

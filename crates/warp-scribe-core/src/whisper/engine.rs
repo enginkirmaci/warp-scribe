@@ -6,7 +6,8 @@
 //! temperature 0 with no temperature fallback, no previous-transcript
 //! conditioning (`no_context`, whisper.cpp's condition_on_previous_text off),
 //! the configured language or detection when `auto`, and the keyterm/context
-//! initial prompt. CPU only; the thread budget is automatic.
+//! initial prompt. CPU by default; an optional Vulkan build can run on the
+//! integrated GPU and falls back to CPU when the device cannot initialize.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -17,6 +18,13 @@ use whisper_rs::{
     install_logging_hooks,
 };
 
+use crate::whisper::config::{VULKAN_AVAILABLE, WhisperDevice};
+
+/// whisper.cpp's full encoder context for a 30-second window.
+const FULL_AUDIO_CTX: i32 = 1500;
+/// Extra encoder frames kept beyond the audio length for boundary safety.
+const ADAPTIVE_AUDIO_CTX_MARGIN: i32 = 64;
+
 /// One inference request above the engine trait.
 #[derive(Debug, Clone)]
 pub struct TranscribeRequest {
@@ -25,6 +33,8 @@ pub struct TranscribeRequest {
     pub language: Option<String>,
     pub beam_size: i32,
     pub threads: usize,
+    /// Use a shorter encoder window for audio under 30 seconds.
+    pub adaptive_audio_ctx: bool,
 }
 
 impl TranscribeRequest {
@@ -34,7 +44,14 @@ impl TranscribeRequest {
             language,
             beam_size,
             threads,
+            adaptive_audio_ctx: false,
         }
+    }
+
+    /// Enable or disable the short-audio encoder window for this request.
+    pub fn with_adaptive_audio_ctx(mut self, enabled: bool) -> Self {
+        self.adaptive_audio_ctx = enabled;
+        self
     }
 }
 
@@ -54,8 +71,8 @@ pub struct WhisperEngine {
 impl WhisperEngine {
     /// Load the verified ggml model once. Logging hooks silence whisper.cpp's
     /// stderr output, so no transcript or prompt text can reach a log.
-    pub fn load(path: &Path, _threads: usize) -> Result<Self, String> {
-        let context = Arc::new(load_context(path)?);
+    pub fn load(path: &Path, device: WhisperDevice) -> Result<Self, String> {
+        let context = Arc::new(load_context(path, device)?);
         Self::from_context(context)
     }
 
@@ -70,15 +87,46 @@ impl WhisperEngine {
     }
 }
 
-fn load_context(path: &Path) -> Result<WhisperContext, String> {
+fn load_context(path: &Path, device: WhisperDevice) -> Result<WhisperContext, String> {
     install_logging_hooks();
+    if device == WhisperDevice::Vulkan && !VULKAN_AVAILABLE {
+        tracing::warn!(
+            "the local Whisper GPU device was requested, but this build has no Vulkan backend; using the CPU"
+        );
+    } else if device == WhisperDevice::Vulkan {
+        let mut parameters = WhisperContextParameters::new();
+        parameters.use_gpu(true);
+        parameters.gpu_device(0);
+        match WhisperContext::new_with_params(path, parameters) {
+            Ok(context) => return Ok(context),
+            Err(error) => {
+                tracing::warn!(
+                    "the local Whisper Vulkan context could not be created ({error}); falling back to the CPU"
+                );
+            }
+        }
+    }
     let mut parameters = WhisperContextParameters::new();
     parameters.use_gpu(false);
     WhisperContext::new_with_params(path, parameters).map_err(|error| {
-        let message = format!("cannot load the Whisper Medium model: {error}");
+        let message = format!("cannot load the local Whisper model: {error}");
         tracing::warn!("local Whisper model load failed: {message}");
         message
     })
+}
+
+/// The encoder window for an adaptive request: a 30-second window stays at
+/// whisper.cpp's default, while shorter audio gets just enough frames for its
+/// length plus a boundary margin. `None` means "leave the default".
+pub fn adaptive_audio_ctx(samples: usize) -> Option<i32> {
+    const SAMPLE_RATE: usize = 16_000;
+    const FULL_WINDOW_SAMPLES: usize = 30 * SAMPLE_RATE;
+    if samples == 0 || samples >= FULL_WINDOW_SAMPLES {
+        return None;
+    }
+    let seconds = samples as f64 / SAMPLE_RATE as f64;
+    let frames = (seconds * 50.0).ceil() as i32 + ADAPTIVE_AUDIO_CTX_MARGIN;
+    Some(frames.clamp(128, FULL_AUDIO_CTX))
 }
 
 fn model_stamp(path: &Path) -> Option<(u64, u128)> {
@@ -97,7 +145,7 @@ fn model_stamp(path: &Path) -> Option<(u64, u128)> {
 /// still gets its own fresh state. The cache follows the file's size/mtime if
 /// the pinned model is replaced.
 pub struct ModelCache {
-    inner: Mutex<Option<(PathBuf, u64, u128, Arc<WhisperContext>)>>,
+    inner: Mutex<Option<(PathBuf, u64, u128, WhisperDevice, Arc<WhisperContext>)>>,
 }
 
 impl Default for ModelCache {
@@ -124,29 +172,40 @@ impl ModelCache {
     pub fn load_engine(
         &self,
         path: &Path,
-        _threads: usize,
+        device: WhisperDevice,
     ) -> Result<Box<dyn LocalEngine>, String> {
         let stamp = model_stamp(path)
-            .ok_or_else(|| format!("cannot read the Whisper Medium model {}", path.display()))?;
+            .ok_or_else(|| format!("cannot read the local Whisper model {}", path.display()))?;
         let context = {
             let mut guard = self
                 .inner
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let reuse = guard.as_ref().is_some_and(|(cached, size, modified, _)| {
-                cached == path && *size == stamp.0 && *modified == stamp.1
-            });
+            let reuse = guard
+                .as_ref()
+                .is_some_and(|(cached, size, modified, cached_device, _)| {
+                    cached == path
+                        && *size == stamp.0
+                        && *modified == stamp.1
+                        && *cached_device == device
+                });
             if reuse {
-                Arc::clone(&guard.as_ref().expect("cache entry exists").3)
+                Arc::clone(&guard.as_ref().expect("cache entry exists").4)
             } else {
-                tracing::info!("loading the local Whisper Medium model");
+                tracing::info!("loading the local Whisper model");
                 let started = Instant::now();
-                let context = Arc::new(load_context(path)?);
+                let context = Arc::new(load_context(path, device)?);
                 tracing::info!(
-                    "loaded the local Whisper Medium model in {:.2}s",
+                    "loaded the local Whisper model in {:.2}s",
                     started.elapsed().as_secs_f64()
                 );
-                *guard = Some((path.to_path_buf(), stamp.0, stamp.1, Arc::clone(&context)));
+                *guard = Some((
+                    path.to_path_buf(),
+                    stamp.0,
+                    stamp.1,
+                    device,
+                    Arc::clone(&context),
+                ));
                 context
             }
         };
@@ -172,6 +231,11 @@ impl LocalEngine for WhisperEngine {
             patience: -1.0,
         });
         params.set_n_threads(request.threads.max(1) as i32);
+        if request.adaptive_audio_ctx
+            && let Some(audio_ctx) = adaptive_audio_ctx(audio.len())
+        {
+            params.set_audio_ctx(audio_ctx);
+        }
         // temperature=0 with no temperature fallback; no previous-transcript
         // conditioning and no timestamps for clean dictation text.
         params.set_temperature(0.0);
@@ -258,7 +322,7 @@ fn language_setting(language: Option<&str>) -> LanguageSetting<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{LanguageSetting, language_setting};
+    use super::{LanguageSetting, adaptive_audio_ctx, language_setting};
 
     #[test]
     fn auto_and_empty_languages_detect_and_fixed_codes_pin() {
@@ -268,5 +332,19 @@ mod tests {
         assert_eq!(language_setting(Some("AUTO")), LanguageSetting::Auto);
         assert_eq!(language_setting(Some("tr")), LanguageSetting::Fixed("tr"));
         assert_eq!(language_setting(Some("en")), LanguageSetting::Fixed("en"));
+    }
+
+    #[test]
+    fn adaptive_audio_ctx_scales_with_short_audio_and_leaves_long_audio_alone() {
+        // Empty and 30 s-or-longer audio keep whisper.cpp's full window.
+        assert_eq!(adaptive_audio_ctx(0), None);
+        assert_eq!(adaptive_audio_ctx(30 * 16_000), None);
+        assert_eq!(adaptive_audio_ctx(60 * 16_000), None);
+        // 8 s -> 400 frames + 64 margin, far below the 1500-frame default.
+        assert_eq!(adaptive_audio_ctx(8 * 16_000), Some(464));
+        // Tiny audio keeps the 128-frame floor.
+        assert_eq!(adaptive_audio_ctx(16_000), Some(128));
+        // 25 s is still below the full window and keeps the margin.
+        assert_eq!(adaptive_audio_ctx(25 * 16_000), Some(1314));
     }
 }

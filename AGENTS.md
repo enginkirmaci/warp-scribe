@@ -81,19 +81,26 @@ the provenance rules that are easy to break.
   (both default `auto`; switching engines never rewrites the other value).
   `overlay_collapse_secs` defaults to `8` (range 2–120 s; `inject = "overlay"`
   collapses its result card to the microphone after this many seconds).
-  `FIELDS` is 35 editable keys and
-  `Settings::display_model()` returns `whisper-medium` for the local engine
-  and `scribe_v3` for cloud batch (the configured live `model` otherwise).
+  `FIELDS` is 40 editable keys: the local performance keys are `whisper_model`
+  (default `medium_q8_0`, or `medium_q5_0`, `large_v3_turbo_q5_0`, `small_q8_0`),
+  `whisper_threads` (default `auto`, or 1–16), `whisper_beam` (default 5, range
+  1–8), `whisper_adaptive_audio_ctx` (default false) and `whisper_device`
+  (default `cpu`, or `vulkan` when built with the optional `vulkan` feature).
+  `Settings::display_model()` returns the selected local model id
+  (`whisper-medium` for the default, `whisper-medium-q5_0`,
+  `whisper-large-v3-turbo` or `whisper-small`) and `scribe_v3` for cloud batch
+  (the configured live `model` otherwise).
 
-## Dictation engines (local Whisper Medium)
+## Dictation engines (local Whisper)
 
 - `engine` selects ElevenLabs Scribe (cloud, default) or the in-process local
-  Whisper Medium model. `EngineProvider` dispatches live and batch work from
+  Whisper engine. `EngineProvider` dispatches live and batch work from
   `LiveOptions`/`BatchOptions`; `RealtimeConnector::for_engine` builds it.
   Both engines stay behind the shared `TranscriptionProvider`/`LiveSession`
   seam, and the core stays free of GPUI. `status`/history record the
-  `display_model()` string (`whisper-medium` locally). Idle settings changes
-  (including engine, fallback, mode and batch options) apply to the next take;
+  `display_model()` string (the selected local model id locally). Idle settings
+  changes (including engine, fallback, mode, batch options and the local
+  performance keys) apply to the next take;
   during a take only `keyterms` is accepted (live mode forwards it; batch mode
   saves it for the next batch request as described below).
 - `dictation_mode = "batch"` records the whole take to the private WAV spool
@@ -109,8 +116,8 @@ the provenance rules that are easy to break.
   Successful/empty batch takes delete their WAV; failed batch takes keep it
   for `retry-last`; media pause, tones, `max_session_secs`, history and spool
   semantics are unchanged. History and status record `scribe_v3` for cloud
-  batch or `whisper-medium` for local batch (cloud retry history records the
-  transcript's actual `scribe_v3`/`scribe_v2` model). Batch options are
+  batch or the selected local model id for local batch (cloud retry history
+  records the transcript's actual `scribe_v3`/`scribe_v2` model). Batch options are
   Scribe-only (the local engine ignores them): `no_verbatim`,
   `numbers_format` (only Scribe v3 honours it; the v2 fallback ignores it) and
   `tag_audio_events` are sent in the multipart request, with
@@ -119,29 +126,48 @@ the provenance rules that are easy to break.
   `BatchOptions::from_settings`; retry uses
   `BatchOptions::for_retry` so `fallback_to_local` still applies only to a
   failed take's retry.
-- Local engine: in-process whisper.cpp via `whisper-rs`, CPU-only
-  (`use_gpu(false)`), one worker thread, automatic inference thread budget =
-  logical CPUs capped at 16 (available-parallelism fallback 4); this is not a
-  setting. The only model is the pinned `ggml-medium-q8_0.bin`:
-  `https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-medium-q8_0.bin`,
-  823,369,779 bytes, SHA-256
-  `42a1ffcbe4167d224232443396968db4d02d4e8e87e213d3ee2e03095dea6502`, under
-  `~/.warp/scribe/models/`. No small/base/turbo ladder, other quantizations or
-  file picker.
-- Download is explicit only: Settings → Dictation / onboarding model card, or
-  manual placement of the pinned file. Never auto-download and never download
+- Local engine: in-process whisper.cpp via `whisper-rs`. CPU by default, one
+  worker thread; `whisper_threads` = `auto` (logical CPUs capped at 16,
+  available-parallelism fallback 4) or 1–16; `whisper_beam` = final beam 1–8
+  (default 5; live previews stay beam 1); `whisper_adaptive_audio_ctx`
+  (default false) shrinks the encoder window to the audio length plus a margin
+  for takes under 30 s; `whisper_device` = `cpu` (default) or `vulkan` when
+  built with the optional `vulkan` Cargo feature (`whisper-rs/vulkan`;
+  Vulkan headers and `glslc` required at build time); the engine logs and
+  falls back to CPU when the feature is absent or the GPU context cannot be
+  created. The four pinned models under `~/.warp/scribe/models/` are
+  `medium_q8_0` (default, `ggml-medium-q8_0.bin`, 823,369,779 bytes, SHA-256
+  `42a1ffcbe4167d224232443396968db4d02d4e8e87e213d3ee2e03095dea6502`),
+  `medium_q5_0` (`ggml-medium-q5_0.bin`, 539,212,467 bytes, SHA-256
+  `19fea4b380c3a618ec4723c3eef2eb785ffba0d0538cf43f8f235e7b3b34220f`),
+  `large_v3_turbo_q5_0` (`ggml-large-v3-turbo-q5_0.bin`, 574,041,195 bytes,
+  SHA-256 `394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2`),
+  and `small_q8_0` (`ggml-small-q8_0.bin`, 264,464,607 bytes, SHA-256
+  `49c8fb02b65e6049d5fa6c04f81f53b867b5ec9540406812c643f177317f779f`), each
+  from `https://huggingface.co/ggerganov/whisper.cpp/resolve/main/<file>`.
+  There is no arbitrary file picker or unpinned model. For performance the
+  recommended order on a slow laptop is `medium_q5_0`, then `small_q8_0`
+  (lower accuracy); `large_v3_turbo_q5_0` is the long-form accuracy choice.
+  The vendored `whisper-rs-sys` bindings carry the Vulkan device-enumeration
+  declarations behind the `vulkan` feature (see `vendor/README.md`).
+- Download is explicit only: Settings → Dictation / onboarding model card
+  (for the selected model), or manual placement of the pinned file. Never auto-download and never download
   from `doctor` or a CLI command. The download streams to a private
   `<file>.part`, checks declared length, byte count and SHA-256, then renames
   atomically; any failure removes the partial. A missing, invalid or partial
-  model makes local dictation refuse to start with a clear sentence. No model
-  is bundled in the repo or release payloads.
+  model makes local dictation refuse to start with a clear sentence naming the
+  selected model. No model is bundled in the repo or release payloads. Several
+  pinned model files may coexist; switching `whisper_model` downloads that
+  file separately and status/doctor/model card follow the selection.
 - Fixed local live defaults (not settings): 16 kHz mono 100 ms stream; trailing
   silence 0.6 s at RMS < 0.01 with >= 1.0 s buffered and >= 0.35 s speech →
   final; longest segment 25 s; preview every 5 s of audio over the last 8 s at
-  beam 1; finals beam 5; temperature 0 with no temperature fallback; no
-  previous-text conditioning; prompt = keyterms then the last 30 normalized
-  context words; no audio overlap. Previews update only the overlay/active
-  segment and never enter the transcript; finals are `Committed` in order.
+  beam 1; finals beam = `whisper_beam` (default 5); `whisper_adaptive_audio_ctx`
+  applies to preview and final requests under 30 s; temperature 0 with no
+  temperature fallback; no previous-text conditioning; prompt = keyterms then
+  the last 30 normalized context words; no audio overlap. Previews update only
+  the overlay/active segment and never enter the transcript; finals are
+  `Committed` in order.
   `stop_and_drain` flushes the remaining buffer only when >= 0.5 s and the
   speech gate passed. The session's stop-drain bound is 120 s for the local
   engine (the cloud path keeps `DRAIN_TIMEOUT + DRAIN_GRACE`), because CPU
@@ -153,8 +179,7 @@ the provenance rules that are easy to break.
   engine never sets it); a fixed 2-3 letter code pins it. Cloud requests use
   `language`; local requests and local retry fallbacks use
   `whisper_language`. Do not claim streaming,
-  audio overlap, a model ladder, an automatic download or a separate local-only
-  mode.
+  audio overlap, an automatic download or a separate local-only mode.
 - Stopping ends capture promptly and finalises in the background. The phase
   stays `Finalising` (overlay `Transcribing…`) while the provider drain runs;
   the session emits its 2 s heartbeat during finalisation so the overlay
@@ -188,20 +213,26 @@ the provenance rules that are easy to break.
   take-start cloud errors are never recovered by local; there is no silent
   engine switch.
 - Doctor: with `engine = whisper`, emit the stable checks `local_model`
-  (presence, size and SHA-256; missing/invalid fail, downloading warns) and
-  `local_runtime` (CPU/thread readiness). A missing key is an OK info note for
+  (presence, size and SHA-256 for the selected model; missing/invalid fail,
+  downloading warns) and `local_runtime` (selected model, configured threads,
+  final beam, adaptive encoder window, device and CPU readiness). A missing key is an OK info note for
   `key_present`; existing ids for the default engine stay unchanged.
   `--online` and `verify-key` remain cloud key checks (no key: online check is
   skipped, `verify-key` reports no key); `doctor` never downloads the model.
 - UI: Settings → Dictation selects the engine then the **Dictation mode**
   segmented control (Live/Batch) and hides Scribe-only fields for local,
-  showing the model status and explicit download instead. In cloud batch it
+  showing the model selector, model status and explicit download, plus the
+  performance controls (inference threads, final beam, adaptive encoder
+  window, CPU/Vulkan device) whose descriptions name the recommended /
+  better-performing choice and a power-profile tip. The model card follows
+  the selected model. The model and performance rows show the same copy in
+  live and batch mode, and apply to the next take. In cloud batch it
   shows the ElevenLabs language, the three batch options, keyterms,
   `fallback_to_local` and
   `max_session_secs` and hides the live-only model/commit/VAD/
   secondary_languages/filter_background_audio/multilang_mode/keepalive/
-  reconnect_context fields; local batch shows the model card, the Whisper
-  language (`whisper_language`),
+  reconnect_context fields; local batch shows the model selector, model card,
+  the performance rows, the Whisper language (`whisper_language`),
   keyterms and `max_session_secs` with a note that the Scribe-only batch
   options do not apply. The Injection pane hides `live_preedit`/`hold_live` in
   batch mode and in `inject = "clipboard"`/`"overlay"` mode, and explains that
@@ -209,7 +240,7 @@ the provenance rules that are easy to break.
   types; overlay mode adds the collapse-timeout field and the interactive
   Copy/New dictation/microphone behaviour).
   Onboarding
-  offers Cloud (ElevenLabs) / Local (Whisper Medium) with conditional cards.
+  offers Cloud (ElevenLabs) / Local (Whisper) with conditional cards.
   Local Finish requires model ready + addon (loaded or restart-needed) +
   snippet on Linux, or model ready + platform readiness on Windows; cloud
   keeps its existing conditions. Skip never writes the completion marker but
@@ -217,10 +248,13 @@ the provenance rules that are easy to break.
   `PanelServices` seam off the foreground thread, with fakes in headless
   probes. Status shows the active engine/model compactly.
 - Footprint: whisper.cpp is compiled into both binaries, so app size grows;
-  the model is never bundled (~0.8 GB download, ~1.6 GB class RAM). Source
-  builds need CMake and a C++ toolchain. `vendor/whisper-rs-sys` is a fork of
-  whisper-rs-sys 0.15.0 whose checked-in bindings replace build-time bindgen,
-  so no LLVM/libclang is needed; see `vendor/README.md`
+  the default model is never bundled (~0.8 GB download, ~1.6 GB class RAM) and
+  the selectable alternatives are ~0.5 GB (`medium_q5_0`), ~0.6 GB
+  (`large_v3_turbo_q5_0`) and ~0.3 GB (`small_q8_0`). Source builds need CMake
+  and a C++ toolchain; the optional `vulkan` feature additionally needs Vulkan
+  headers and `glslc` (`cargo build --features vulkan`). `vendor/whisper-rs-sys`
+  is a fork of whisper-rs-sys 0.15.0 whose checked-in bindings replace
+  build-time bindgen, so no LLVM/libclang is needed; see `vendor/README.md`
   before changing or updating it.
 
 ## Input, addon and focus safety
@@ -525,9 +559,9 @@ the provenance rules that are easy to break.
   yet finalising picks it up, and a take already finalising keeps its snapshot
   with a door note saying so), and every other key is refused without
   touching the running config or file. The CLI `settings` text output prints
-  `dictation_mode`, the three batch keys, `whisper_language`,
-  `overlay_collapse_secs` and `shortcut`; its help lists the 35
-  keys. The key is `ELEVENLABS_API_KEY` then
+  `dictation_mode`, the three batch keys, `whisper_language`, the five
+  `whisper_*` performance/model keys, `overlay_collapse_secs` and `shortcut`;
+  its help lists the 40 keys. The key is `ELEVENLABS_API_KEY` then
   `~/.warp/scribe/api-key` (`0600`, `Debug` redacted). Never log or print a
   key/transcript; `status` intentionally exposes `last_transcript`, and logs
   carry state/error sentences only.
@@ -653,6 +687,8 @@ Useful checks from the app root:
 
 ```sh
 cargo build --locked --bins
+# optional local GPU backend (Vulkan headers + glslc required at build time):
+# cargo build --locked --bins --features vulkan
 cargo test --locked
 cargo test --locked -p warp-scribe-core
 cargo fmt --all --check

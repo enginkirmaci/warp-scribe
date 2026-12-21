@@ -220,9 +220,10 @@ running; this command never launches it). `settings` and `settings get` print
 the full settings snapshot; `settings set` validates, writes atomically and
 applies live. `--json` prints the snapshot as one JSON object.
 
-Keys (35): engine, fallback_to_local, dictation_mode, batch_no_verbatim,
+Keys (40): engine, fallback_to_local, dictation_mode, batch_no_verbatim,
 batch_numbers_format, batch_tag_audio_events, model, language,
-whisper_language, commit,
+whisper_language, whisper_model, whisper_threads, whisper_beam,
+whisper_adaptive_audio_ctx, whisper_device, commit,
 vad_silence_threshold_secs, keyterms, filter_background_audio, multilang_mode,
 secondary_languages, keepalive_interval_ms, reconnect_context, inject,
 live_preedit, hold_live, commit_timeout_ms, clipboard, paste_settle_ms,
@@ -237,6 +238,14 @@ renamed `show_popup`; `keep_audio` and `key_file` are not settings. Only
 and transcribes it once after stop. `batch_numbers_format` is `digits`
 (default) or `words`; `batch_no_verbatim` defaults to true and
 `batch_tag_audio_events` to false.
+Local Whisper tuning applies to the next take: `whisper_model` is
+`medium_q8_0` (default), `medium_q5_0`, `large_v3_turbo_q5_0` or `small_q8_0`;
+`whisper_threads` is `auto` (default) or 1-16; `whisper_beam` is 1-8
+(default 5); `whisper_adaptive_audio_ctx` is a boolean (default false);
+`whisper_device` is `cpu` (default) or `vulkan` when built with the Vulkan
+backend. For a slow 15 W U-series laptop the recommended performance
+settings are 6-8 threads, beam 1-2, the adaptive encoder window on, and a
+smaller model such as medium_q5_0 or small_q8_0.
 `shortcut` is a function/navigation key or modifiers plus one key
 (`ctrl+shift+space`, `f9`); Windows uses RegisterHotKey and refuses `right-alt`
 and Windows-key combinations.
@@ -976,6 +985,10 @@ fn transcribe_command(rest: &[String]) -> ExitCode {
         Box::new(io::stdout())
     };
     let provider = provider::engine_provider(&paths);
+    provider.set_whisper_language(Some(settings.whisper_language.clone()));
+    provider.set_local_config(warp_scribe_core::whisper::WhisperConfig::from_settings(
+        &settings,
+    ));
     let result = transcribe::run_blocking(
         &options,
         &settings,
@@ -1147,6 +1160,14 @@ fn render_settings(settings: &SettingsSnapshot, json: bool) -> Result<String, St
         format!("model: {}", s.model),
         format!("language: {}", s.language),
         format!("whisper_language: {}", s.whisper_language),
+        format!("whisper_model: {}", s.whisper_model.as_str()),
+        format!("whisper_threads: {}", s.whisper_threads),
+        format!("whisper_beam: {}", s.whisper_beam),
+        format!(
+            "whisper_adaptive_audio_ctx: {}",
+            s.whisper_adaptive_audio_ctx
+        ),
+        format!("whisper_device: {}", s.whisper_device),
         format!("commit: {}", s.commit),
         format!(
             "vad_silence_threshold_secs: {}",

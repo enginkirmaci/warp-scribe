@@ -1649,7 +1649,7 @@ async fn local_engine_doctor_reports_missing_key_as_information_and_the_model_as
 
     let runtime = check(&report, ids::LOCAL_RUNTIME);
     assert_eq!(runtime.level, Level::Ok);
-    assert!(runtime.message.contains("CPU-only"), "{}", runtime.message);
+    assert!(runtime.message.contains("CPU"), "{}", runtime.message);
     assert!(runtime.message.contains("thread"), "{}", runtime.message);
 
     // Missing key must not trigger an online key provider call.

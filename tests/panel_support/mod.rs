@@ -28,6 +28,7 @@ use warp_scribe_core::history::{Entry, History};
 use warp_scribe_core::paths::{Env, Paths};
 use warp_scribe_core::provider::KeyCheck;
 use warp_scribe_core::settings::{Settings, SettingsSnapshot, WindowBox};
+use warp_scribe_core::whisper::WhisperModel;
 
 /// Scriptable core behind `CoreBackend`.
 #[derive(Clone)]
@@ -258,8 +259,10 @@ struct ServicesState {
     cli_path: Option<PathBuf>,
     model_status: ModelStatusView,
     model_status_calls: usize,
+    model_status_models: Vec<WhisperModel>,
     download_result: Result<ModelStatusView, String>,
     download_calls: usize,
+    download_models: Vec<WhisperModel>,
 }
 
 impl Default for FakeServices {
@@ -278,11 +281,13 @@ impl Default for FakeServices {
                 cli_path: None,
                 model_status: ModelStatusView::Missing,
                 model_status_calls: 0,
+                model_status_models: Vec::new(),
                 download_result: Ok(ModelStatusView::Ready {
                     path: PathBuf::from("/scratch/models/ggml-medium-q8_0.bin"),
                     size: 823_369_779,
                 }),
                 download_calls: 0,
+                download_models: Vec::new(),
             })),
         }
     }
@@ -329,12 +334,20 @@ impl FakeServices {
         self.inner.lock().unwrap().model_status_calls
     }
 
+    pub fn model_status_models(&self) -> Vec<WhisperModel> {
+        self.inner.lock().unwrap().model_status_models.clone()
+    }
+
     pub fn set_download_result(&self, result: Result<ModelStatusView, String>) {
         self.inner.lock().unwrap().download_result = result;
     }
 
     pub fn download_calls(&self) -> usize {
         self.inner.lock().unwrap().download_calls
+    }
+
+    pub fn download_models(&self) -> Vec<WhisperModel> {
+        self.inner.lock().unwrap().download_models.clone()
     }
 }
 
@@ -368,15 +381,29 @@ impl PanelServices for FakeServices {
         warp_scribe::panel::default_cli_path(executable)
     }
 
-    fn model_status(&self, _env: &Env) -> ModelStatusView {
+    fn model_status(&self, env: &Env) -> ModelStatusView {
+        self.model_status_for(env, WhisperModel::MediumQ8_0)
+    }
+
+    fn model_status_for(&self, _env: &Env, model: WhisperModel) -> ModelStatusView {
         let mut state = self.inner.lock().unwrap();
         state.model_status_calls += 1;
+        state.model_status_models.push(model);
         state.model_status.clone()
     }
 
-    fn download_model(&self, _env: &Env) -> Result<ModelStatusView, String> {
+    fn download_model(&self, env: &Env) -> Result<ModelStatusView, String> {
+        self.download_model_for(env, WhisperModel::MediumQ8_0)
+    }
+
+    fn download_model_for(
+        &self,
+        _env: &Env,
+        model: WhisperModel,
+    ) -> Result<ModelStatusView, String> {
         let mut state = self.inner.lock().unwrap();
         state.download_calls += 1;
+        state.download_models.push(model);
         let result = state.download_result.clone();
         if let Ok(status) = &result {
             state.model_status = status.clone();

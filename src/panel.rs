@@ -24,7 +24,7 @@ use warp_scribe_core::key;
 use warp_scribe_core::paths::{Env, Paths};
 use warp_scribe_core::provider::{self, KeyCheck};
 use warp_scribe_core::snippet;
-use warp_scribe_core::whisper::{self, ModelState};
+use warp_scribe_core::whisper::{self, ModelState, WhisperModel};
 
 /// A plain view of the read-only addon status, safe to keep in app state.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -155,7 +155,7 @@ impl Default for PlatformReadinessView {
     }
 }
 
-/// A plain view of the local Whisper Medium model state for the settings and
+/// A plain view of the selected local Whisper model state for the settings and
 /// onboarding cards. `Downloading` is derived from the private `.part` file
 /// while an explicit download runs, so a UI can poll progress cheaply.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -197,20 +197,25 @@ impl ModelStatusView {
 
     /// One safe sentence for the card.
     pub fn summary_line(&self) -> String {
+        self.summary_line_for(WhisperModel::MediumQ8_0)
+    }
+
+    /// One safe sentence for the card naming the selected model.
+    pub fn summary_line_for(&self, model: WhisperModel) -> String {
+        let name = model.display_name();
         match self {
-            Self::Missing => "Whisper Medium model not downloaded yet.".to_string(),
+            Self::Missing => format!("{name} model not downloaded yet."),
             Self::Downloading { downloaded, total } => format!(
-                "Downloading Whisper Medium model: {}% ({} of {} MB).",
+                "Downloading {name} model: {}% ({} of {} MB).",
                 self.progress_percent().unwrap_or(0),
                 downloaded / 1_000_000,
                 total / 1_000_000
             ),
-            Self::Ready { size, .. } => format!(
-                "Whisper Medium model ready ({} MB, verified).",
-                size / 1_000_000
-            ),
+            Self::Ready { size, .. } => {
+                format!("{name} model ready ({} MB, verified).", size / 1_000_000)
+            }
             Self::Invalid { reason } => {
-                format!("Whisper Medium model is not usable ({reason}); download it again.")
+                format!("{name} model is not usable ({reason}); download it again.")
             }
         }
     }
@@ -237,17 +242,32 @@ pub trait PanelServices: Send + Sync + 'static {
         default_cli_path(executable)
     }
 
-    /// Read the local Whisper Medium model status. May hash the model file
+    /// Read the default local Whisper model status. May hash the model file
     /// once per process (cached), so callers run it off the foreground thread.
     fn model_status(&self, _env: &Env) -> ModelStatusView {
         ModelStatusView::Missing
     }
 
-    /// Explicitly download and verify the pinned local model. Blocking; the
-    /// UI runs it on the background executor and polls `model_status` for
-    /// `.part` progress. Never called automatically.
+    /// Read the selected local Whisper model status. Implementations that know
+    /// only one model fall back to [`Self::model_status`].
+    fn model_status_for(&self, env: &Env, _model: WhisperModel) -> ModelStatusView {
+        self.model_status(env)
+    }
+
+    /// Explicitly download and verify the default pinned local model.
+    /// Blocking; the UI runs it on the background executor and polls
+    /// `model_status` for `.part` progress. Never called automatically.
     fn download_model(&self, _env: &Env) -> Result<ModelStatusView, String> {
         Err("model download is not configured in this host".to_string())
+    }
+
+    /// Explicitly download and verify the selected pinned local model.
+    fn download_model_for(
+        &self,
+        env: &Env,
+        _model: WhisperModel,
+    ) -> Result<ModelStatusView, String> {
+        self.download_model(env)
     }
 
     /// Best-effort readiness of the native input/capture platform.
@@ -325,8 +345,14 @@ impl PanelServices for ProductionServices {
     }
 
     fn model_status(&self, env: &Env) -> ModelStatusView {
+        self.model_status_for(env, WhisperModel::MediumQ8_0)
+    }
+
+    fn model_status_for(&self, env: &Env, model: WhisperModel) -> ModelStatusView {
         match Paths::discover(env) {
-            Ok(paths) => ModelStatusView::from_state(whisper::model_state(&paths.models_dir)),
+            Ok(paths) => {
+                ModelStatusView::from_state(whisper::model_state_for(&paths.models_dir, model))
+            }
             Err(error) => ModelStatusView::Invalid {
                 reason: error.to_string(),
             },
@@ -334,6 +360,14 @@ impl PanelServices for ProductionServices {
     }
 
     fn download_model(&self, env: &Env) -> Result<ModelStatusView, String> {
+        self.download_model_for(env, WhisperModel::MediumQ8_0)
+    }
+
+    fn download_model_for(
+        &self,
+        env: &Env,
+        model: WhisperModel,
+    ) -> Result<ModelStatusView, String> {
         let paths = Paths::discover(env).map_err(|error| error.to_string())?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -342,10 +376,10 @@ impl PanelServices for ProductionServices {
         runtime
             .block_on(whisper::download_model(
                 &paths.models_dir,
-                &whisper::pinned_model(),
+                &whisper::pinned_model_for(model),
             ))
             .map_err(|error| error.to_string())?;
-        Ok(self.model_status(env))
+        Ok(self.model_status_for(env, model))
     }
 
     #[cfg(windows)]

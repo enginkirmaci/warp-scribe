@@ -1,13 +1,13 @@
 # Warp Scribe
 
 Live or record-then-batch dictation at the cursor for Linux and Windows, with a
-selectable engine: ElevenLabs Scribe (cloud) or a local Whisper Medium model.
+selectable engine: ElevenLabs Scribe (cloud) or a local Whisper model.
 
 Warp Scribe is a tray-first desktop app: hold or toggle dictation, speak, and
 watch words land at the cursor in the focused app while an overlay shows the
 live transcript. In batch mode the whole take is recorded and the finished
 transcript is inserted once after stop. The default ElevenLabs route sends
-audio to Scribe; the local route runs a Whisper Medium model inside Warp Scribe,
+audio to Scribe; the local route runs a pinned Whisper model inside Warp Scribe,
 needs no API key and never sends dictation audio over the network. It is the
 Linux-first member of the MIT side of the warp suite.
 
@@ -52,13 +52,17 @@ for them yet. See [Status and coverage](docs/parity.md) for the current state.
 ## What it does
 
 - **Selectable dictation engine.** `engine = "elevenlabs"` (default) keeps the
-  cloud Scribe paths; `engine = "whisper"` runs the pinned Whisper Medium
-  model in-process on the CPU. The local route needs no API key and sends no
-  dictation audio over the network. It needs an explicit, user-requested
-  download of the ~0.8 GB pinned model (or manual placement under
-  `~/.warp/scribe/models/`), about 1.6 GB class RAM while loaded, and has no
-  model picker; whisper.cpp is compiled into both binaries, but the model is not
-  bundled. See [Local Whisper Medium engine](#local-whisper-medium-engine).
+  cloud Scribe paths; `engine = "whisper"` runs a pinned Whisper model
+  in-process on the CPU by default (or on the GPU in an optional Vulkan build).
+  The local route needs no API key and sends no dictation audio over the
+  network. It uses an explicit, user-requested download of a pinned model
+  (Medium q8_0 by default, about 0.8 GB; Medium q5_0, Large v3 Turbo q5_0 and
+  Small q8_0 are selectable in Settings) or manual placement under
+  `~/.warp/scribe/models/`, about 1.6 GB class RAM for the default model while
+  loaded, and exposes performance settings (threads, beam, adaptive encoder
+  window, CPU/Vulkan device); whisper.cpp is compiled into both binaries, but
+  no model is bundled. See
+  [Local Whisper Medium engine](#local-whisper-medium-engine).
 - **Selectable dictation mode.** `dictation_mode = "live"` (default) streams
   audio while you speak. `dictation_mode = "batch"` records the whole take to
   the private WAV spool and transcribes it once after stop: cloud Scribe batch
@@ -70,8 +74,8 @@ for them yet. See [Status and coverage](docs/parity.md) for the current state.
   partial, preedit or live insertion: the finished transcript is delivered
   once at stop through the target-guarded deferred path (`inject = "live"`
   never live-types), a failed batch take keeps its WAV for `retry-last`, and
-  history/status of a batch take record `scribe_v3` for cloud batch or
-  `whisper-medium` for local batch (a cloud retry records the batch model that
+  history/status of a batch take record `scribe_v3` for cloud batch or the
+  selected local model id for local batch (a cloud retry records the batch model that
   actually produced its transcript). The Scribe batch options are ignored by
   the local engine. See [Dictation modes](docs/configuration.md#dictation-modes).
 - **Dictation insertion through a focus-token fcitx5 addon.** Warp Scribe
@@ -144,10 +148,11 @@ for them yet. See [Status and coverage](docs/parity.md) for the current state.
   keyterms, secondary languages, background filtering, multilingual mode,
   keepalive and reconnect context. For cloud batch: `language`, `keyterms` and
   the Scribe batch options (`batch_no_verbatim`, `batch_numbers_format`,
-  `batch_tag_audio_events`). For the local engine the fixed Whisper Medium
-  defaults apply, with `whisper_language` and `keyterms` as the relevant settings and
-  the whole-WAV final beam in batch mode (the Scribe batch options do not
-  apply; see
+  `batch_tag_audio_events`). For the local engine: the model selector, model
+  card, inference threads, final beam, adaptive encoder window, inference
+  device (CPU or optional Vulkan GPU), `whisper_language`, `keyterms` and max
+  session, with the whole-WAV final beam in batch mode (the Scribe batch
+  options do not apply; see
   [Configuration](docs/configuration.md#local-whisper-medium-engine)).
 - **Safe fallback under T06 Option A.** The owner approved clipboard-only for
   no-input-context and focus-loss cases in v0.1: Warp Scribe records, copies
@@ -242,11 +247,13 @@ for them yet. See [Status and coverage](docs/parity.md) for the current state.
   shell); without one the app keeps running without a tray.
 - **Cloud engine:** an ElevenLabs account and API key. Audio is sent to
   ElevenLabs Scribe; see [Privacy](docs/privacy.md).
-- **Local engine (optional):** the pinned Whisper Medium model
-  (`ggml-medium-q8_0.bin`, 823,369,779 bytes, about 0.8 GB) downloaded on
-  request or placed in `~/.warp/scribe/models/`, a CPU, and about 1.6 GB class
-  RAM while the model is loaded. Only this one model and quantization are
-  supported; nothing is downloaded automatically. The model is not bundled in
+- **Local engine (optional):** a pinned Whisper model
+  (`ggml-medium-q8_0.bin` default, 823,369,779 bytes, about 0.8 GB; also
+  `ggml-medium-q5_0.bin`, `ggml-large-v3-turbo-q5_0.bin` and
+  `ggml-small-q8_0.bin`) downloaded on request or placed in
+  `~/.warp/scribe/models/`, a CPU (or the GPU when built with the optional
+  `vulkan` feature), and about 1.6 GB class RAM for the default model while
+  loaded. Nothing is downloaded automatically. No model is bundled in
   either release format.
 - For the Windows slice: Windows 11 x64. No fcitx5, PipeWire, wl-clipboard,
   Hyprland or CMake addon prerequisites apply; packaging uses `warp-installer`
@@ -300,7 +307,7 @@ integration and updates, install it through the combined suite, team channel
 or `warp-installer install --local`. There is no settings seed: Warp Scribe
 creates its own `%USERPROFILE%\.warp\scribe` state on first run.
 
-None of these deliverables contains the Whisper Medium model. The binaries are
+None of these deliverables contains a Whisper model. The binaries are
 larger than the pre-local-engine builds because whisper.cpp is compiled in, but
 the ~0.8 GB model is a separate, explicit download in Settings → Dictation /
 onboarding (or a manual placement under `~/.warp/scribe/models/`).
@@ -417,7 +424,7 @@ completed"). Skipping or dismissing never marks it complete and leaves a
 Continue setup banner/route from History and Settings; Settings → General also
 has **Open setup** to reopen it. Onboarding covers:
 
-- **Engine choice:** **Cloud (ElevenLabs)** or **Local (Whisper Medium)**. It
+- **Engine choice:** **Cloud (ElevenLabs)** or **Local (Whisper)**. It
   opens with the current `engine` value, so a fresh installation starts on
   Cloud. The choice is written to `engine`; Skip keeps it in settings but never
   marks onboarding complete. The page and its cards stay on one setup flow;
@@ -496,34 +503,55 @@ Select the engine in **Settings → Dictation** or the onboarding page, or with
 engine or mode change applies to the next take; during a take only `keyterms`
 may change.
 
-- **Model:** one pinned file, `ggml-medium-q8_0.bin`, from
-  `https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-medium-q8_0.bin`,
-  expected 823,369,779 bytes with SHA-256
-  `42a1ffcbe4167d224232443396968db4d02d4e8e87e213d3ee2e03095dea6502`, under
-  `~/.warp/scribe/models/`. No small/base/turbo model, other quantization or
-  file picker exists. The download is explicit only (Settings → Dictation or
-  the onboarding model card): it streams to a private `.part` file, checks
-  size and SHA-256, then renames it atomically; any failure removes the
-  partial. You can instead place the pinned file there yourself, including
-  offline. There is no CLI download command; `doctor` reports the model state
-  and never downloads it. A missing, partial or invalid model makes local
+- **Models:** four pinned whisper.cpp files under `~/.warp/scribe/models/`,
+  selected with `whisper_model`: `medium_q8_0` (default,
+  `ggml-medium-q8_0.bin`, 823,369,779 bytes, SHA-256
+  `42a1ffcbe4167d224232443396968db4d02d4e8e87e213d3ee2e03095dea6502`),
+  `medium_q5_0` (`ggml-medium-q5_0.bin`, 539,212,467 bytes),
+  `large_v3_turbo_q5_0` (`ggml-large-v3-turbo-q5_0.bin`, 574,041,195 bytes)
+  and `small_q8_0` (`ggml-small-q8_0.bin`, 264,464,607 bytes). All are from
+  `https://huggingface.co/ggerganov/whisper.cpp/resolve/main/<file>` and each
+  has its pinned size and SHA-256 in `whisper/model.rs`. For better performance
+  on a slow laptop the recommended order is `medium_q5_0`, then `small_q8_0`
+  (lower accuracy); `large_v3_turbo_q5_0` is the accuracy choice for long
+  recordings and usually slower on short takes. There is no arbitrary file
+  picker. The download is explicit only (Settings → Dictation or the
+  onboarding model card): it streams to a private `.part` file, checks size
+  and SHA-256, then renames it atomically; any failure removes the partial.
+  You can instead place a pinned file there yourself, including offline. There
+  is no CLI download command; `doctor` reports the selected model's state and
+  never downloads it. A missing, partial or invalid selected model makes local
   dictation refuse to start with a clear sentence.
-- **Resources and footprint:** CPU-only in-process whisper.cpp via `whisper-rs`;
-  about 0.8 GB download and 1.6 GB class RAM while loaded. whisper.cpp is
-  compiled into the app binaries, so they are larger; the model is never
-  bundled. One worker thread runs inference with an automatic thread budget
-  (logical CPUs, capped at 16; not a setting).
-- **Live behavior (live mode only):** fixed defaults, not settings — 16 kHz mono 100 ms audio,
-  trailing silence 0.6 s at RMS below 0.01 (with at least 1.0 s buffered and
-  0.35 s of speech) finalises, longest segment 25 s, previews every 5 s of
-  audio over the last 8 s at beam 1, finals at beam 5 with temperature 0 and
-  no temperature fallback, no previous-text conditioning, and a prompt of
-  keyterms plus the last 30 normalized context words. Previews only update the
-  overlay/active segment and never enter the transcript; finals are injected
-  in order. Stops flush the remaining buffer only when at least 0.5 s is
-  buffered and the speech gate passed. Silence or too-short audio produces no
-  output. This is not a streaming recognizer: previews refresh periodically
-  and final text arrives at the segment boundary.
+- **Performance settings:** `whisper_threads` (`auto` default, or 1–16; 6–8 is
+  the recommended starting point on a hybrid 15 W U-series laptop such as an
+  i7-1355U), `whisper_beam` (1–8, default 5; 1–2 recommended for speed),
+  `whisper_adaptive_audio_ctx` (default false; when on, takes shorter than 30 s
+  encode only their own length plus a small margin — recommended for short
+  batch takes) and `whisper_device` (`cpu` default, or `vulkan` when the app
+  is built with the optional `vulkan` Cargo feature; the GPU path falls back
+  to CPU if unavailable). All apply to the next take. For faster runs keep the
+  laptop plugged in and use the OS performance power profile; Warp Scribe
+  never changes OS power settings.
+- **Resources and footprint:** in-process whisper.cpp via `whisper-rs`.
+  CPU inference runs on one worker thread with an automatic thread budget
+  (logical CPUs, capped at 16) unless `whisper_threads` overrides it. The default model
+  is about 0.8 GB download and 1.6 GB class RAM while loaded; the optional
+  models are about 0.5 GB, 0.6 GB and 0.3 GB. whisper.cpp is compiled into the
+  app binaries, so they are larger; no model is ever bundled. With
+  `cargo build --features vulkan` (Vulkan headers and `glslc` required) the
+  engine can use the Vulkan GPU, typically the integrated Intel device.
+- **Live behavior (live mode only):** segmentation defaults, not settings —
+  16 kHz mono 100 ms audio, trailing silence 0.6 s at RMS below 0.01 (with at
+  least 1.0 s buffered and 0.35 s of speech) finalises, longest segment 25 s,
+  previews every 5 s of audio over the last 8 s at beam 1, finals at
+  `whisper_beam` (default 5) with temperature 0 and no temperature fallback,
+  no previous-text conditioning, and a prompt of keyterms plus the last 30
+  normalized context words. Previews only update the overlay/active segment
+  and never enter the transcript; finals are injected in order. Stops flush
+  the remaining buffer only when at least 0.5 s is buffered and the speech
+  gate passed. Silence or too-short audio produces no output. This is not a
+  streaming recognizer: previews refresh periodically and final text arrives
+  at the segment boundary.
 - **Language and keyterms:** `whisper_language = "auto"` lets Whisper detect
   the language and transcribe with it; a fixed 2–3 letter code such as `tr`
   pins it. This is separate from the ElevenLabs `language`, so switching
@@ -535,8 +563,9 @@ may change.
 - **No key, no audio upload:** the local route needs no API key and sends no
   dictation audio over the network. The only local-route network action is
   the explicit model download from Hugging Face. History still stores text +
-  metadata only (never audio paths), and status/history record the model as
-  `whisper-medium`.
+  metadata only (never audio paths), and status/history record the selected
+  model (`whisper-medium` for `medium_q8_0`, `whisper-medium-q5_0`,
+  `whisper-large-v3-turbo` or `whisper-small`).
 - **Batch and retry fallback:** `dictation_mode = "batch"`, `transcribe --file`
   (batch or realtime), `retry-last` and failed-take recovery use the same
   local model when `engine = "whisper"`; local batch transcribes the whole WAV
@@ -678,7 +707,7 @@ empty take deletes its WAV. Nothing retries automatically: the tray's Retry
 failed take action (or the notification Retry action, or
 `warp-scribe-cli retry-last`) batch-transcribes the newest failed WAV once
 through the selected engine: Scribe batch for `engine = "elevenlabs"`, or the
-local Whisper Medium model when the local engine is selected or the
+local Whisper model when the local engine is selected or the
 retry-only `fallback_to_local` applies to a verified local model,
 writes an **empty** `0600` `<take>.txt` metadata-only finished marker (the
 file holds no transcript text), delivers once (in v0.1 the T06 route copies it
@@ -765,7 +794,7 @@ Two binaries: `warp-scribe` (GUI/core/tray/overlay) and `warp-scribe-cli`
 | Command | Purpose |
 |---|---|
 | `warp-scribe-cli start` / `stop` / `toggle` / `quit` | Lifecycle against the **running** app; never auto-launch. |
-| `warp-scribe-cli status [--json]` | Phase, elapsed, model (`whisper-medium` for the local engine, `scribe_v3` for cloud batch), live capability/fallback, last error/transcript, spool, last outcome, retry available, held players. |
+| `warp-scribe-cli status [--json]` | Phase, elapsed, model (the selected local model id for the local engine, `scribe_v3` for cloud batch), live capability/fallback, last error/transcript, spool, last outcome, retry available, held players. |
 | `warp-scribe-cli addon status [--json]` | Read-only addon install/loader/loaded state, route, restart-needed, manual steps. |
 | `warp-scribe-cli addon install [--dry-run] [--json]` | Install user-owned payload, `.conf` and discovered systemd drop-in; idempotent; never restarts fcitx5. |
 | `warp-scribe-cli addon uninstall [--json]` | Remove owned addon files and managed drop-in only. |
@@ -779,7 +808,7 @@ Two binaries: `warp-scribe` (GUI/core/tray/overlay) and `warp-scribe-cli`
 | `warp-scribe-cli paste-last [--id <entry>]` | App-required target/token-verified re-paste of the newest/selected history entry: one focus-token commit (`Pasted N characters.`) or one clipboard copy fallback (`Copied to clipboard instead: <reason>.`); never both, never the transcript printed, busy take refused. |
 | `warp-scribe-cli media [status] [--json]` / `media resume` | Standalone passive MPRIS ticket view / release; works with the app stopped. |
 | `warp-scribe-cli transcribe --file <wav> [--mode batch\|realtime] [--json] [--events] [--pace realtime\|none]` | Standalone file transcription with the selected engine (default realtime): Scribe cloud (paid network request) or local Whisper Medium (no key, no network); batch mode uses the Scribe batch options from settings; never opens the mic/app. |
-| `warp-scribe-cli settings [--json]` / `settings get` / `settings set <key> <value> ...` | App-required full settings snapshot or validated atomic live edit; includes `engine`, `fallback_to_local`, `dictation_mode`, the Scribe batch keys, `language`/`whisper_language`, `overlay_collapse_secs` and `shortcut` (35 editable keys); `keyterms`/`secondary_languages` are comma-separated; mid-take only `keyterms`. Implemented in T34. |
+| `warp-scribe-cli settings [--json]` / `settings get` / `settings set <key> <value> ...` | App-required full settings snapshot or validated atomic live edit; includes `engine`, `fallback_to_local`, `dictation_mode`, the Scribe batch keys, `language`/`whisper_language`, `overlay_collapse_secs` and `shortcut` (40 editable keys); `keyterms`/`secondary_languages` are comma-separated; mid-take only `keyterms`. Implemented in T34. |
 | `warp-scribe-cli retry-last` | App-required one-shot retry of the newest failed WAV; follows the app's engine and retry-fallback logic; prints the safe controller summary, never the transcript; implemented in T34. |
 | `warp-scribe-cli --version` / `--help` | Support line before any state / usage. |
 
@@ -803,7 +832,9 @@ options (`batch_no_verbatim` default true, `batch_numbers_format` default
 `digits`, `batch_tag_audio_events` default false), `inject`
 (`auto`/`live`/`deferred`/`clipboard`/`overlay`), `overlay_collapse_secs`
 (default 8, range 2–120), `language` (ElevenLabs; `auto` or a code),
-`whisper_language` (Whisper; `auto` or a code), `commit`
+`whisper_language` (Whisper; `auto` or a code), the local performance
+settings (`whisper_model`, `whisper_threads`, `whisper_beam`,
+`whisper_adaptive_audio_ctx`, `whisper_device`), `commit`
 (`turn_prediction`/`vad`/`manual`), `clipboard`, `show_popup`
 (old `osd`), `tones`, `pause_media`, `history` and retention,
 `start_at_login`, `close_to_tray`, `reduce_motion`, `max_session_secs`, and the
@@ -818,16 +849,18 @@ The Settings UI (T30–T31) is implemented with six sections: **General**
 (start at login, close to tray, show popup, reduce motion, shared suite text
   size/palette, API-key presence and verify-current/verify-and-save flow, Open
   setup), **Dictation** (engine choice, then the **Dictation mode**
-  segmented control Live/Batch; the local model card with explicit Download
-  when `whisper` is selected; for `elevenlabs` live the Scribe live fields
+  segmented control Live/Batch; for `whisper` the model selector, model
+  card with explicit Download, inference threads, final beam, adaptive
+  encoder window, inference device and power tip; for `elevenlabs` live the Scribe live fields
   (model, commit, VAD, secondary languages, background filter, multilang
   mode, keepalive, reconnect context), and for cloud batch language, the
   three batch options, keyterms, fallback to local and max session with the
   live-only fields hidden; each engine has its own language row
   (`language` for ElevenLabs, `whisper_language` for Whisper) and `keyterms`
   applies to both; Scribe-only fields are hidden for local; local batch shows
-  the model card, Whisper language, keyterms and max session with a note that the Scribe batch
-  options do not apply; inline validation and the provider fallback note),
+  the model card, model selector, performance rows, Whisper language, keyterms
+  and max session with a note that the Scribe batch options do not apply;
+  inline validation and the provider fallback note),
   **Injection** (injection mode, live preedit and hold live in live mode,
   commit timeout, clipboard policy and paste settle with explicit T06 Option A
   inert labels/notes; batch or clipboard/overlay mode hides live preedit/hold
@@ -862,8 +895,8 @@ default), live audio leaves the machine over TLS to `api.elevenlabs.io`;
 batch dictation, retries and `transcribe --file --mode batch` send the
 recorded WAV over HTTPS to Scribe batch; `transcribe --file` in realtime mode
 streams through the realtime endpoint. With `engine = "whisper"` or a retry-only local
-fallback, the audio is transcribed by the in-process Whisper Medium model on
-the CPU and is not uploaded. The only network use of the local route is the
+fallback, the audio is transcribed by the in-process local Whisper model on
+the CPU (or the Vulkan GPU when built with the optional feature) and is not uploaded. The only network use of the local route is the
 explicit, user-initiated model download from Hugging Face (the settings and
 onboarding model card); `doctor` never downloads it. `verify-key` and
 `doctor --online` remain cloud key checks and perform a free realtime

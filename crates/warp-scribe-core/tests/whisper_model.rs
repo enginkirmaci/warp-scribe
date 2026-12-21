@@ -14,8 +14,8 @@ use warp_scribe_core::paths::Paths;
 use warp_scribe_core::whisper::model::clear_verify_cache;
 use warp_scribe_core::whisper::{
     DownloadError, MAX_MODEL_THREADS, MODEL_FILE, MODEL_ID, MODEL_SHA256, MODEL_SIZE, MODEL_URL,
-    ModelPin, ModelState, download_model, model_state_with_pin, pinned_model, thread_budget,
-    verify_model,
+    ModelPin, ModelState, WhisperModel, download_model, model_state_with_pin, pinned_model,
+    thread_budget, verify_model,
 };
 
 const ABC_SHA256: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
@@ -57,7 +57,7 @@ async fn serve_once(
 }
 
 #[test]
-fn production_pin_is_the_single_medium_q8_0_file() {
+fn production_pins_cover_the_selectable_models() {
     let pin = pinned_model();
     assert_eq!(MODEL_ID, "whisper-medium");
     assert_eq!(MODEL_FILE, "ggml-medium-q8_0.bin");
@@ -71,6 +71,28 @@ fn production_pin_is_the_single_medium_q8_0_file() {
     assert_eq!(pin.file_name, MODEL_FILE);
     assert_eq!(pin.size, MODEL_SIZE);
     assert_eq!(pin.sha256, MODEL_SHA256);
+    assert_eq!(WhisperModel::ALL.len(), 4);
+    let mut files = std::collections::BTreeSet::new();
+    let mut ids = std::collections::BTreeSet::new();
+    for model in WhisperModel::ALL {
+        let pin = model.pin();
+        assert_eq!(pin.url, model.url());
+        assert_eq!(pin.file_name, model.file_name());
+        assert_eq!(pin.size, model.size());
+        assert_eq!(pin.sha256, model.sha256());
+        assert!(pin.file_name.ends_with(".bin"));
+        assert!(
+            pin.url
+                .starts_with("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/")
+        );
+        assert_eq!(pin.sha256.len(), 64);
+        assert!(pin.sha256.chars().all(|ch| ch.is_ascii_hexdigit()));
+        assert!(files.insert(pin.file_name.clone()));
+        assert!(ids.insert(model.model_id()));
+        assert!(warp_scribe_core::whisper::is_local_model_id(
+            model.model_id()
+        ));
+    }
     let budget = thread_budget();
     assert!((1..=MAX_MODEL_THREADS).contains(&budget));
 }

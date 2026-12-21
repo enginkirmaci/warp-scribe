@@ -1,10 +1,11 @@
-//! The pinned Whisper Medium q8_0 model: identity, status and verification.
+//! The pinned local Whisper models: identity, status and verification.
 //!
-//! Only one file is supported: `ggml-medium-q8_0.bin` from whisper.cpp's
-//! official Hugging Face repository. Its size and SHA-256 are compiled in;
-//! an unverified or short file is never loaded. Checking the checksum is
+//! Four files from whisper.cpp's official Hugging Face repository are
+//! supported. The default stays `ggml-medium-q8_0.bin`; the alternatives trade
+//! accuracy for speed on slower machines. Each size and SHA-256 is compiled
+//! in; an unverified or short file is never loaded. Checking the checksum is
 //! cached per process keyed by path, size and modification time so status
-//! polling does not re-read the ~0.8 GB file on every frame.
+//! polling does not re-read the whole model on every frame.
 
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -13,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// The status/history model identifier for the local engine.
@@ -29,6 +31,138 @@ pub const MODEL_SHA256: &str = "42a1ffcbe4167d224232443396968db4d02d4e8e87e213d3
 /// The automatic CPU thread budget cap for inference.
 pub const MAX_MODEL_THREADS: usize = 16;
 
+/// One selectable local Whisper model. The default is `medium_q8_0`; the
+/// alternatives exist for slower CPUs and for long-form accuracy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum WhisperModel {
+    /// `ggml-medium-q8_0.bin` — the original pinned default.
+    #[default]
+    #[serde(rename = "medium_q8_0")]
+    MediumQ8_0,
+    /// `ggml-medium-q5_0.bin` — smaller medium weights, less memory traffic.
+    #[serde(rename = "medium_q5_0")]
+    MediumQ5_0,
+    /// `ggml-large-v3-turbo-q5_0.bin` — large-v3 encoder, four-layer decoder.
+    #[serde(rename = "large_v3_turbo_q5_0")]
+    LargeV3TurboQ5_0,
+    /// `ggml-small-q8_0.bin` — the fastest and least accurate option.
+    #[serde(rename = "small_q8_0")]
+    SmallQ8_0,
+}
+
+impl WhisperModel {
+    /// Every selectable model, in the order the Settings card lists them:
+    /// default, recommended speed balance, long-form accuracy, fastest.
+    pub const ALL: [Self; 4] = [
+        Self::MediumQ8_0,
+        Self::MediumQ5_0,
+        Self::LargeV3TurboQ5_0,
+        Self::SmallQ8_0,
+    ];
+
+    /// The settings-file value for this model.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MediumQ8_0 => "medium_q8_0",
+            Self::MediumQ5_0 => "medium_q5_0",
+            Self::LargeV3TurboQ5_0 => "large_v3_turbo_q5_0",
+            Self::SmallQ8_0 => "small_q8_0",
+        }
+    }
+
+    /// Parse a settings-file value.
+    pub fn parse(raw: &str) -> Option<Self> {
+        let raw = raw.trim();
+        Self::ALL.into_iter().find(|model| model.as_str() == raw)
+    }
+
+    /// The ggml file name under `~/.warp/scribe/models`.
+    pub const fn file_name(self) -> &'static str {
+        match self {
+            Self::MediumQ8_0 => MODEL_FILE,
+            Self::MediumQ5_0 => "ggml-medium-q5_0.bin",
+            Self::LargeV3TurboQ5_0 => "ggml-large-v3-turbo-q5_0.bin",
+            Self::SmallQ8_0 => "ggml-small-q8_0.bin",
+        }
+    }
+
+    /// The official whisper.cpp Hugging Face URL for the pinned file.
+    pub const fn url(self) -> &'static str {
+        match self {
+            Self::MediumQ8_0 => MODEL_URL,
+            Self::MediumQ5_0 => {
+                "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-medium-q5_0.bin"
+            }
+            Self::LargeV3TurboQ5_0 => {
+                "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin"
+            }
+            Self::SmallQ8_0 => {
+                "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q8_0.bin"
+            }
+        }
+    }
+
+    /// The pinned byte length of the model file.
+    pub const fn size(self) -> u64 {
+        match self {
+            Self::MediumQ8_0 => MODEL_SIZE,
+            Self::MediumQ5_0 => 539_212_467,
+            Self::LargeV3TurboQ5_0 => 574_041_195,
+            Self::SmallQ8_0 => 264_464_607,
+        }
+    }
+
+    /// The pinned SHA-256 of the model file.
+    pub const fn sha256(self) -> &'static str {
+        match self {
+            Self::MediumQ8_0 => MODEL_SHA256,
+            Self::MediumQ5_0 => "19fea4b380c3a618ec4723c3eef2eb785ffba0d0538cf43f8f235e7b3b34220f",
+            Self::LargeV3TurboQ5_0 => {
+                "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2"
+            }
+            Self::SmallQ8_0 => "49c8fb02b65e6049d5fa6c04f81f53b867b5ec9540406812c643f177317f779f",
+        }
+    }
+
+    /// The status/history model identifier recorded for this model.
+    pub const fn model_id(self) -> &'static str {
+        match self {
+            Self::MediumQ8_0 => MODEL_ID,
+            Self::MediumQ5_0 => "whisper-medium-q5_0",
+            Self::LargeV3TurboQ5_0 => "whisper-large-v3-turbo",
+            Self::SmallQ8_0 => "whisper-small",
+        }
+    }
+
+    /// The user-facing model name used in status sentences.
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::MediumQ8_0 => "Whisper Medium q8_0",
+            Self::MediumQ5_0 => "Whisper Medium q5_0",
+            Self::LargeV3TurboQ5_0 => "Whisper Large v3 Turbo q5_0",
+            Self::SmallQ8_0 => "Whisper Small q8_0",
+        }
+    }
+
+    /// The pinned download/verification description.
+    pub fn pin(self) -> ModelPin {
+        ModelPin {
+            url: self.url().to_string(),
+            file_name: self.file_name().to_string(),
+            size: self.size(),
+            sha256: self.sha256().to_string(),
+        }
+    }
+}
+
+/// True when `id` is one of the local Whisper model identifiers recorded in
+/// status/history, as opposed to an ElevenLabs Scribe model.
+pub fn is_local_model_id(id: &str) -> bool {
+    WhisperModel::ALL
+        .into_iter()
+        .any(|model| model.model_id() == id)
+}
+
 /// The pinned model description. Tests and alternate local HTTP servers build
 /// one with their own URL/name/size/hash; production always uses
 /// [`pinned_model`].
@@ -41,20 +175,20 @@ pub struct ModelPin {
 }
 
 impl ModelPin {
-    /// The production pin: one ggml medium q8_0 file.
+    /// The default production pin: the ggml medium q8_0 file.
     pub fn medium_q8_0() -> Self {
-        Self {
-            url: MODEL_URL.to_string(),
-            file_name: MODEL_FILE.to_string(),
-            size: MODEL_SIZE,
-            sha256: MODEL_SHA256.to_string(),
-        }
+        WhisperModel::MediumQ8_0.pin()
     }
 }
 
-/// The production model pin.
+/// The default production model pin.
 pub fn pinned_model() -> ModelPin {
     ModelPin::medium_q8_0()
+}
+
+/// The production model pin for a selected model.
+pub fn pinned_model_for(model: WhisperModel) -> ModelPin {
+    model.pin()
 }
 
 /// The verified/missing/downloading state of the local model.
@@ -167,6 +301,11 @@ pub fn model_state(models_dir: &Path) -> ModelState {
     model_state_with_pin(models_dir, &pinned_model())
 }
 
+/// The status of one selected model in `models_dir`.
+pub fn model_state_for(models_dir: &Path, model: WhisperModel) -> ModelState {
+    model_state_with_pin(models_dir, &model.pin())
+}
+
 /// Verify the final model file's size and checksum, returning its path.
 pub fn verify_model(models_dir: &Path, pin: &ModelPin) -> Result<PathBuf, String> {
     let path = model_path(models_dir, pin);
@@ -196,7 +335,7 @@ pub fn verify_file(path: &Path, pin: &ModelPin) -> Result<(), String> {
         if digest.eq_ignore_ascii_case(&pin.sha256) {
             Ok(())
         } else {
-            Err("model checksum does not match the pinned ggml-medium-q8_0 file".to_string())
+            Err("model checksum does not match the pinned file".to_string())
         }
     });
     cache_put(cache_key(path, stamp), result.clone());

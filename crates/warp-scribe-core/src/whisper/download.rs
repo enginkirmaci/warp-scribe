@@ -1,4 +1,4 @@
-//! Explicit, resumable-free download of the single pinned Whisper model.
+//! Explicit, resumable-free download of a pinned Whisper model.
 //!
 //! Nothing here runs automatically: the settings/onboarding download action
 //! calls [`download_model`]. The bytes go to a private `<file>.part` under the
@@ -34,22 +34,22 @@ impl fmt::Display for DownloadError {
         match self {
             Self::Io(message) => write!(
                 formatter,
-                "cannot write the Whisper Medium model: {message}"
+                "cannot write the local Whisper model: {message}"
             ),
             Self::Http(message) => write!(
                 formatter,
-                "cannot download the Whisper Medium model: {message}"
+                "cannot download the local Whisper model: {message}"
             ),
             Self::Status(status) => write!(
                 formatter,
-                "the Whisper Medium model download was refused (HTTP {status}); try again"
+                "the local Whisper model download was refused (HTTP {status}); try again"
             ),
             Self::Length { expected, actual } => write!(
                 formatter,
-                "the Whisper Medium model download ended at {actual} bytes, expected {expected}; try again"
+                "the local Whisper model download ended at {actual} bytes, expected {expected}; try again"
             ),
             Self::Checksum => formatter.write_str(
-                "the downloaded Whisper Medium model failed its checksum; the partial file was removed",
+                "the downloaded local Whisper model failed its checksum; the partial file was removed",
             ),
         }
     }
