@@ -26,6 +26,7 @@ use warp_scribe_core::onboarding;
 use warp_scribe_core::provider::KeyCheck;
 use warp_scribe_core::session::Phase;
 use warp_scribe_core::settings::{BatchNumbersFormat, DictationMode, Engine, InjectMode, Settings};
+use warp_scribe_core::shortcut::Shortcut;
 
 const FAKE_GOOD_KEY: &str = "probe_fake_good_key_12345";
 const FAKE_BAD_KEY: &str = "probe_fake_bad_key_99999";
@@ -249,13 +250,15 @@ fn settings_shortcut_capture_validates_cancels_and_resets(cx: &mut gpui::TestApp
     let root = root_entity(view, main);
 
     scroll_settings(view, -600.);
+    let default = Shortcut::default();
+    let default_value = default.as_str();
     assert!(view.debug_bounds("settings-row-shortcut").is_some());
     assert!(view.debug_bounds("settings-shortcut-capture").is_some());
     assert!(view.debug_bounds("settings-shortcut-record").is_some());
     assert!(view.debug_bounds("settings-shortcut-reset").is_some());
     assert_eq!(
         view.read(|cx| root.read(cx).settings_shortcut_display(cx)),
-        "Right Alt"
+        default.display()
     );
 
     // Record focuses the capture handler; the next combo is parsed through the
@@ -308,7 +311,7 @@ fn settings_shortcut_capture_validates_cancels_and_resets(cx: &mut gpui::TestApp
             .last()
             .and_then(|changes| changes.get("shortcut"))
             .map(String::as_str),
-        Some("right-alt")
+        Some(default_value.as_str())
     );
 }
 

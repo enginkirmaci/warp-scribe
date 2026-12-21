@@ -1898,7 +1898,14 @@ impl MainWindow {
     fn settings_shortcut_row(&mut self, first: bool, cx: &mut Context<Self>) -> AnyElement {
         use warpui_kit_core::controls::BtnKind;
 
-        let current = Shortcut::parse(&self.host.read(cx).settings().shortcut).unwrap_or_default();
+        let default = Shortcut::default();
+        let (current, shortcut_error) = {
+            let host = self.host.read(cx);
+            (
+                Shortcut::parse(&host.settings().shortcut).unwrap_or(default),
+                host.shortcut_error().map(str::to_string),
+            )
+        };
         let capturing = self.settings_ui.shortcut_capturing;
         let error = self
             .settings_ui
@@ -1952,7 +1959,7 @@ impl MainWindow {
         let reset_entity = cx.entity();
         let reset = keyboard_button(
             "settings-shortcut-reset",
-            "Reset to Right Alt",
+            format!("Reset to {}", default.display()),
             BtnKind::Chip,
             true,
             &reset_focus,
@@ -1960,7 +1967,7 @@ impl MainWindow {
                 reset_entity.update(cx, |this, cx| {
                     this.settings_ui.shortcut_capturing = false;
                     this.settings_ui.shortcut_error = None;
-                    this.settings_apply_value("shortcut", "right-alt".to_string(), cx);
+                    this.settings_apply_value("shortcut", default.as_str(), cx);
                 });
             },
         );
@@ -2000,7 +2007,7 @@ impl MainWindow {
             });
 
         #[cfg(windows)]
-        let shortcut_desc = "One global hold-to-talk shortcut: a function/navigation key (F9) or modifiers plus one key (Ctrl+Shift+Space). Right Alt keeps its existing hold/tap behavior and never consumes AltGr; other shortcuts consume their trigger key and stop on release. Applies when idle.";
+        let shortcut_desc = "One global Windows hotkey: a function/navigation key (F9) or modifiers plus one key (Ctrl+Shift+Space). Press it once to start dictation and again to stop; Windows RegisterHotKey reports presses only, so hold-to-talk, Right Alt and AltGr are not used on Windows. Windows-key combinations are reserved. Applies when idle; a combination already reserved by Windows or another app shows an error here.";
         #[cfg(not(windows))]
         let shortcut_desc = "One global hold-to-talk shortcut: a function/navigation key (F9) or modifiers plus one key (Ctrl+Shift+Space). The generated Hyprland snippet is updated; reload Hyprland to apply it. Right Alt keeps its layout-aware, non-consuming path; other shortcuts consume their trigger key. A combination already grabbed by Hyprland cannot be captured here; choose a free one.";
 
@@ -2041,6 +2048,13 @@ impl MainWindow {
         if let Some(error) = error {
             control = control.child(message_line(
                 settings_error_selector("shortcut"),
+                error,
+                palette::DANGER,
+            ));
+        }
+        if let Some(error) = shortcut_error {
+            control = control.child(message_line(
+                "settings-shortcut-registration-error".into(),
                 error,
                 palette::DANGER,
             ));

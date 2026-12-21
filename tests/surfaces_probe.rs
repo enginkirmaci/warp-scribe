@@ -28,7 +28,7 @@ use warp_scribe::host::{
 use warp_scribe::overlay::{
     BAND_METER_HEIGHT, BAND_WIDTH, COPIED_MS, DONE_MS, ERROR_MS, NO_SPEECH_MS,
     OVERLAY_BATCH_CARD_HEIGHT, OVERLAY_BATCH_CARD_WIDTH, OVERLAY_CARD_HEIGHT, OVERLAY_CARD_WIDTH,
-    OverlayMode, OverlayPolicy, OverlayView,
+    OverlayMode, OverlayPolicy, OverlayView, TRANSCRIBING_DOT_COUNT,
 };
 use warp_scribe::tray::TrayPhase;
 use warp_scribe::ui::window::MainWindow;
@@ -1932,6 +1932,82 @@ fn overlay_bands_interpolate_for_motion_and_snap_with_reduce_motion(cx: &mut Tes
         0.25,
         "reduce-motion shows the new frame without easing"
     );
+}
+
+#[gpui_kit::gpui::test]
+fn transcribing_has_a_separate_animated_dots_meter_and_respects_reduce_motion(
+    cx: &mut TestAppContext,
+) {
+    let settings = Settings::default();
+    let core = FakeCore::new();
+    core.set_settings_snapshot(snapshot_of(&settings));
+    let probe = start_probe(
+        cx,
+        Launch { background: true },
+        OverlayPolicy::WaylandLayerShell,
+        core,
+    );
+    probe.core.set_phase(Phase::Recording);
+    pump(cx);
+    assert_eq!(mode(&probe, cx), OverlayMode::Listening);
+
+    probe.core.set_phase(Phase::Finalising);
+    pump(cx);
+    assert_eq!(mode(&probe, cx), OverlayMode::Transcribing);
+    let overlay = overlay_window(&probe, cx).expect("transcribing keeps the overlay");
+    let mut view = VisualTestContext::from_window(overlay, cx);
+    view.run_until_parked();
+    view.update(|window, cx| drop(window.draw(cx)));
+
+    assert!(
+        view.debug_bounds("scribe-overlay-transcribing").is_some(),
+        "the separate transcribing animation is drawn"
+    );
+    let dot_selectors: [&str; TRANSCRIBING_DOT_COUNT] = [
+        "scribe-overlay-transcribing-dot-0",
+        "scribe-overlay-transcribing-dot-1",
+        "scribe-overlay-transcribing-dot-2",
+        "scribe-overlay-transcribing-dot-3",
+        "scribe-overlay-transcribing-dot-4",
+    ];
+    for selector in dot_selectors {
+        assert!(view.debug_bounds(selector).is_some(), "{selector} is drawn");
+    }
+    assert!(
+        view.debug_bounds("scribe-overlay-bands").is_none(),
+        "the listening meter is not shown while transcribing"
+    );
+    let first = probe.host.read_with(cx, |host, _| host.displayed_bands());
+    assert!(
+        first.iter().any(|band| *band > 0.1),
+        "the transcribing animation starts from an indeterminate non-zero frame"
+    );
+    pump(cx);
+    let second = probe.host.read_with(cx, |host, _| host.displayed_bands());
+    assert_ne!(
+        first, second,
+        "the transcribing animation advances without new audio levels"
+    );
+
+    // Reduce motion freezes the same non-zero animation frame.
+    let reduced = Settings {
+        reduce_motion: true,
+        ..settings
+    };
+    probe
+        .core
+        .push_update(CoreUpdate::SettingsUpdated(snapshot_of(&reduced)));
+    pump(cx);
+    let reduced_first = probe.host.read_with(cx, |host, _| host.displayed_bands());
+    assert!(reduced_first.iter().any(|band| *band > 0.1));
+    pump(cx);
+    let reduced_second = probe.host.read_with(cx, |host, _| host.displayed_bands());
+    assert_eq!(
+        reduced_first, reduced_second,
+        "reduce_motion shows a static transcribing frame"
+    );
+    view.update(|window, cx| drop(window.draw(cx)));
+    assert!(view.debug_bounds("scribe-overlay-transcribing").is_some());
 }
 
 #[gpui_kit::gpui::test]

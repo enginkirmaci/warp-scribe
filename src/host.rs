@@ -54,7 +54,7 @@ use warp_scribe_core::shortcut::Shortcut;
 #[cfg(target_os = "linux")]
 use warp_scribe_core::snippet;
 #[cfg(windows)]
-use warp_scribe_core::windows_input::{RightAltHook, RightAltHookConfig, RightAltSignal};
+use warp_scribe_core::windows_input::{GlobalHotkey, HotkeyConfig, HotkeySignal};
 
 use crate::core_host::{
     CoreBackend, CoreCommand, CoreSnapshot, CoreUpdate, FinishOutcome, HeldPlayer,
@@ -74,6 +74,25 @@ const POLL_INTERVAL: Duration = Duration::from_millis(40);
 /// as overdue and hidden by the watchdog. A quiet session still heartbeats
 /// every two seconds, so only a stalled core thread trips it.
 pub const OVERLAY_WATCHDOG: Duration = Duration::from_secs(5);
+
+/// A static but uneven meter for the Transcribing card when `reduce_motion`
+/// is on: the animation stops, the state still reads as active.
+const TRANSCRIBING_STATIC_BANDS: [f32; BANDS] = [
+    0.3, 0.45, 0.65, 0.85, 0.65, 0.45, 0.3, 0.45, 0.65, 0.85, 0.65, 0.45, 0.3,
+];
+
+/// The indeterminate Transcribing animation. It is deliberately unrelated to
+/// audio levels: a travelling wave across the thirteen bands, also driving the
+/// five-dot card in `overlay.rs`.
+fn transcribing_bands(elapsed: Duration) -> [f32; BANDS] {
+    let seconds = elapsed.as_secs_f32();
+    let mut bands = [0.0; BANDS];
+    for (index, band) in bands.iter_mut().enumerate() {
+        let wave = 0.5 + 0.5 * (seconds * 4.2 - index as f32 * 0.55).sin();
+        *band = 0.15 + 0.85 * wave;
+    }
+    bands
+}
 
 /// How long the main window stays hidden before a history re-paste asks the
 /// core to confirm the external target and insert. The delay gives the window
@@ -272,15 +291,18 @@ pub struct Host {
     /// and does not need this switch.
     #[cfg(windows)]
     autostart_enabled: bool,
-    /// The production Windows low-level input hook. Headless probes never
-    /// enable it, so a test cannot install a real global hook. The owning
-    /// host restarts it when the idle `shortcut` setting changes.
+    /// The production Windows `RegisterHotKey` registration. Headless probes
+    /// never enable it, so a test cannot register a real global hot key. The
+    /// owning host restarts it when the idle `shortcut` setting changes.
     #[cfg(windows)]
-    keyboard_hook: Option<RightAltHook>,
+    hotkey: Option<GlobalHotkey>,
     #[cfg(windows)]
-    keyboard_hook_shortcut: Option<Shortcut>,
+    hotkey_shortcut: Option<Shortcut>,
     #[cfg(windows)]
-    keyboard_hook_enabled: bool,
+    hotkey_enabled: bool,
+    /// A readable sentence when Windows refused the shortcut registration;
+    /// the Settings row shows it beside the selected shortcut.
+    shortcut_error: Option<String>,
     settings: Settings,
     settings_snapshot: Option<SettingsSnapshot>,
     settings_notice: Option<String>,
@@ -317,6 +339,8 @@ pub struct Host {
     /// When the active overlay last heard a fresh core report (phase/status
     /// change, partial, level, outcome or heartbeat).
     overlay_report_at: Option<Instant>,
+    /// Monotonic origin for the indeterminate Transcribing animation.
+    animation_start: Instant,
     /// The watchdog has hidden the active overlay until the core reports
     /// again; the phase itself is unchanged.
     overlay_stale: bool,
@@ -389,11 +413,12 @@ impl Host {
             #[cfg(windows)]
             autostart_enabled: false,
             #[cfg(windows)]
-            keyboard_hook: None,
+            hotkey: None,
             #[cfg(windows)]
-            keyboard_hook_shortcut: None,
+            hotkey_shortcut: None,
             #[cfg(windows)]
-            keyboard_hook_enabled: false,
+            hotkey_enabled: false,
+            shortcut_error: None,
             settings: Settings::default(),
             settings_snapshot: None,
             settings_notice: None,
@@ -417,6 +442,7 @@ impl Host {
             overlay_start_pending: false,
             overlay_start_at: None,
             overlay_report_at: None,
+            animation_start: Instant::now(),
             overlay_stale: false,
             overlay_failed_mode: None,
             pending_delivery: false,
@@ -929,28 +955,44 @@ impl Host {
             }
         }
 
-        if matches!(self.overlay_mode, OverlayMode::Listening) {
-            let before = self.displayed_bands;
-            if self.settings.reduce_motion {
-                // Reduce motion: no animated voice display; the bars show the
-                // latest real frame as it arrives.
-                self.displayed_bands = self.target_bands;
-            } else {
-                for (index, displayed) in self.displayed_bands.iter_mut().enumerate() {
-                    let target = self.target_bands[index];
-                    let mut next = *displayed + (target - *displayed) * 0.35;
-                    if (target - next).abs() < 0.002 {
-                        next = target;
+        match self.overlay_mode {
+            OverlayMode::Listening => {
+                let before = self.displayed_bands;
+                if self.settings.reduce_motion {
+                    // Reduce motion: no animated voice display; the bars show
+                    // the latest real frame as it arrives.
+                    self.displayed_bands = self.target_bands;
+                } else {
+                    for (index, displayed) in self.displayed_bands.iter_mut().enumerate() {
+                        let target = self.target_bands[index];
+                        let mut next = *displayed + (target - *displayed) * 0.35;
+                        if (target - next).abs() < 0.002 {
+                            next = target;
+                        }
+                        *displayed = next.clamp(0.0, 1.0);
                     }
-                    *displayed = next.clamp(0.0, 1.0);
+                }
+                if before != self.displayed_bands {
+                    changed = true;
                 }
             }
-            if before != self.displayed_bands {
-                changed = true;
+            OverlayMode::Transcribing if !self.overlay_stale => {
+                let before = self.displayed_bands;
+                self.displayed_bands = if self.settings.reduce_motion {
+                    TRANSCRIBING_STATIC_BANDS
+                } else {
+                    transcribing_bands(now.saturating_duration_since(self.animation_start))
+                };
+                if before != self.displayed_bands {
+                    changed = true;
+                }
             }
-        } else if self.displayed_bands.iter().any(|band| *band != 0.0) {
-            self.displayed_bands = [0.0; BANDS];
-            changed = true;
+            _ => {
+                if self.displayed_bands.iter().any(|band| *band != 0.0) {
+                    self.displayed_bands = [0.0; BANDS];
+                    changed = true;
+                }
+            }
         }
 
         let wanted = self.overlay_should_show();
@@ -1490,9 +1532,9 @@ impl Host {
             tray.shutdown();
         }
         #[cfg(windows)]
-        if let Some(mut hook) = self.keyboard_hook.take() {
-            hook.stop();
-            self.keyboard_hook_shortcut = None;
+        if let Some(mut hotkey) = self.hotkey.take() {
+            hotkey.stop();
+            self.hotkey_shortcut = None;
         }
         self.core.shutdown();
         tracing::info!("shutdown complete; exiting");
@@ -1967,7 +2009,7 @@ impl Host {
         self.settings_snapshot = Some(snapshot);
         self.overlay_failed_mode = None;
         #[cfg(windows)]
-        self.sync_keyboard_hook();
+        self.sync_hotkey();
         #[cfg(target_os = "linux")]
         if first || previous.shortcut != self.settings.shortcut {
             self.sync_hyprland_snippet();
@@ -2015,43 +2057,44 @@ impl Host {
         cx.notify();
     }
 
-    /// The production Windows hook follows the idle `shortcut` setting: the
-    /// default keeps the existing Right Alt/AltGr path, any other shortcut
-    /// uses the generalized hold trigger. A no-op in headless probes because
-    /// `enable_system_keyboard_hook` was never called.
+    /// The production Windows `RegisterHotKey` registration follows the idle
+    /// `shortcut` setting. A no-op in headless probes because
+    /// `enable_system_hotkey` was never called.
     #[cfg(windows)]
-    fn sync_keyboard_hook(&mut self) {
-        if !self.keyboard_hook_enabled || self.quitting {
+    fn sync_hotkey(&mut self) {
+        if !self.hotkey_enabled || self.quitting {
             return;
         }
         let shortcut = shortcut::parse_or_default(&self.settings.shortcut);
-        if self.keyboard_hook.is_some() && self.keyboard_hook_shortcut == Some(shortcut) {
+        if self.hotkey_shortcut == Some(shortcut) {
             return;
         }
-        if let Some(mut hook) = self.keyboard_hook.take() {
-            hook.stop();
+        if let Some(mut hotkey) = self.hotkey.take() {
+            hotkey.stop();
         }
-        self.keyboard_hook_shortcut = None;
+        self.hotkey_shortcut = Some(shortcut);
+        self.shortcut_error = None;
         let events = self.events_tx.clone();
-        let config = RightAltHookConfig::default().with_shortcut(shortcut);
-        match RightAltHook::start(config, move |signal| {
+        let config = HotkeyConfig::default().with_shortcut(shortcut);
+        match GlobalHotkey::start(config, move |signal| {
             let event = match signal {
-                RightAltSignal::Start => HostEvent::Start,
-                RightAltSignal::Stop => HostEvent::Stop,
-                RightAltSignal::Toggle => HostEvent::Toggle,
+                HotkeySignal::Toggle => HostEvent::Toggle,
             };
             let _ = events.send(event);
         }) {
-            Ok(hook) => {
-                self.keyboard_hook = Some(hook);
-                self.keyboard_hook_shortcut = Some(shortcut);
+            Ok(hotkey) => {
+                self.hotkey = Some(hotkey);
                 tracing::info!(
                     shortcut = shortcut.as_str(),
-                    "global dictation input hook started"
+                    "global dictation hotkey registered"
                 );
             }
             Err(error) => {
-                tracing::warn!("global dictation input hook unavailable: {error}");
+                self.shortcut_error = Some(error.to_string());
+                tracing::warn!(
+                    shortcut = shortcut.as_str(),
+                    "global dictation hotkey unavailable: {error}"
+                );
             }
         }
     }
@@ -2105,11 +2148,19 @@ impl Host {
         self.autostart_enabled = enabled;
     }
 
-    /// Opt this host into the production Windows input hook. Headless probes
-    /// never call it, so they cannot install a real global keyboard hook.
+    /// Opt this host into the production Windows `RegisterHotKey`
+    /// registration. Headless probes never call it, so they cannot register a
+    /// real global hot key.
     #[cfg(windows)]
-    pub fn enable_system_keyboard_hook(&mut self, enabled: bool) {
-        self.keyboard_hook_enabled = enabled;
+    pub fn enable_system_hotkey(&mut self, enabled: bool) {
+        self.hotkey_enabled = enabled;
+    }
+
+    /// A readable sentence when Windows refused the selected shortcut. `None`
+    /// until the production hook tries to register; always `None` on Linux
+    /// (there the snippet note explains the Hyprland reload instead).
+    pub fn shortcut_error(&self) -> Option<&str> {
+        self.shortcut_error.as_deref()
     }
 
     fn current_history_signature(&self) -> Option<(usize, Option<String>)> {

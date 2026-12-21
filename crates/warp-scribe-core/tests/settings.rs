@@ -9,8 +9,8 @@ use std::path::Path;
 use warp_scribe_core::key::{self, ApiKey, KeySource, load as load_key};
 use warp_scribe_core::paths::{Env, Paths};
 use warp_scribe_core::settings::{
-    self, BatchNumbersFormat, Changes, DictationMode, InjectMode, Settings, SettingsError,
-    WindowBox,
+    self, BatchNumbersFormat, Changes, DEFAULT_SHORTCUT, DictationMode, InjectMode, Settings,
+    SettingsError, WindowBox,
 };
 
 fn temp_home() -> (tempfile::TempDir, Paths) {
@@ -80,7 +80,7 @@ fn defaults_match_the_old_configuration() {
     assert!(settings.start_at_login);
     assert!(settings.close_to_tray);
     assert!(!settings.reduce_motion);
-    assert_eq!(settings.shortcut, "right-alt");
+    assert_eq!(settings.shortcut, DEFAULT_SHORTCUT);
     assert_eq!(settings.window_box, None);
     assert_eq!(settings.dictation_mode, DictationMode::Live);
     assert!(settings.batch_no_verbatim);
@@ -100,7 +100,7 @@ fn the_saved_document_is_flat_snake_case_version_1_without_removed_keys() {
     assert_eq!(value["start_at_login"], true);
     assert_eq!(value["close_to_tray"], true);
     assert_eq!(value["reduce_motion"], false);
-    assert_eq!(value["shortcut"], "right-alt");
+    assert_eq!(value["shortcut"], DEFAULT_SHORTCUT);
     assert!(value.get("window_box").is_some());
     assert_eq!(value["window_box"], serde_json::Value::Null);
     for absent in ["osd", "keep_audio", "key_file", "inject_mode"] {
@@ -127,11 +127,11 @@ fn a_typo_in_commit_falls_back_to_vad() {
 }
 
 #[test]
-fn an_invalid_shortcut_falls_back_to_right_alt_with_a_warning() {
+fn an_invalid_shortcut_falls_back_to_the_default_with_a_warning() {
     let (_dir, paths) = temp_home();
     write_settings(&paths, r#"{"schema_version":1,"shortcut":"ctrl+shift"}"#);
     let (settings, warnings) = Settings::load(&paths.settings_file).unwrap();
-    assert_eq!(settings.shortcut, "right-alt");
+    assert_eq!(settings.shortcut, DEFAULT_SHORTCUT);
     assert!(
         warnings.iter().any(|warning| warning.contains("no key")),
         "{warnings:?}"
@@ -502,7 +502,6 @@ fn validation_accepts_the_documented_values() {
         ("start_at_login", "false"),
         ("close_to_tray", "false"),
         ("reduce_motion", "true"),
-        ("shortcut", "right-alt"),
         ("shortcut", "Ctrl+Shift+Space"),
         ("shortcut", "f9"),
         ("commit_timeout_ms", "100"),
@@ -518,6 +517,17 @@ fn validation_accepts_the_documented_values() {
         let (_dir, paths) = temp_home();
         let result = settings::apply_changes(&paths.settings_file, &changes(&[(key, raw)]));
         assert!(result.is_ok(), "{key}={raw}: {:?}", result.err());
+    }
+    #[cfg(not(windows))]
+    {
+        let (_dir, paths) = temp_home();
+        let result =
+            settings::apply_changes(&paths.settings_file, &changes(&[("shortcut", "right-alt")]));
+        assert!(
+            result.is_ok(),
+            "right-alt stays valid on Linux: {:?}",
+            result.err()
+        );
     }
 }
 

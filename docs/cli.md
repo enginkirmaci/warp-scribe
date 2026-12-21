@@ -447,7 +447,10 @@ dictation-mode/batch keys and `shortcut`.
   are comma-separated lists; `engine` is `elevenlabs` or `whisper`;
   `dictation_mode` is `live` or `batch`; `batch_numbers_format` is `digits` or
   `words`; `fallback_to_local`, `batch_no_verbatim` and
-  `batch_tag_audio_events` are `true` or `false`. Validation, atomic write and
+  `batch_tag_audio_events` are `true` or `false`; `shortcut` is lowercase
+  modifiers plus one key (`ctrl+shift+space`, `f9`), with Linux default
+  `right-alt` and Windows default `ctrl+shift+space` (Windows refuses
+  `right-alt` and `super` combinations). Validation, atomic write and
   live apply happen in the core; a rejected value leaves the running config
   and file untouched (exit 1
   with the core's sentence on stderr). `osd`, `keep_audio` and `key_file` are

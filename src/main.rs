@@ -156,7 +156,7 @@ fn main() {
                 #[cfg(windows)]
                 host.enable_system_autostart(true);
                 #[cfg(windows)]
-                host.enable_system_keyboard_hook(true);
+                host.enable_system_hotkey(true);
                 // The panel operations (key verification, doctor, addon setup)
                 // are production-only; headless probes inject their own fakes.
                 host.set_panel_services(std::sync::Arc::new(

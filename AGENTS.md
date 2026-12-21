@@ -72,7 +72,8 @@ the provenance rules that are easy to break.
   never in settings. `keep_audio`, `key_file` and `osd` do not exist here
   (`osd` → `show_popup`). The dictation-engine keys are `engine`
   (`elevenlabs` default, or `whisper`) and `fallback_to_local` (default
-  `false`); `shortcut` defaults to `right-alt`. `dictation_mode` defaults to
+  `false`); `shortcut` defaults to `right-alt` on Linux and
+  `ctrl+shift+space` on Windows. `dictation_mode` defaults to
   `live` (`live` or `batch`); the Scribe batch keys are `batch_no_verbatim`
   (default `true`), `batch_numbers_format` (default `digits`, or `words`) and
   `batch_tag_audio_events` (default `false`). `language` is the ElevenLabs
@@ -242,7 +243,7 @@ the provenance rules that are easy to break.
   should not see synthetic input. It stays clipboard-only in batch mode (only
   `auto`/`live`/`deferred` map to the deferred end-of-take path there), and
   history re-paste/`retry-last` copy instead of inserting. The keyboard
-  shortcut trigger hook still runs.
+  shortcut hot key still runs.
 - **Interactive overlay mode (`inject = "overlay"`).** It has the same
   copy-only core route as `clipboard` (auto-copy once at stop, no addon/focus
   token/`SendInput`, copy-only history re-paste/`retry-last`, preserved in
@@ -293,21 +294,21 @@ the provenance rules that are easy to break.
   (`right-alt`, a bare f1–f24/navigation key, or modifiers
   `ctrl`/`alt`/`shift`/`super` plus one key) is edited in Settings → General →
   "Dictation shortcut" with a press-and-record control (Esc cancels) and
-  "Reset to Right Alt"; a bare printable key, unknown key or modifier-only
-  shortcut other than Right Alt is refused, and the core validates the same
-  document before writing. The default `right-alt` keeps every platform's
-  existing behavior: Windows non-consuming hold/tap with the 350 ms threshold
-  and AltGr/chord safety; Linux's layout-aware snippet. Every other shortcut is
-  hold-only and consumes its trigger key; modifiers still reach the
-  foreground, injected events are ignored, a trigger already down at hook
-  startup is disarmed until release, and a second press while finalising is
-  still refused by the core. On Windows the host owns the low-level hook,
-  starts it only for the shipped GUI, and restarts it when the idle setting
-  changes; headless probes never install a real hook. On Linux changing the
-  setting regenerates the app's own snippet with the selected Hyprland key
-  string; the owner reloads Hyprland, and a combination already grabbed by
-  Hyprland cannot be captured in the app. No shortcut tension with
-  AltGr/Right Alt may regress the default path.
+  "Reset to …"; a bare printable key, unknown key or modifier-only shortcut
+  other than Right Alt is refused, and the core validates the same document
+  before writing. **Windows uses only `RegisterHotKey`** on a dedicated thread
+  (`MOD_NOREPEAT`; one press toggles dictation on/off; no low-level keyboard
+  hook, no hold-to-talk, no AltGr or key consumption by the app). Windows
+  cannot register a stand-alone Right Alt or Windows-key combinations, so its
+  default is `ctrl+shift+space`, `right-alt` is refused there, and a
+  registration failure is shown in the Settings row; the host owns the
+  registration, starts it only for the shipped GUI, and restarts it when the
+  idle setting changes (headless probes never register a real hot key). Linux
+  keeps `right-alt` as its default and its layout-aware, non-consuming
+  snippet; other Linux values are consuming hold binds and changing the
+  setting regenerates the app's snippet with the selected Hyprland key string
+  (the owner reloads Hyprland). A combination already grabbed by Hyprland
+  cannot be captured in the app.
 - Overlay details: layer-shell `KeyboardInteractivity::None`, `focus: false`,
   transparent, bottom-centre, input region cleared, no `cx.activate`; a missing
   layer-shell capability means no overlay (never a focusable fallback), and
@@ -348,6 +349,13 @@ the provenance rules that are easy to break.
   outcome or session heartbeat) while keeping the phase; a fresh report
   restores it. Recording sessions heartbeat every two seconds, so a quiet take
   stays visible; keep that heartbeat wired to `CoreUpdate::Heartbeat`.
+  While `Transcribing…` (Finalising), the listening meter is not drawn: a
+  separate indeterminate animation shows five pulsing dots in the fixed
+  `palette::PURPLE_BRIGHT`, with the heading and glyph in the same colour;
+  batch mode's compact meter and glyph use the same purple wave. The host
+  drives the animation from a monotonic clock (not audio levels); with
+  `reduce_motion` it freezes on a static non-zero frame. Do not reuse the
+  listening accent for the transcribing animation.
 - Titlebar controls: on Hyprland the kit hides minimize, and Warp Scribe also
   hides zoom/maximize on Hyprland/Wayland (skipping the kit's
   `zoom_control_in_render`, whose floating probe spawns `hyprctl`); only Close is

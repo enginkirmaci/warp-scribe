@@ -237,6 +237,9 @@ renamed `show_popup`; `keep_audio` and `key_file` are not settings. Only
 and transcribes it once after stop. `batch_numbers_format` is `digits`
 (default) or `words`; `batch_no_verbatim` defaults to true and
 `batch_tag_audio_events` to false.
+`shortcut` is a function/navigation key or modifiers plus one key
+(`ctrl+shift+space`, `f9`); Windows uses RegisterHotKey and refuses `right-alt`
+and Windows-key combinations.
 The API key value is never printed: only whether a key is present.";
 
 const RETRY_LAST_USAGE: &str = "\

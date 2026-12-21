@@ -582,17 +582,20 @@ seed can still be copied into place manually with the installed CLI path.
 Owner-assisted live Right Alt validation remains recorded per T05.
 
 The shortcut is selectable on both platforms through the `shortcut` setting
-(default `right-alt`): Settings → General → **Dictation shortcut** records a
-combination and offers **Reset to Right Alt**. `right-alt` retains the
-layout-aware, non-consuming Linux snippet above and the Windows Right Alt
-hook's hold/tap and AltGr safety. Any other value is hold-to-talk and consumes
-its trigger key: on Windows the built-in low-level hook follows the idle
-setting (a function/navigation key, or modifiers plus one key); on Linux the
-generated snippet writes the selected Hyprland key string as a consuming hold
-bind, and you reload Hyprland after changing it. Bare letters/digits and other
-modifier-only shortcuts are refused; a combination already grabbed by the
-desktop cannot be captured in the app. The one normalized setting is shared by
-both platforms, and the CLI accepts the same strings, e.g.
+(Linux default `right-alt`, Windows default `ctrl+shift+space`): Settings →
+General → **Dictation shortcut** records a combination and offers **Reset to**
+the platform default. On **Windows** the app uses only the standard
+`RegisterHotKey` mechanism: one press starts dictation and the next press
+stops it; there is no low-level keyboard hook, no hold-to-talk and no AltGr
+handling. Right Alt alone and Windows-key combinations cannot be registered,
+so they are refused there, and a combination already reserved by Windows or
+another app shows an error in the Settings row. On **Linux** `right-alt`
+retains the layout-aware, non-consuming snippet above; any other value is a
+consuming hold bind, the generated snippet writes the selected Hyprland key
+string, and you reload Hyprland after changing it. Bare letters/digits and
+some modifier-only shortcuts are refused; a combination already grabbed by
+Hyprland cannot be captured in the app. The one normalized setting is shared
+by both platforms, and the CLI accepts the same strings, e.g.
 `warp-scribe-cli settings set shortcut ctrl+shift+space`.
 
 ## Dictation, focus safety and recovery

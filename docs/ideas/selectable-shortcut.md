@@ -1,5 +1,7 @@
 # Seçilebilir Dikte Kısayolu (Windows + Linux)
 
+> **Uygulama notu (2026-12-21):** Windows tarafı yalnızca `RegisterHotKey` kullanacak şekilde değiştirildi. Bu nedenle Windows'ta hold-to-talk, Right Alt ve AltGr yolu yoktur; bas-aç (toggle) davranışı geçerlidir, Windows varsayılanı `ctrl+shift+space` olur ve `right-alt`/Win kombinasyonları reddedilir. Linux'taki Right Alt ve hold davranışı bu dokümandaki gibidir. Aşağıdaki Windows hold/AltGr anlatımı tarihsel tasarım kaydıdır.
+
 ## Problem Statement
 
 Windows'ta dikte tetikleyicisi fiziksel Right Alt'a sabit; kullanıcı başka bir tuş ya da modifier kombinasyonu (ör. `F9`, `Ctrl+Shift+Space`) seçemiyor. Linux'ta ise kısayol uygulama içinde değil, üretilen Hyprland snippet'inde sabit. **How might we** kullanıcının seçtiği tek tuş veya modifier kombinasyonunu, iki platformda da hold-to-talk olarak, tetikleyiciyi tüketerek ve Right Alt/AltGr güvenliğini bozmadan çalıştırabiliriz?

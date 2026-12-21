@@ -1122,11 +1122,11 @@ const WINDOWS_PLATFORM_NOTE: &str = "On Windows, Warp Scribe uses native audio c
 #[cfg(windows)]
 const WINDOWS_KEY_HELP: &str = "A new key is verified in memory with the realtime handshake (no audio upload) before it is stored in Warp Scribe's private key file, protected for your Windows user account with DPAPI. It is never displayed after entry. If ELEVENLABS_API_KEY is set, it wins and is not copied.";
 #[cfg(windows)]
-const WINDOWS_CAPTURE_HELP: &str = "Warp Scribe records through native Windows audio capture when you hold your dictation shortcut (default Right Alt). Connect or enable a microphone, choose the input in Windows Sound settings, and allow microphone access for desktop apps before dictating. The readiness check below only asks Windows whether a default capture input exists; it does not open the microphone, record sound, or test your speech.";
+const WINDOWS_CAPTURE_HELP: &str = "Warp Scribe records through native Windows audio capture when you press your dictation shortcut (default Ctrl+Shift+Space). Connect or enable a microphone, choose the input in Windows Sound settings, and allow microphone access for desktop apps before dictating. The readiness check below only asks Windows whether a default capture input exists; it does not open the microphone, record sound, or test your speech.";
 #[cfg(windows)]
-const WINDOWS_RIGHT_ALT_HELP: &str = "By default, press and hold the physical Right Alt key by itself in a normal desktop text field to start dictating; release it to stop. You can choose another hold-to-talk shortcut in Settings → General → Dictation shortcut: a function/navigation key or modifiers plus one key. Non-Right-Alt shortcuts consume their trigger key; Right Alt keeps its quick-tap toggle and never consumes AltGr. No separate shortcut file needs to be generated or loaded.";
+const WINDOWS_RIGHT_ALT_HELP: &str = "By default, press Ctrl+Shift+Space in a normal desktop text field to start dictating; press it again to stop. You can choose another shortcut in Settings → General → Dictation shortcut: a function/navigation key or modifiers plus one key. Windows uses the standard RegisterHotKey mechanism, which reports presses only, so hold-to-talk, Right Alt and AltGr are not part of the Windows trigger. A combination already reserved by Windows or another application is reported in Settings. No separate shortcut file needs to be generated or loaded.";
 #[cfg(windows)]
-const WINDOWS_ALTGR_HELP: &str = "While Right Alt is the selected shortcut, AltGr and keyboard-layout chords keep typing their characters and do not start a take; the key is never swallowed. An unusually slow chord pressed after Right Alt has already triggered a hold can still start and immediately cancel a take. Other selected shortcuts consume only their trigger key; modifiers still reach the foreground.";
+const WINDOWS_ALTGR_HELP: &str = "AltGr is not used for the Windows trigger: the selected hotkey is a normal Windows hotkey and Windows-key combinations are reserved. Other keys and modifiers still type normally in the focused app.";
 #[cfg(windows)]
 const WINDOWS_INSERTION_HELP: &str = "Final committed segments are typed into the focused app as Unicode text with SendInput, independent of keyboard layout, so Turkish characters and emoji are supported. Insertion happens only while the original external target window still has focus.";
 #[cfg(windows)]
@@ -2475,7 +2475,7 @@ impl MainWindow {
         capture_card = capture_card.child(div().flex().flex_row().child(platform_refresh));
         content = content.child(capture_card);
 
-        // 4. Built-in dictation trigger (default Right Alt), guarded Unicode insertion and focus /
+        // 4. Built-in dictation trigger (default Ctrl+Shift+Space), guarded Unicode insertion and focus /
         // clipboard limits.
         let right_alt_card = card(
             "onboarding-right-alt",
@@ -2486,7 +2486,7 @@ impl MainWindow {
                 .text_size(px(theme::font_meta()))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme::text())
-                .child("Hold the selected shortcut to dictate (default: physical Right Alt)"),
+                .child("Press the selected shortcut to dictate (default: Ctrl+Shift+Space)"),
         )
         .child(message_line(
             "onboarding-right-alt-guidance".into(),
@@ -2498,7 +2498,7 @@ impl MainWindow {
                 .text_size(px(theme::font_meta()))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme::text())
-                .child("AltGr and layout chords"),
+                .child("Windows hotkey behavior"),
         )
         .child(message_line(
             "onboarding-altgr-guidance".into(),
@@ -2921,9 +2921,10 @@ mod tests {
         assert!(WINDOWS_KEY_HELP.contains("no audio upload"));
         assert!(WINDOWS_CAPTURE_HELP.contains("native Windows audio capture"));
         assert!(WINDOWS_CAPTURE_HELP.contains("does not open the microphone"));
-        assert!(WINDOWS_RIGHT_ALT_HELP.contains("physical Right Alt"));
-        assert!(WINDOWS_ALTGR_HELP.contains("AltGr"));
-        assert!(WINDOWS_ALTGR_HELP.contains("never swallowed"));
+        assert!(WINDOWS_RIGHT_ALT_HELP.contains("RegisterHotKey"));
+        assert!(WINDOWS_RIGHT_ALT_HELP.contains("press it again to stop"));
+        assert!(WINDOWS_ALTGR_HELP.contains("AltGr is not used"));
+        assert!(WINDOWS_ALTGR_HELP.contains("Windows-key combinations are reserved"));
         assert!(WINDOWS_INSERTION_HELP.contains("Unicode"));
         assert!(WINDOWS_INSERTION_HELP.contains("SendInput"));
         assert!(WINDOWS_INSERTION_HELP.contains("original external target"));

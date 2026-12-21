@@ -20,6 +20,13 @@ sources and evidence were synced back to the owner checkout before commit.
 > tag `kits-v0.2.203`; the Windows overlay opens hidden (`show: false`) and is
 > shown only after the native styling/placement adapter runs.
 
+> **Trigger supersession (2026-12-21):** the Windows dictation trigger is now
+> a `RegisterHotKey` toggle (Windows default Ctrl+Shift+Space) owned by the
+> host; `right-alt` and Windows-key combinations are refused on Windows. The
+> low-level `WH_KEYBOARD_LL` Right Alt hook, hold/tap/AltGr matrix and
+> "hook" references below are historical and no longer describe the current
+> trigger. Linux keeps its layout-aware Right Alt snippet.
+
 ## T41.1 â€” Target, environment and toolchain
 
 Observed on the build machine:

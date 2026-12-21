@@ -65,6 +65,9 @@ reported. Writes are private and atomic.
 }
 ```
 
+The example shows the Linux default for `shortcut`; on Windows the default is
+`ctrl+shift+space` (see the `shortcut` row below).
+
 ## Keys
 
 | Key | Default | Accepted values | Effect |
@@ -103,7 +106,7 @@ reported. Writes are private and atomic.
 | `start_at_login` | `true` | boolean | Write/remove the FreeDesktop autostart entry at `$XDG_CONFIG_HOME/autostart/warp-scribe.desktop`, which starts the GUI with `--background`. Takes effect live when changed through the app. |
 | `close_to_tray` | `true` | boolean | Closing the main window leaves the tray and core running. `false` makes closing it take the explicit quit path. |
 | `reduce_motion` | `false` | boolean | Shared family motion switch: the overlay skips animation and snaps to the current state. |
-| `shortcut` | `"right-alt"` | `right-alt`, a bare `f1`–`f24`/navigation key, or `ctrl`/`alt`/`shift`/`super` plus one key (`ctrl+shift+space`, `f9`, `alt+space`) | Selectable global dictation shortcut. `right-alt` keeps the existing platform-specific hold/tap/AltGr-safe behavior; every other value is hold-to-talk and consumes its trigger key on Windows/Linux. Single printable keys (letters, digits, space, tab, enter, escape, backspace) and modifier-only shortcuts other than `right-alt` are refused. The stored value is normalized lowercase in `ctrl`, `alt`, `shift`, `super` order. On Windows the hook restarts when the idle value changes; on Linux the app's generated Hyprland snippet is regenerated and the owner reloads Hyprland. Settings → General → Dictation shortcut records a combination and resets to `right-alt`. |
+| `shortcut` | Linux `"right-alt"`; Windows `"ctrl+shift+space"` | Linux: `right-alt`, a bare `f1`–`f24`/navigation key, or `ctrl`/`alt`/`shift`/`super` plus one key (`ctrl+shift+space`, `f9`, `alt+space`). Windows: the same except `right-alt` and `super`/Win combinations are refused | Selectable global dictation shortcut. On Windows the app uses only `RegisterHotKey` on a dedicated thread (`MOD_NOREPEAT`): one press starts dictation and the next press stops it; there is no low-level keyboard hook, no hold-to-talk and no AltGr handling. A registration failure (for example a combination already reserved by Windows or another app) is shown in the Settings row. On Linux `right-alt` keeps the layout-aware, non-consuming snippet and any other value is a consuming hold bind; changing it regenerates the app's Hyprland snippet and the owner reloads Hyprland. Single printable keys (letters, digits, space, tab, enter, escape, backspace) and modifier-only shortcuts other than `right-alt` are refused. The stored value is normalized lowercase in `ctrl`, `alt`, `shift`, `super` order. Settings → General → Dictation shortcut records a combination and resets to the platform default. |
 | `window_box` | `null` | `{ "x": int, "y": int, "w": int, "h": int }` or `null` | Remembered main-window box. A box below the suite's 640×480 floor is dropped; origins are clamped to ±65536 and sides to 16384. Internal window state, not part of the editable settings list. |
 
 The editable fields (also accepted by the settings API and

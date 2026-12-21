@@ -25,9 +25,11 @@
 //!
 //! T24 carries the old HUD state language and timing feel without the old
 //! QML: preparing, listening (throttled partial tail + thirteen real audio
-//! bands), transcribing, done/copied (800 ms), no speech (1,200 ms) and error
-//! (1,600 ms). The host owns the phase/outcome machine and the old 80 ms level
-//! and 250 ms partial cadences; this view draws what the host reports. In
+//! bands), transcribing (five pulsing purple dots and a purple heading/glyph,
+//! deliberately separate from the listening meter), done/copied (800 ms), no
+//! speech (1,200 ms) and error (1,600 ms). The host owns the phase/outcome
+//! machine and the old 80 ms level and 250 ms partial cadences; this view
+//! draws what the host reports. In
 //! batch mode there is no live partial, so the card collapses to a compact
 //! bottom-anchored pill containing only the microphone glyph and the 13-band
 //! meter: no heading, status or error text is drawn. Normal overlay modes
@@ -95,8 +97,19 @@ pub const BAND_WIDTH: f32 = 4.;
 pub const BAND_MIN_HEIGHT: f32 = 3.;
 pub const BAND_MAX_HEIGHT: f32 = 15.;
 pub const BAND_METER_HEIGHT: f32 = 18.;
+/// The indeterminate Transcribing animation: five pulsing dots in a colour
+/// distinct from the listening meter.
+pub const TRANSCRIBING_DOT_COUNT: usize = 5;
+pub const TRANSCRIBING_DOT_SIZE: f32 = 7.;
 /// Gap between the overlay and the bottom screen edge.
 pub const OVERLAY_BOTTOM_MARGIN: f32 = 40.;
+
+/// The Transcribing animation colour. It is intentionally a fixed semantic
+/// purple rather than the palette's listening accent, so the two active
+/// states never look alike.
+pub fn transcribing_accent() -> gpui::Rgba {
+    palette::PURPLE_BRIGHT
+}
 
 /// The old HUD timing feel: Done/Copied 800 ms, No speech 1,200 ms, Error
 /// 1,600 ms. These are the accepted old values (T24), not new timings.
@@ -666,11 +679,11 @@ impl OverlayView {
 
 impl Render for OverlayView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (mode, partial, bands, batch, overlay_enabled, collapsed, result_text) = {
+        let (mode, partial, band_levels, batch, overlay_enabled, collapsed, result_text) = {
             let host = self.host.read(cx);
             let mode = host.overlay_mode().clone();
             let partial = host.partial().map(str::to_string);
-            let bands = host.displayed_bands();
+            let band_levels = host.displayed_bands();
             let batch = host.settings().dictation_mode == DictationMode::Batch;
             let overlay_enabled = host.settings().inject == InjectMode::Overlay;
             let collapsed = host.overlay_collapsed();
@@ -678,7 +691,7 @@ impl Render for OverlayView {
             (
                 mode,
                 partial,
-                bands,
+                band_levels,
                 batch,
                 overlay_enabled,
                 collapsed,
@@ -713,11 +726,11 @@ impl Render for OverlayView {
         let heading = mode.heading();
         let detail = mode.detail(partial.as_deref());
         let listening = matches!(mode, OverlayMode::Listening);
+        let transcribing = matches!(mode, OverlayMode::Transcribing);
         let error = matches!(mode, OverlayMode::Error { .. });
         let glyph_color = match &mode {
-            OverlayMode::Listening | OverlayMode::Preparing | OverlayMode::Transcribing => {
-                theme::accent_ink()
-            }
+            OverlayMode::Listening | OverlayMode::Preparing => theme::accent_ink(),
+            OverlayMode::Transcribing => transcribing_accent(),
             OverlayMode::OverlayResult => theme::accent_ink(),
             OverlayMode::Error { .. } => palette::DANGER,
             _ => theme::text_muted(),
@@ -774,10 +787,19 @@ impl Render for OverlayView {
             .min_w_0()
             .text_size(px(theme::font_meta()))
             .font_weight(FontWeight::MEDIUM)
-            .text_color(theme::accent_ink())
+            .text_color(if transcribing {
+                transcribing_accent()
+            } else {
+                theme::accent_ink()
+            })
             .flex_1()
             .child(heading);
 
+        let meter_color = if transcribing {
+            transcribing_accent()
+        } else {
+            theme::accent()
+        };
         let bands = move || {
             div()
                 .debug_selector(|| "scribe-overlay-bands".into())
@@ -787,17 +809,34 @@ impl Render for OverlayView {
                 .gap_0p5()
                 .h(px(BAND_METER_HEIGHT))
                 .children((0..BANDS).map(move |index| {
-                    let band = bands[index].clamp(0.0, 1.0);
+                    let band = band_levels[index].clamp(0.0, 1.0);
                     div()
                         .debug_selector(move || format!("scribe-overlay-band-{index}"))
                         .w(px(BAND_WIDTH))
                         .h(px(BAND_MIN_HEIGHT + BAND_MAX_HEIGHT * band))
                         .rounded_full()
                         .bg(if band > 0.03 {
-                            theme::accent()
+                            meter_color
                         } else {
                             theme::line_strong()
                         })
+                }))
+        };
+        let dots = move || {
+            div()
+                .debug_selector(|| "scribe-overlay-transcribing".into())
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap_1()
+                .h(px(BAND_METER_HEIGHT))
+                .children((0..TRANSCRIBING_DOT_COUNT).map(move |index| {
+                    let level = band_levels[index * 2].clamp(0.0, 1.0);
+                    div()
+                        .debug_selector(move || format!("scribe-overlay-transcribing-dot-{index}"))
+                        .size(px(TRANSCRIBING_DOT_SIZE))
+                        .rounded_full()
+                        .bg(transcribing_accent().opacity(0.2 + 0.8 * level))
                 }))
         };
 
@@ -843,7 +882,8 @@ impl Render for OverlayView {
                                 .items_center()
                                 .gap_2()
                                 .child(heading)
-                                .when(listening, |row| row.child(bands())),
+                                .when(listening, |row| row.child(bands()))
+                                .when(transcribing, |row| row.child(dots())),
                         )
                         .child(
                             div()
@@ -868,6 +908,16 @@ impl Render for OverlayView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transcribing_uses_a_colour_distinct_from_the_listening_meter() {
+        assert_eq!(transcribing_accent(), palette::PURPLE_BRIGHT);
+        assert_ne!(
+            transcribing_accent(),
+            theme::accent(),
+            "the listening accent and transcribing animation must not look alike"
+        );
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

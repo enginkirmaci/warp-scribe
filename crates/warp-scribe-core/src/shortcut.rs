@@ -1,12 +1,15 @@
 //! The one selectable dictation shortcut, shared by Windows and Linux.
 //!
 //! A shortcut is stored as a normalized lowercase string: `right-alt` (the
-//! default and the only modifier-only shortcut), a bare function/navigation
-//! key such as `f9`, or modifiers followed by one key in the fixed order
-//! `ctrl`, `alt`, `shift`, `super` (`ctrl+shift+space`). The default
-//! `right-alt` keeps the existing platform-specific Right Alt/AltGr safety
-//! paths; every other shortcut is hold-to-talk, consumes its trigger key and
-//! deliberately does not offer a tap-toggle.
+//! Linux default and the only modifier-only shortcut), a bare
+//! function/navigation key such as `f9`, or modifiers followed by one key in
+//! the fixed order `ctrl`, `alt`, `shift`, `super` (`ctrl+shift+space`).
+//!
+//! Linux keeps its layout-aware, non-consuming Right Alt snippet for the
+//! default `right-alt` and uses a consuming hold bind for every other value.
+//! Windows registers the shortcut with `RegisterHotKey` (no low-level hook,
+//! no AltGr handling), so `right-alt` is unavailable there and the Windows
+//! default is `ctrl+shift+space`; a press toggles dictation on and off.
 //!
 //! This module is platform-independent on purpose: the Settings UI, the
 //! Windows low-level hook and the generated Hyprland snippet all use the same
@@ -14,8 +17,12 @@
 
 use std::fmt;
 
-/// The stored default. Keep in sync with [`Shortcut::right_alt`].
+/// The stored default. Linux keeps Right Alt; Windows must use a shortcut
+/// `RegisterHotKey` can represent, so it defaults to Ctrl+Shift+Space.
+#[cfg(not(windows))]
 pub const DEFAULT_SHORTCUT: &str = "right-alt";
+#[cfg(windows)]
+pub const DEFAULT_SHORTCUT: &str = "ctrl+shift+space";
 
 /// One key that can be the non-modifier part of a shortcut.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -225,7 +232,20 @@ pub struct Shortcut {
 
 impl Default for Shortcut {
     fn default() -> Self {
-        Self::right_alt()
+        #[cfg(windows)]
+        {
+            Self {
+                ctrl: true,
+                alt: false,
+                shift: true,
+                super_key: false,
+                key: ShortcutKey::Space,
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            Self::right_alt()
+        }
     }
 }
 
@@ -318,10 +338,9 @@ impl Shortcut {
     pub fn parse(raw: &str) -> Result<Self, String> {
         let raw = raw.trim();
         if raw.is_empty() {
-            return Err(
-                "shortcut must not be empty; use `right-alt` or a combination such as `ctrl+shift+space`"
-                    .to_string(),
-            );
+            return Err(format!(
+                "shortcut must not be empty; use `{DEFAULT_SHORTCUT}` or a combination such as `ctrl+shift+space`"
+            ));
         }
         let tokens: Vec<String> = raw
             .split('+')
@@ -391,9 +410,31 @@ impl Shortcut {
         }
         if !self.has_modifier() && !self.key.allows_without_modifier() {
             return Err(format!(
-                "`{}` needs a modifier (ctrl, alt, shift or super); a single shortcut may only be `right-alt`, a function key (f1-f24) or a navigation key",
-                self.key.token()
+                "`{}` needs a modifier (ctrl, alt, shift or super); a single shortcut may only be `{DEFAULT_SHORTCUT}`, a function key (f1-f24) or a navigation key",
+                self.key.token(),
             ));
+        }
+        Ok(())
+    }
+
+    /// Platform-specific restrictions. Linux can bind `right-alt` directly;
+    /// Windows uses `RegisterHotKey`, which cannot register a standalone
+    /// modifier key or reserve a Windows-key combination.
+    pub fn validate_for_platform(&self) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            if self.is_right_alt() {
+                return Err(
+                    "Right Alt alone cannot be registered as a Windows hotkey; choose a combination such as `ctrl+shift+space` or a function key such as `f9`"
+                        .to_string(),
+                );
+            }
+            if self.super_key {
+                return Err(
+                    "Windows-key combinations are reserved by Windows and cannot be registered with RegisterHotKey; use Ctrl, Alt or Shift with another key"
+                        .to_string(),
+                );
+            }
         }
         Ok(())
     }
@@ -415,7 +456,7 @@ impl Shortcut {
             "control" | "ctrl" | "shift" | "alt" | "super" | "win" | "meta" | "command" | "cmd"
         ) {
             return Err(
-                "modifier-only shortcuts are not supported; hold a modifier and press a key, or use Reset to Right Alt"
+                "modifier-only shortcuts are not supported; hold a modifier and press a key, or use Reset to restore the default"
                     .to_string(),
             );
         }
@@ -431,6 +472,7 @@ impl Shortcut {
             key,
         };
         shortcut.validate()?;
+        shortcut.validate_for_platform()?;
         Ok(shortcut)
     }
 
@@ -441,11 +483,13 @@ impl Shortcut {
         if self.is_right_alt() {
             None
         } else if self.ctrl && self.alt && self.key == ShortcutKey::Delete {
-            Some("Ctrl+Alt+Delete is reserved by Windows and cannot be captured by the hook.")
+            Some("Ctrl+Alt+Delete is reserved by Windows and cannot be registered.")
         } else if self.super_key {
             Some("Super/Win combinations may already be reserved by the desktop or the system.")
         } else if self.alt {
-            Some("Alt combinations may also match AltGr/layout characters on some keyboards.")
+            Some(
+                "Alt combinations may also match AltGr/layout characters or desktop menu shortcuts.",
+            )
         } else {
             None
         }
@@ -497,20 +541,25 @@ fn parse_key(token: &str) -> Option<ShortcutKey> {
 
 fn unsupported_key(raw: &str) -> String {
     format!(
-        "shortcut `{raw}` uses an unsupported key; use `right-alt`, f1-f24, a letter, a digit, space, tab, enter, escape, backspace or a navigation key"
+        "shortcut `{raw}` uses an unsupported key; use `{DEFAULT_SHORTCUT}`, f1-f24, a letter, a digit, space, tab, enter, escape, backspace or a navigation key"
     )
 }
 
 /// Validate and canonicalize a shortcut string for settings.
 pub fn validate_shortcut(raw: &str) -> Result<String, String> {
-    Shortcut::parse(raw).map(|shortcut| shortcut.as_str())
+    let shortcut = Shortcut::parse(raw)?;
+    shortcut.validate_for_platform()?;
+    Ok(shortcut.as_str())
 }
 
 /// Parse a stored/supplied shortcut, falling back to the default only after
 /// the settings loader has already warned about an invalid value. Callers
 /// that need the user-facing error use [`Shortcut::parse`] directly.
 pub fn parse_or_default(raw: &str) -> Shortcut {
-    Shortcut::parse(raw).unwrap_or_default()
+    Shortcut::parse(raw)
+        .ok()
+        .filter(|shortcut| shortcut.validate_for_platform().is_ok())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -518,13 +567,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_and_right_alt_are_the_same_special_shortcut() {
-        let shortcut = Shortcut::default();
-        assert!(shortcut.is_right_alt());
-        assert_eq!(shortcut.as_str(), "right-alt");
-        assert_eq!(shortcut.display(), "Right Alt");
-        assert_eq!(shortcut.hyprland_bind(), "code:108");
-        assert_eq!(validate_shortcut(" RightAlt ").unwrap(), "right-alt");
+    fn default_follows_the_platform_and_right_alt_parses_generically() {
+        assert_eq!(Shortcut::default().as_str(), DEFAULT_SHORTCUT);
+        #[cfg(not(windows))]
+        {
+            let shortcut = Shortcut::default();
+            assert!(shortcut.is_right_alt());
+            assert_eq!(shortcut.as_str(), "right-alt");
+            assert_eq!(shortcut.display(), "Right Alt");
+            assert_eq!(shortcut.hyprland_bind(), "code:108");
+            assert_eq!(validate_shortcut(" RightAlt ").unwrap(), "right-alt");
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(DEFAULT_SHORTCUT, "ctrl+shift+space");
+            assert_eq!(Shortcut::default().display(), "Ctrl+Shift+Space");
+        }
+        assert_eq!(Shortcut::parse(" RightAlt ").unwrap().as_str(), "right-alt");
         assert_eq!(validate_shortcut("right+alt").unwrap(), "alt+right");
         assert!(
             validate_shortcut("ctrl+shift")
@@ -535,6 +594,7 @@ mod tests {
 
     #[test]
     fn canonical_order_and_aliases() {
+        #[cfg(not(windows))]
         assert_eq!(
             validate_shortcut("shift+Win+ctrl+Space").unwrap(),
             "ctrl+shift+super+space"
@@ -542,6 +602,10 @@ mod tests {
         assert_eq!(
             validate_shortcut("control + alt + f9").unwrap(),
             "ctrl+alt+f9"
+        );
+        assert_eq!(
+            validate_shortcut("shift+alt+ctrl+space").unwrap(),
+            "ctrl+alt+shift+space"
         );
         assert_eq!(
             Shortcut::parse("super+shift+s").unwrap().as_str(),
@@ -599,6 +663,13 @@ mod tests {
             "f9"
         );
         assert_eq!(
+            Shortcut::from_gpui_event("Left", true, false, true, false)
+                .unwrap()
+                .as_str(),
+            "ctrl+shift+left"
+        );
+        #[cfg(not(windows))]
+        assert_eq!(
             Shortcut::from_gpui_event("Left", true, false, false, true)
                 .unwrap()
                 .as_str(),
@@ -645,5 +716,18 @@ mod tests {
                 .contains("reserved by Windows")
         );
         assert!(Shortcut::right_alt().caution().is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_refuses_right_alt_and_super_hotkeys() {
+        assert!(validate_shortcut("right-alt").is_err());
+        assert!(validate_shortcut("ctrl+shift+super+space").is_err());
+        assert!(Shortcut::from_gpui_event("space", true, false, false, true).is_err());
+        assert_eq!(
+            parse_or_default("ctrl+shift+space").as_str(),
+            "ctrl+shift+space"
+        );
+        assert_eq!(parse_or_default("right-alt").as_str(), "ctrl+shift+space");
     }
 }
