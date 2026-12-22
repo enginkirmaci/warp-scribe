@@ -1775,7 +1775,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2322,7 +2322,7 @@ dependencies = [
  "log",
  "presser",
  "thiserror 2.0.21",
- "windows 0.62.2",
+ "windows 0.57.0",
 ]
 
 [[package]]
@@ -3592,7 +3592,7 @@ dependencies = [
  "js-sys",
  "log",
  "wasm-bindgen",
- "windows-core 0.62.2",
+ "windows-core 0.57.0",
 ]
 
 [[package]]
@@ -5868,7 +5868,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -6471,7 +6471,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -6528,7 +6528,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -7281,10 +7281,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -8057,7 +8057,7 @@ dependencies = [
 
 [[package]]
 name = "warp-scribe"
-version = "0.1.71"
+version = "0.1.72"
 dependencies = [
  "anyhow",
  "chrono",
@@ -8083,7 +8083,7 @@ dependencies = [
 
 [[package]]
 name = "warp-scribe-core"
-version = "0.1.71"
+version = "0.1.72"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -8114,16 +8114,16 @@ dependencies = [
 
 [[package]]
 name = "warpui-kit-build"
-version = "0.2.203"
-source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.203#4f3cd1a3734001475745cc32743ba20cd1a669c6"
+version = "0.2.224"
+source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.224#375b792ce9ad69c045a8e02a8b7c67f62fb32c6f"
 dependencies = [
  "winresource",
 ]
 
 [[package]]
 name = "warpui-kit-core"
-version = "0.2.203"
-source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.203#4f3cd1a3734001475745cc32743ba20cd1a669c6"
+version = "0.2.224"
+source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.224#375b792ce9ad69c045a8e02a8b7c67f62fb32c6f"
 dependencies = [
  "async-channel",
  "futures-util",
@@ -8138,8 +8138,8 @@ dependencies = [
 
 [[package]]
 name = "warpui-kit-platform"
-version = "0.2.203"
-source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.203#4f3cd1a3734001475745cc32743ba20cd1a669c6"
+version = "0.2.224"
+source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.224#375b792ce9ad69c045a8e02a8b7c67f62fb32c6f"
 dependencies = [
  "anyhow",
  "rand 0.10.5",
@@ -8655,7 +8655,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]
