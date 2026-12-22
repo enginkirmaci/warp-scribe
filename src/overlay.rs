@@ -763,7 +763,7 @@ impl OverlayView {
             .bg(card_bg)
             .border_1()
             .border_color(theme::line_strong())
-            .rounded(px(14.))
+            .rounded(px(10.))
             .shadow_lg()
             .child(header)
             .child(body)
@@ -934,7 +934,7 @@ impl Render for OverlayView {
             .bg(card_bg)
             .border_1()
             .border_color(theme::line_strong())
-            .rounded(px(14.))
+            .rounded(px(10.))
             .shadow_lg();
 
         let heading = div()

@@ -283,7 +283,7 @@ fn card(selector: &'static str, title: &'static str) -> gpui::Div {
         .w_full()
         .min_w_0()
         .p_4()
-        .rounded(px(10.))
+        .rounded(px(8.))
         .border_1()
         .border_color(theme::hairline())
         .bg(theme::panel())

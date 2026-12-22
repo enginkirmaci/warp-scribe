@@ -1,14 +1,13 @@
 //! Embedded assets: Warp Scribe's own icon files first, then gpui-kit's
-//! bundled icon catalog as the fallback for family/window glyphs.
+//! bundled icon catalog as the fallback for any glyph the app does not ship.
 //!
 //! This is deliberately app-local (not `warpui-kit-platform`'s `assets`
 //! feature): the console client lives in the same package as the GUI and must
 //! stay gpui-free. Keeping the asset source here avoids pulling gpui into the
 //! CLI's feature graph.
 //!
-//! `AllAssets` is the fallback rather than the default `Assets` subset because
-//! the default subset omits `icons/x.svg` and `icons/clock.svg`, which the
-//! titlebar and History rail use.
+//! The family's window and rail glyphs are embedded here so the titlebar and
+//! rail use the same 24-grid, 1.9-stroke set as the other apps.
 
 use std::borrow::Cow;
 
@@ -79,7 +78,7 @@ mod tests {
         ] {
             assert!(
                 assets.load(icon).expect("asset lookup").is_some(),
-                "the gpui-kit fallback carries {icon}"
+                "the family glyph {icon} is embedded"
             );
         }
     }
