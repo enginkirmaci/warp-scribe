@@ -212,49 +212,7 @@ impl MainWindow {
                             .child(shell::wordmark(AppId::Scribe)),
                     )
                     .child(shell::bar_separator())
-                    .child(
-                        shell::app_links()
-                            .child(
-                                shell::app_link(
-                                    "scribe-launch-station",
-                                    AppId::Station,
-                                    "Open Warp Station",
-                                )
-                                .on_click(|_, _, _| launch_sibling("warp-station")),
-                            )
-                            .child(
-                                shell::app_link(
-                                    "scribe-launch-agent",
-                                    AppId::Agent,
-                                    "Open Warp Agent",
-                                )
-                                .on_click(|_, _, _| launch_sibling("warp-agent")),
-                            )
-                            .child(
-                                shell::app_link(
-                                    "scribe-launch-notes",
-                                    AppId::Notes,
-                                    "Open Warp Notes",
-                                )
-                                .on_click(|_, _, _| launch_sibling("warp-notes")),
-                            )
-                            .child(
-                                shell::app_link(
-                                    "scribe-launch-flow",
-                                    AppId::Flow,
-                                    "Open Warp Flow",
-                                )
-                                .on_click(|_, _, _| launch_sibling("warp-flow")),
-                            )
-                            .child(
-                                shell::app_link(
-                                    "scribe-launch-pomodoro",
-                                    AppId::Pomodoro,
-                                    "Open Warp Pomodoro",
-                                )
-                                .on_click(|_, _, _| launch_sibling("warp-pomodoro")),
-                            ),
-                    )
+                    .child(shell::family_links(AppId::Scribe, true))
                     .child(shell::bar_separator())
                     .child(
                         div()
